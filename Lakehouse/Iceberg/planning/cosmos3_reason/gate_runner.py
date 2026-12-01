@@ -51,14 +51,19 @@ BASELINES = {
 
 
 def auc(rows, key):
-    vals = [r for r in rows if r.get(key) is not None]
-    pos = [r for r in vals if r["ood"]]
-    neg = [r for r in vals if not r["ood"]]
-    if not pos or not neg:
+    """Mann–Whitney ROC AUC, with half credit for equal scores."""
+    from bisect import bisect_left, bisect_right
+
+    pairs = [(row[key], row["ood"]) for row in rows if row.get(key) is not None]
+    positive = [score for score, label in pairs if label]
+    negative = sorted(score for score, label in pairs if not label)
+    if not positive or not negative:
         return float("nan")
-    al = sorted(vals, key=lambda r: r[key])
-    rsum = sum(i + 1 for i, r in enumerate(al) if r["ood"])
-    return (rsum - len(pos) * (len(pos) + 1) / 2) / (len(pos) * len(neg))
+    wins_twice = sum(
+        bisect_left(negative, score) + bisect_right(negative, score)
+        for score in positive
+    )
+    return wins_twice / (2 * len(positive) * len(negative))
 
 
 def rank(xs):

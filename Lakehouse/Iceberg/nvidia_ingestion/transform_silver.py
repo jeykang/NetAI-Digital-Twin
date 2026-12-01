@@ -3,7 +3,7 @@ Silver Layer Transformations for Nvidia PhysicalAI dataset.
 
 Two modes are supported, controlled by ``NvidiaConfig.silver_mode``:
 
-**inplace** (default)
+**inplace** (opt-in)
     Reads the chunked zip archives on the decimated subset, enriches every
     Parquet inside with ``clip_id`` (derived from the filename UUID) and
     ``sensor_name`` (for radar tables), writes the enriched Parquets back to
@@ -12,15 +12,19 @@ Two modes are supported, controlled by ``NvidiaConfig.silver_mode``:
     Iceberg views or tables are needed, and downstream Bronze registration
     via ``add_files()`` will pick up the enriched columns automatically.
 
-**view** (legacy)
+**view** (default)
     Creates zero-copy SQL views over Bronze tables.  No data is duplicated;
     each Silver view is a thin ``CREATE OR REPLACE VIEW`` that adds clip_id
     at query time via ``input_file_name()`` and a UUID regex.
 """
 
+import errno
 import io
 import logging
 import os
+import shutil
+import tempfile
+from pathlib import Path
 import zipfile
 from typing import Dict, List, Optional
 
@@ -41,7 +45,7 @@ _CLIP_ID_EXPR = (
 
 
 # ---------------------------------------------------------------------------
-# In-place Silver transformer  (default)
+# In-place Silver transformer
 # ---------------------------------------------------------------------------
 
 def _clip_id_from_filename(name: str) -> str:
@@ -104,77 +108,85 @@ class InplaceSilverTransformer:
 
     # -- helpers ------------------------------------------------------------
 
-    def _enrich_zip(self, zip_path: str, out_dir: str,
-                    add_clip_id: bool = True,
-                    sensor_name: Optional[str] = None,
-                    suffix_filter: str = ".parquet") -> int:
-        """Read parquets from *zip_path*, enrich, write to *out_dir*.
+    def _enrich_zip(self, archive: Path, target: Path, add_clip_id: bool,
+                    sensor_name: Optional[str], suffixes: tuple[str, ...]) -> Dict[str, int]:
+        """Publish a complete chunk before releasing its archive."""
+        counts = dict.fromkeys(suffixes, 0)
+        with tempfile.TemporaryDirectory(prefix=".silver-", dir=target.parent) as tmp:
+            staged = Path(tmp) / "chunk"
+            staged.mkdir()
+            try:
+                reader = archive.open("rb")
+            except FileNotFoundError:
+                # Another invocation may already have published and released this ZIP.
+                if target.is_dir() and not target.is_symlink():
+                    return counts
+                raise
+            with reader, zipfile.ZipFile(reader) as source:
+                original = os.fstat(reader.fileno())
+                for member in source.infolist():
+                    name = Path(member.filename)
+                    if name.is_absolute() or ".." in name.parts:
+                        raise ValueError(f"Invalid chunk member: {member.filename!r}")
+                    if member.is_dir():
+                        continue
+                    dest = staged / name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    suffix = next((s for s in suffixes if name.name.endswith(s)), None)
+                    with source.open(member) as data:
+                        if suffix is None:
+                            with dest.open("wb") as output:
+                                shutil.copyfileobj(data, output)
+                            continue
+                        table = pq.read_table(io.BytesIO(data.read()))
+                    if add_clip_id and "clip_id" not in table.column_names:
+                        clip = _clip_id_from_filename(name.name)
+                        table = table.append_column("clip_id", pa.array([clip] * table.num_rows, type=pa.string()))
+                    if sensor_name and "sensor_name" not in table.column_names:
+                        table = table.append_column("sensor_name", pa.array([sensor_name] * table.num_rows, type=pa.string()))
+                    pq.write_table(table, dest)
+                    counts[suffix] += 1
 
-        Returns the number of parquet files written.
-        """
-        os.makedirs(out_dir, exist_ok=True)
-        written = 0
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            for name in zf.namelist():
-                if not name.endswith(suffix_filter):
-                    continue
-                buf = io.BytesIO(zf.read(name))
-                tbl = pq.read_table(buf)
+            if not target.exists() and not target.is_symlink():
+                try:
+                    staged.rename(target)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                        raise
+            if staged.exists():
+                # Repair partial output without deleting unrelated files. Replacing a
+                # file symlink replaces the link itself; never follow a directory link.
+                if target.is_symlink() or not target.is_dir():
+                    raise ValueError(f"Expected a real chunk directory: {target}")
+                for parent, dirs, files in os.walk(staged):
+                    destination = target / Path(parent).relative_to(staged)
+                    for name in dirs:
+                        child = destination / name
+                        if child.is_symlink():
+                            raise ValueError(f"Unexpected directory symlink: {child}")
+                        child.mkdir(exist_ok=True)
+                    for name in files:
+                        (Path(parent) / name).replace(destination / name)
+        try:
+            current = archive.stat()
+        except FileNotFoundError:
+            return counts
+        if os.path.samestat(original, current) and original.st_mtime_ns == current.st_mtime_ns:
+            archive.unlink(missing_ok=True)
+        return counts
 
-                if add_clip_id and "clip_id" not in tbl.schema.names:
-                    clip_id = _clip_id_from_filename(name)
-                    col = pa.array([clip_id] * tbl.num_rows, type=pa.string())
-                    tbl = tbl.append_column("clip_id", col)
-
-                if sensor_name and "sensor_name" not in tbl.schema.names:
-                    col = pa.array([sensor_name] * tbl.num_rows, type=pa.string())
-                    tbl = tbl.append_column("sensor_name", col)
-
-                out_path = os.path.join(out_dir, name)
-                pq.write_table(tbl, out_path)
-                written += 1
-        return written
-
-    def _process_sensor_dir(self, rel_dir: str,
-                            add_clip_id: bool = True,
+    def _process_sensor_dir(self, rel_dir: str, add_clip_id: bool = True,
                             sensor_name: Optional[str] = None,
-                            suffix_filter: str = ".parquet") -> Dict[str, int]:
-        """Process all zips in a sensor directory, enriching in-place."""
-        abs_dir = os.path.join(self.src, rel_dir)
-        if not os.path.isdir(abs_dir):
-            log.warning("Sensor dir missing: %s", abs_dir)
-            return {"files": 0, "zips": 0, "skipped": 0}
-
-        zips = sorted(
-            f for f in os.listdir(abs_dir) if f.endswith(".zip")
-        )
-        if not zips:
-            log.info("  No zips in %s (already enriched?)", rel_dir)
-            return {"files": 0, "zips": 0, "skipped": 0}
-
-        total_files = 0
-        skipped = 0
-        for zname in zips:
-            zip_path = os.path.join(abs_dir, zname)
-            # Output directory replaces the .zip extension
-            out_dir = os.path.join(abs_dir, zname.removesuffix(".zip"))
-
-            if os.path.isdir(out_dir):
-                skipped += 1
-                continue
-
-            n = self._enrich_zip(
-                zip_path, out_dir,
-                add_clip_id=add_clip_id,
-                sensor_name=sensor_name,
-                suffix_filter=suffix_filter,
-            )
-            total_files += n
-
-            # Remove the zip now that enriched parquets are on disk.
-            os.remove(zip_path)
-
-        return {"files": total_files, "zips": len(zips), "skipped": skipped}
+                            suffixes: tuple[str, ...] = (".parquet",)) -> Dict[str, int]:
+        directory = Path(self.src) / rel_dir
+        archives = sorted(directory.glob("*.zip"))
+        totals = dict.fromkeys(suffixes, 0)
+        for archive in archives:
+            counts = self._enrich_zip(archive, archive.with_suffix(""), add_clip_id,
+                                      sensor_name, suffixes)
+            for suffix, count in counts.items():
+                totals[suffix] += count
+        return {**totals, "files": sum(totals.values()), "zips": len(archives)}
 
     # -- orchestrator -------------------------------------------------------
 
@@ -197,8 +209,7 @@ class InplaceSilverTransformer:
             results[label] = stats["files"]
             if self.tracker:
                 self.tracker.end(rows_in=stats["files"], rows_out=stats["files"])
-            print(f"  enriched {stats['files']} files from {stats['zips']} zips"
-                  f" ({stats['skipped']} already done)")
+            print(f"  enriched {stats['files']} files from {stats['zips']} zips")
 
         # Radar
         for sensor in self._RADAR_SENSORS:
@@ -213,28 +224,18 @@ class InplaceSilverTransformer:
             results[sensor] = stats["files"]
             if self.tracker:
                 self.tracker.end(rows_in=stats["files"], rows_out=stats["files"])
-            print(f"  enriched {stats['files']} files from {stats['zips']} zips"
-                  f" ({stats['skipped']} already done)")
+            print(f"  enriched {stats['files']} files from {stats['zips']} zips")
 
-        # Camera metadata (timestamps + blurred boxes)
+        # Both metadata types share a ZIP with the video. Process the archive once.
+        camera_suffixes = (".timestamps.parquet", ".blurred_boxes.parquet")
         for sensor in self._CAMERA_SENSORS:
-            for suffix, label_sfx in [
-                (".timestamps.parquet", "_ts"),
-                (".blurred_boxes.parquet", "_blur"),
-            ]:
-                rel_dir = f"camera/{sensor}"
-                label = f"cam_{sensor}{label_sfx}"
-                print(f"[SILVER inplace] {label}")
+            stats = self._process_sensor_dir(f"camera/{sensor}", suffixes=camera_suffixes)
+            for suffix, label in zip(camera_suffixes, ("ts", "blur")):
+                table = f"cam_{sensor}_{label}"
+                results[table] = stats[suffix]
                 if self.tracker:
-                    self.tracker.begin("silver", label)
-                stats = self._process_sensor_dir(
-                    rel_dir, add_clip_id=True, suffix_filter=suffix,
-                )
-                results[label] = stats["files"]
-                if self.tracker:
-                    self.tracker.end(rows_in=stats["files"], rows_out=stats["files"])
-                print(f"  enriched {stats['files']} files from {stats['zips']} zips"
-                      f" ({stats['skipped']} already done)")
+                    self.tracker.begin("silver", table)
+                    self.tracker.end(rows_in=stats[suffix], rows_out=stats[suffix])
 
         # Calibration parquets are bare (no zips, no clip_id needed) — skip.
         # Metadata parquets (clip_index, data_collection, sensor_presence)

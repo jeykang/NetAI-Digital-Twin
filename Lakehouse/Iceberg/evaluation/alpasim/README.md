@@ -116,8 +116,9 @@ Rollouts of every run join the scenario × episode tables through `../rollouts.p
 
 Running end to end locally, in both directions:
 
-- **Policy bridge** (`driver=harness`) — our `Policy` objects drive AlpaSim. All five
-  reference policies work; `constant_velocity` scored over 10 NuRec scenes.
+- **Policy bridge** (`driver=harness`) — the bridge accepts `stationary`, `constant_velocity` and
+  `constant_turn_rate`. It rejects `reactive_idm` and `replay_human`, which rely on
+  ground truth unavailable to the policy. The `constant_velocity` evaluation covered 10 NuRec scenes.
 - **Native driver** (`DRIVER=vavam`) — an upstream AlpaSim driver runs through the same
   runner, over 40 scenes.
 

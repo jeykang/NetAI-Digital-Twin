@@ -146,9 +146,16 @@ python run_eval.py --policy constant_velocity --workers 8 \
   --clips-from-parquet <NFS>/.conflict/conflict_shard_00_of_01.parquet \
   --rank-col conflict_score --top-frac 0.1
 
+# paired comparison of per-clip results, or two outputs from --per-decision
+python compare_runs.py run_a.parquet run_b.parquet
+
 # land results in Iceberg beside the curation scores
 python publish.py .results_constant_velocity.parquet --run-id nightly-2026-08-11
 ```
+
+Per-clip comparisons match the scored episode IDs and evaluation settings. For runs that
+scored different subsets of a clip, compare the two `--per-decision` files to use their
+shared decisions. Historical clip averages without episode IDs cannot establish a paired result.
 
 Cost: ~0.5 s/clip for track-only policies at `--workers 8` (loading is NFS-bound;
 scoring itself is 0.016 s/clip, so workers are near-linear). Alpamayo-1.5-10B is
@@ -178,7 +185,8 @@ Three tools sit beside the evaluator; none imports it or AlpaSim, they consume o
 mode (호환 모드로 진열). `openloop` writes a clip list for `run_eval.py`; `nurec`
 builds a `LOCAL_USDZ_DIR` directory of NuRec scenes (cached ones hardlinked, missing
 ones fetched with `--download`, clips with no artifact listed as reconstruction
-candidates); `ncore` stages each clip in NVIDIA's `pai-clip-dl` layout and runs
+candidates). Reusing a NuRec directory replaces its previous selection. A directory with unmanaged
+USDZ files must stay separate from the served cohort. `ncore` stages each clip in NVIDIA's `pai-clip-dl` layout and runs
 NVIDIA's own PAI→NCore converter (`ncore/README.md`). Every mode writes a
 `manifest.json` naming what was served and what was skipped.
 

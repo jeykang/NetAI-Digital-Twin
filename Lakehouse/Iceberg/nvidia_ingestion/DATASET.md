@@ -307,7 +307,8 @@ Canonical Bronze row counts (post-recovery + canonical reshape, 2026-04-29):
 | Radar | 11,730,962,796 | per-detection across 19 radar sensors |
 | EgoMotion | 101,745,981 | per-timestamp ego state |
 | Frame | 257,290,851 | distinct (clip_id, sensor_timestamp) |
-| Episode, CanBus, HDMap, Session_EgoMotion, Category, DynamicObject, Occupancy, Motion | 0 each | empty (no Nvidia source) |
+| DynamicObject | 0 | optional `labels/obstacle.offline` annotations were absent in this snapshot; builds import them when present |
+| Episode, CanBus, HDMap, Session_EgoMotion, Category, Occupancy, Motion | 0 each | empty (no Nvidia source) |
 | **TOTAL** | **12,206,108,151** | across 16 canonical tables |
 
 **Query performance** (from benchmark):

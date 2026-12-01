@@ -1,0 +1,1 @@
+../../../../../nvidia_ingestion/run_register_bronze.py

@@ -25,8 +25,10 @@ Usage:
 import argparse
 import glob
 import os
+from pathlib import Path
 from typing import Dict, List, Optional
 
+from .parquet_registration import add_parquet_files, register_batches
 from .benchmark import BenchmarkTracker
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
 
@@ -74,44 +76,16 @@ class BronzeRegistrar:
     def _full(self, table: str) -> str:
         return f"{self.cat}.{self.ns}.{table}"
 
-    def _register(self, table: str, parquet_uri: str) -> int:
-        """Create a table from schema and register files via add_files().
+    def _register(self, table: str, source: str | list[str], remaining=()) -> int:
+        """Publish the complete selection only after all imports succeed."""
+        return register_batches(self.spark, self._full(table), source, remaining, self._append_files)
 
-        parquet_uri: a file:// or s3a:// path to a Parquet file or directory.
-        """
-        full = self._full(table)
-        # Create empty table with matching schema
-        df = self.spark.read.parquet(parquet_uri)
-        df.limit(0).writeTo(full).using("iceberg").tableProperty(
-            "format-version", "2"
-        ).createOrReplace()
-        # Register the actual data files (zero-copy — metadata only)
-        self.spark.sql(
-            f"CALL {self.cat}.system.add_files("
-            f"  table => '{full}',"
-            f"  source_table => '`parquet`.`{parquet_uri}`'"
-            f")"
-        )
-        return self.spark.table(full).count()
-
-    def _append_files(self, table: str, parquet_uri: str) -> None:
-        """Append additional files to an existing table via add_files().
-
-        Does NOT count rows — counting the whole table after every append
-        compounds quadratically (O(n²) FUSE file opens as dirs accumulate).
-        Callers do a single count() at the very end.
-        """
-        full = self._full(table)
-        self.spark.sql(
-            f"CALL {self.cat}.system.add_files("
-            f"  table => '{full}',"
-            f"  source_table => '`parquet`.`{parquet_uri}`'"
-            f")"
-        )
+    def _append_files(self, staged_table, source: str | list[str]) -> None:
+        add_parquet_files(self.spark, staged_table, source)
 
     # -- Bare Parquet registration ---------------------------------------------
 
-    def register_bare_parquets(self, mode: str = "fuse") -> Dict[str, int]:
+    def register_bare_parquets(self, mode: str = "fuse", s3_prefix: str = "nvidia_bronze") -> Dict[str, int]:
         """Register bare Parquet files (not inside zips)."""
         results = {}
         for table, rel_path in BARE_PARQUET_TABLES.items():
@@ -130,7 +104,7 @@ class BronzeRegistrar:
                 uri = f"file://{src_path}"
                 bytes_in = os.path.getsize(src_path)
             else:
-                uri = f"s3a://spark1/nvidia_bronze/{table}/"
+                uri = f"s3a://{self.config.storage.bucket}/{s3_prefix}/{table}/"
                 bytes_in = 0
 
             rows = self._register(table, uri)
@@ -142,7 +116,7 @@ class BronzeRegistrar:
 
     # -- Calibration registration ----------------------------------------------
 
-    def register_calibration(self, mode: str = "fuse") -> Dict[str, int]:
+    def register_calibration(self, mode: str = "fuse", s3_prefix: str = "nvidia_bronze") -> Dict[str, int]:
         results = {}
         for table, rel_dir in CALIBRATION_TABLES.items():
             print(f"[REGISTER] {table}")
@@ -161,7 +135,7 @@ class BronzeRegistrar:
                 parquets = sorted(glob.glob(os.path.join(src_dir, "*.parquet")))
                 bytes_in = sum(os.path.getsize(p) for p in parquets)
             else:
-                uri = f"s3a://spark1/nvidia_bronze/{table}/"
+                uri = f"s3a://{self.config.storage.bucket}/{s3_prefix}/{table}/"
                 bytes_in = 0
 
             rows = self._register(table, uri)
@@ -197,199 +171,46 @@ class BronzeRegistrar:
             subdirs = subdirs[:self._limit_chunks]
         return subdirs
 
-    def _create_batched_symlink_dirs(
-        self,
-        table: str,
-        dirs: List[str],
-        suffix_filter: str = ".parquet",
-        batch_size: int = 5000,
-    ) -> List[str]:
-        """Create batched flat directories with symlinks to matching parquets.
-
-        Instead of one huge directory (which stalls on large file counts),
-        splits files into batches.  Returns a list of batch directory paths.
-        """
-        # Collect all source files
-        all_files = []
-        for d in dirs:
-            for f in glob.glob(os.path.join(d, f"*{suffix_filter}")):
-                chunk_name = os.path.basename(d).replace(".zip", "")
-                basename = os.path.basename(f)
-                link_name = f"{chunk_name}__{basename}"
-                all_files.append((f, link_name))
-
-        if not all_files:
-            return []
-
-        # Split into batches
-        batch_dirs = []
-        for i in range(0, len(all_files), batch_size):
-            batch = all_files[i:i + batch_size]
-            batch_idx = i // batch_size
-            batch_dir = f"/tmp/nvidia-fuse-flat/{table}/batch_{batch_idx:04d}"
-            os.makedirs(batch_dir, exist_ok=True)
-
-            # Clear old symlinks
-            for old in os.listdir(batch_dir):
-                os.remove(os.path.join(batch_dir, old))
-
-            for src, link_name in batch:
-                link_path = os.path.join(batch_dir, link_name)
-                if not os.path.exists(link_path):
-                    os.symlink(src, link_path)
-
-            batch_dirs.append(batch_dir)
-
-        print(f"    symlinks: {len(all_files)} files -> {len(batch_dirs)} batches of ~{batch_size}")
-        return batch_dirs
-
     def register_fuse_sensor(
-        self,
-        table: str,
-        sensor_subdir: str,
-        suffix_filter: str = ".parquet",
-        fuse_root: str = "/mnt/nvidia-fuse",
-        batch_size: int = 5000,
+        self, table: str, sensor_subdir: str, suffix_filter: str = ".parquet",
+        fuse_root: str = "/mnt/nvidia-fuse", batch_size: int = 5000,
     ) -> int:
-        """Register FUSE-mounted sensor Parquets via add_files().
-
-        Strategy depends on file sizes:
-        - Small files (egomotion, radar): batched flat symlink dirs
-        - Large files (lidar): per-chunk-dir add_files (100 files each)
-        """
-        print(f"[REGISTER] {table} (add_files)")
+        """Import FUSE files in batches while retaining their mounted paths."""
         if self.tracker:
             self.tracker.begin("bronze", table)
-
         dirs = self._find_fuse_dirs(sensor_subdir, fuse_root)
-        if not dirs:
-            print(f"  [SKIP] no FUSE data for {sensor_subdir}")
-            if self.tracker:
-                self.tracker.end()
-            return 0
-
-        # If only one dir, use it directly
-        if len(dirs) == 1:
-            all_files = glob.glob(os.path.join(dirs[0], f"*{suffix_filter}"))
-            if not all_files:
-                print(f"  [SKIP] no {suffix_filter} files found")
-                if self.tracker:
-                    self.tracker.end()
-                return 0
-            uri = f"file://{dirs[0]}"
-            rows = self._register(table, uri)
-            if self.tracker:
-                self.tracker.end(rows_out=rows)
-            print(f"  [DONE] {self._full(table)}: {rows} rows (1 dir)")
-            return rows
-
-        # Check if files are large by sampling one
-        sample_files = glob.glob(os.path.join(dirs[0], f"*{suffix_filter}"))
-        if not sample_files:
-            print(f"  [SKIP] no {suffix_filter} files in first dir")
-            if self.tracker:
-                self.tracker.end()
-            return 0
-
-        sample_size = os.path.getsize(sample_files[0])
-        files_per_dir = len(sample_files)
-
-        # Large files (>10 MB): use per-dir add_files (each dir has ~100 files)
-        if sample_size > 10_000_000:
-            print(f"    large files (~{sample_size // 1048576} MB each, "
-                  f"{files_per_dir}/dir), using per-dir registration")
-            return self._register_per_dir(table, dirs)
-
-        # Small files: use batched flat symlink approach
-        batch_dirs = self._create_batched_symlink_dirs(
-            table, dirs, suffix_filter, batch_size
-        )
-        if not batch_dirs:
-            print(f"  [SKIP] no {suffix_filter} files found across {len(dirs)} dirs")
-            if self.tracker:
-                self.tracker.end()
-            return 0
-
-        # Register first batch (creates the table)
-        uri = f"file://{batch_dirs[0]}"
-        rows = self._register(table, uri)
-
-        # Append remaining batches
-        for i, bd in enumerate(batch_dirs[1:], 2):
-            uri = f"file://{bd}"
-            self._append_files(table, uri)
-            if i % 5 == 0 or i == len(batch_dirs):
-                print(f"    batch {i}/{len(batch_dirs)} registered", flush=True)
-
-        # Single count at the end (not after every append)
-        rows = self.spark.table(self._full(table)).count()
-        if self.tracker:
-            self.tracker.end(rows_out=rows)
-        print(f"  [DONE] {self._full(table)}: {rows} rows "
-              f"({len(dirs)} dirs, {len(batch_dirs)} batches)")
-        return rows
+        return self._register_per_dir(table, dirs, suffix_filter, batch_size=batch_size)
 
     def _register_per_dir(self, table: str, dirs: List[str],
-                          suffix_filter: str = ".parquet") -> int:
-        """Register using one add_files() call per chunk directory.
-
-        When suffix_filter is more specific than ".parquet" (e.g. cameras
-        where a chunk dir holds both timestamps + blurred_boxes parquets),
-        per-chunk symlink staging dirs are built inside the source tree so
-        add_files sees only the matching files. Iceberg's add_files does
-        not accept glob patterns. Symlinks must persist past registration
-        because Iceberg manifests store their paths.
-        """
-        import shutil
-
-        staging_dirs = dirs
-        if suffix_filter != ".parquet":
-            suffix_tag = suffix_filter.lstrip(".").replace(".", "_")
-            staging_root = os.path.join(
-                self.src, ".bronze_staging", f"{table}_{suffix_tag}"
-            )
-            if os.path.isdir(staging_root):
-                shutil.rmtree(staging_root, ignore_errors=True)
-            os.makedirs(staging_root, exist_ok=True)
-            staging_dirs = []
-            for idx, d in enumerate(dirs):
-                sdir = os.path.join(staging_root, f"chunk_{idx:04d}")
-                os.makedirs(sdir, exist_ok=True)
-                for f in glob.glob(os.path.join(d, f"*{suffix_filter}")):
-                    if os.path.getsize(f) == 0:
-                        continue
-                    link = os.path.join(sdir, os.path.basename(f))
-                    try:
-                        os.symlink(f, link)
-                    except FileExistsError:
-                        pass
-                if os.listdir(sdir):
-                    staging_dirs.append(sdir)
+                          suffix_filter: str = ".parquet", batch_size: int = 0) -> int:
+        """Use a directory only if every visible member belongs to the import."""
+        def sources():
+            pending = []
+            for directory in dirs:
+                entries = [p for p in Path(directory).iterdir()
+                           if not p.name.startswith((".", "_"))]
+                selected = sorted(str(p) for p in entries
+                                  if p.name.endswith(suffix_filter) and p.is_file() and p.stat().st_size)
+                if not selected:
+                    continue
+                if batch_size:
+                    # FUSE registrars batch many small files across archive boundaries.
+                    pending.extend(selected)
+                    while len(pending) >= batch_size:
+                        yield pending[:batch_size]
+                        del pending[:batch_size]
+                elif len(selected) == len(entries):
+                    yield str(Path(directory).absolute())
                 else:
-                    shutil.rmtree(sdir, ignore_errors=True)
-            if not staging_dirs:
-                print("  [SKIP] no non-empty files after staging")
-                if self.tracker:
-                    self.tracker.end()
-                return 0
+                    yield selected
+            if pending:
+                yield pending
 
-        # Register first dir (creates the table)
-        rows = self._register(table, f"file://{staging_dirs[0]}")
-
-        # Append remaining dirs
-        for i, d in enumerate(staging_dirs[1:], 2):
-            try:
-                self._append_files(table, f"file://{d}")
-            except Exception as e:
-                print(f"    [WARN] dir {i}: {e}", flush=True)
-            if i % 50 == 0 or i == len(staging_dirs):
-                print(f"    dir {i}/{len(staging_dirs)} registered", flush=True)
-
-        # Single count at the end
-        rows = self.spark.table(self._full(table)).count()
+        batches = iter(sources())
+        first = next(batches, None)
+        rows = self._register(table, first, batches) if first is not None else 0
         if self.tracker:
             self.tracker.end(rows_out=rows)
-        print(f"  [DONE] {self._full(table)}: {rows} rows ({len(dirs)} dirs)")
         return rows
 
     # -- NFS-based sensor registration -----------------------------------------
@@ -420,7 +241,7 @@ class BronzeRegistrar:
         # extraction — skip those to avoid add_files() errors.
         def _has_real_parquets(d):
             parquets = glob.glob(os.path.join(d, "*.parquet"))
-            return any(os.path.getsize(p) > 0 for p in parquets[:3])
+            return any(os.path.getsize(p) > 0 for p in parquets)
         subdirs = [d for d in subdirs if _has_real_parquets(d)]
         if self._limit_chunks and subdirs:
             subdirs = subdirs[:self._limit_chunks]
@@ -434,11 +255,8 @@ class BronzeRegistrar:
     ) -> int:
         """Register sensor Parquets from extracted NFS chunk dirs via add_files().
 
-        Always uses per-chunk-dir add_files() calls (no symlinks).
-        NFS mounts inside containers don't reliably support symlink-based
-        batching (file sizes report as 0 through symlinks on NFS), so we
-        register each chunk directory individually.  Each chunk has ~100
-        files, which add_files() handles efficiently.
+        Complete homogeneous chunks can be imported by directory. Other chunks
+        supply an explicit list of matching, nonempty source files to Iceberg.
         """
         print(f"[REGISTER] {table} (add_files, NFS)")
         if self.tracker:
@@ -451,21 +269,7 @@ class BronzeRegistrar:
                 self.tracker.end()
             return 0
 
-        # Filter dirs to only those containing matching files
-        if suffix_filter != ".parquet":
-            dirs = [d for d in dirs
-                    if glob.glob(os.path.join(d, f"*{suffix_filter}"))]
-            if not dirs:
-                print(f"  [SKIP] no {suffix_filter} files found")
-                if self.tracker:
-                    self.tracker.end()
-                return 0
-
-        # Per-dir registration: one add_files() per chunk directory.
-        # (_register_per_dir handles both single-dir and multi-dir cases,
-        # and builds a symlink staging dir when suffix_filter scopes the
-        # files to a subset of parquets in each chunk.)
-        print(f"    {len(dirs)} chunk dirs, using per-dir registration")
+        # The importer selects matching nonempty members at their original paths.
         return self._register_per_dir(table, dirs, suffix_filter=suffix_filter)
 
     def register_all_nfs(self) -> Dict[str, int]:
@@ -529,7 +333,7 @@ class BronzeRegistrar:
         if self.tracker:
             self.tracker.begin("bronze", table)
 
-        s3_uri = f"s3a://spark1/{s3_prefix}"
+        s3_uri = f"s3a://{self.config.storage.bucket}/{s3_prefix}"
         rows = self._register(table, s3_uri)
 
         if self.tracker:
@@ -595,21 +399,18 @@ class BronzeRegistrar:
         """Register all Bronze tables from S3 paths (after upload)."""
         results = {}
 
-        results.update(self.register_bare_parquets(mode="s3"))
-        results.update(self.register_calibration(mode="s3"))
+        results.update(self.register_bare_parquets(mode="s3", s3_prefix=s3_prefix))
+        results.update(self.register_calibration(mode="s3", s3_prefix=s3_prefix))
 
         # Discover uploaded sensor tables from S3
-        s3_base = f"s3a://spark1/{s3_prefix}"
-        try:
-            hadoop_conf = self.spark._jsc.hadoopConfiguration()
-            fs_class = self.spark._jvm.org.apache.hadoop.fs.FileSystem
-            uri_class = self.spark._jvm.java.net.URI
-            fs = fs_class.get(uri_class(s3_base), hadoop_conf)
-            path_class = self.spark._jvm.org.apache.hadoop.fs.Path
-            statuses = fs.listStatus(path_class(s3_base))
-            subdirs = [s.getPath().getName() for s in statuses if s.isDirectory()]
-        except Exception:
-            subdirs = []
+        s3_base = f"s3a://{self.config.storage.bucket}/{s3_prefix}"
+        hadoop_conf = self.spark._jsc.hadoopConfiguration()
+        fs_class = self.spark._jvm.org.apache.hadoop.fs.FileSystem
+        uri_class = self.spark._jvm.java.net.URI
+        fs = fs_class.get(uri_class(s3_base), hadoop_conf)
+        path_class = self.spark._jvm.org.apache.hadoop.fs.Path
+        statuses = fs.listStatus(path_class(s3_base))
+        subdirs = [s.getPath().getName() for s in statuses if s.isDirectory()]
 
         skip = set(BARE_PARQUET_TABLES) | set(CALIBRATION_TABLES)
         for table_dir in sorted(subdirs):

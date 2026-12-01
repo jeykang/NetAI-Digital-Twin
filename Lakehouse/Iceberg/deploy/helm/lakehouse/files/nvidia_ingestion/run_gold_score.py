@@ -1,0 +1,1 @@
+../../../../../nvidia_ingestion/run_gold_score.py

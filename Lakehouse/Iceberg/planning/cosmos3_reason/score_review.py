@@ -85,12 +85,19 @@ def spearman(a, b):
 
 
 def auc(scores, labels):
-    pos = sum(labels); neg = len(labels) - pos
-    if not pos or not neg:
+    """Mann–Whitney ROC AUC, with half credit for equal scores."""
+    from bisect import bisect_left, bisect_right
+
+    pairs = list(zip(scores, labels))
+    positive = [score for score, label in pairs if label]
+    negative = sorted(score for score, label in pairs if not label)
+    if not positive or not negative:
         return float("nan")
-    order = sorted(range(len(scores)), key=lambda i: scores[i])
-    rsum = sum(r + 1 for r, i in enumerate(order) if labels[i])
-    return (rsum - pos * (pos + 1) / 2) / (pos * neg)
+    wins_twice = sum(
+        bisect_left(negative, score) + bisect_right(negative, score)
+        for score in positive
+    )
+    return wins_twice / (2 * len(positive) * len(negative))
 
 
 def main():

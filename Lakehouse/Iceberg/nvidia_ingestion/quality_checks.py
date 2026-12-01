@@ -27,7 +27,9 @@ from typing import Dict, List, Optional, Tuple
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import StringType, StructField, StructType
+from pyspark.sql.window import Window
 
+from .table_updates import replace_groups
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
 
 log = logging.getLogger("nvidia.quality")
@@ -174,13 +176,9 @@ class QualityChecker:
         ego_clips = self.spark.table(self._bronze("EgoMotion")).select("clip_id").distinct()
         missing_ego = universe.select("clip_id").join(ego_clips, on="clip_id", how="left_anti")
         n_missing_ego = missing_ego.count()
-        for r in missing_ego.limit(100).collect():
+        for r in missing_ego.toLocalIterator():
             results.append(QualityResult(r.clip_id, "missing_sensor", "FAIL",
                                          "No EgoMotion rows", "egomotion"))
-        if n_missing_ego > 100:
-            results.append(QualityResult("*", "missing_sensor_summary", "WARN",
-                                         f"{n_missing_ego} clips missing EgoMotion (first 100 only)",
-                                         "egomotion"))
         print(f"  EgoMotion: {n_missing_ego:,} clips missing")
 
         # -- Radar: actual distinct radar_name < per-clip expected ----------
@@ -196,14 +194,10 @@ class QualityChecker:
                     & (F.col("n_sensors") < F.col("expect_radars")))
         )
         n_low_radar = low_radar.count()
-        for r in low_radar.select("clip_id", "n_sensors", "expect_radars").limit(100).collect():
+        for r in low_radar.select("clip_id", "n_sensors", "expect_radars").toLocalIterator():
             results.append(QualityResult(
                 r.clip_id, "missing_sensor", "FAIL",
                 f"Only {r.n_sensors} radar sensors (expected {r.expect_radars})", "radar"))
-        if n_low_radar > 100:
-            results.append(QualityResult("*", "missing_sensor_summary", "WARN",
-                                         f"{n_low_radar} clips below expected radar count (first 100 only)",
-                                         "radar"))
         print(f"  Radar: {n_low_radar:,} clips below per-clip expected count")
         universe.unpersist()
         return results
@@ -255,12 +249,15 @@ class QualityChecker:
             .withColumn("clip_id", F.regexp_extract(F.input_file_name(), UUID_RE, 1))
             .filter(F.col("clip_id") != "")
         )
+        times = Window.partitionBy("clip_id").orderBy("timestamp")
         per_clip = (
-            ego.groupBy("clip_id")
+            ego.withColumn("gap_us", F.col("timestamp") - F.lag("timestamp").over(times))
+            .groupBy("clip_id")
             .agg(
                 F.min("timestamp").alias("min_ts"),
                 F.max("timestamp").alias("max_ts"),
                 F.count("timestamp").alias("n"),
+                F.max("gap_us").alias("max_gap_us"),
             )
             .filter(
                 # Thresholds tuned 2026-05-04 against actual distribution
@@ -271,6 +268,7 @@ class QualityChecker:
                 (F.col("min_ts") < -1_000_000)
                 | (F.col("max_ts") > 200_000_000)
                 | (F.col("n") < 1000)
+                | (F.col("max_gap_us") > 1_000_000)
             )
         )
         rows = per_clip.collect()
@@ -278,7 +276,7 @@ class QualityChecker:
         for r in rows:
             results.append(QualityResult(
                 r.clip_id, "timestamps", "FAIL",
-                f"min={r.min_ts}, max={r.max_ts}, n={r.n}", "egomotion"))
+                f"min={r.min_ts}, max={r.max_ts}, n={r.n}, max_gap_us={r.max_gap_us}", "egomotion"))
         print(f"  {len(results)} clips with timestamp anomalies")
         return results
 
@@ -432,9 +430,23 @@ def run_quality_pipeline(
         report_df = checker.run_all_checks(checks=checks)
 
         qr_table = f"{config.spark_catalog_name}.{config.nvidia.namespace_silver}.quality_report"
-        report_df.writeTo(qr_table).using("iceberg").tableProperty(
-            "format-version", "2"
-        ).createOrReplace()
+        if checks:
+            # One atomic row-level commit removes old results for the selected
+            # checks (including findings that have since resolved) and inserts the
+            # new ones. Findings from unselected checks stay in the same snapshot.
+            names = {
+                "missing_sensors": ["missing_sensor", "missing_sensor_summary", "missing_sensors"],
+                "timestamps": ["timestamps"],
+                "camera": ["camera_corrupt", "camera"],
+                "schema": ["schema_null_column", "schema_unreadable", "schema"],
+            }
+            replaced = sorted({name for check in checks for name in names[check]})
+            groups = spark.createDataFrame([(name,) for name in replaced], ["check_name"])
+            replace_groups(spark, qr_table, report_df, "check_name", groups)
+        else:
+            report_df.writeTo(qr_table).using("iceberg").tableProperty(
+                "format-version", "2"
+            ).createOrReplace()
         qr_count = spark.table(qr_table).count()
         fail_count = report_df.filter(F.col("status") == "FAIL").count()
         warn_count = report_df.filter(F.col("status") == "WARN").count()

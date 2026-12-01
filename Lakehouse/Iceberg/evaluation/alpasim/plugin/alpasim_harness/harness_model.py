@@ -59,20 +59,25 @@ class _AlpaSimSensorReader:
     def available(self):
         return list(self._by_cam)
 
+    def _history_frames(self, camera: str, t_us):
+        if any(t > self.max_t_us for t in t_us):
+            raise ValueError(f"{camera}: request past decision time {self.max_t_us}")
+        history = self._by_cam.get(camera) or []
+        selected = []
+        for t in t_us:
+            frame = max((f for f in history if f.timestamp_us <= t),
+                        key=lambda f: f.timestamp_us, default=None)
+            if frame is None:
+                return []
+            selected.append(frame)
+        return selected
+
     def frame_times(self, camera: str, t_us):
-        frames = self._by_cam.get(camera) or []
-        if not frames:
-            return []
-        return [min(frames, key=lambda f: abs(f.timestamp_us - t)).timestamp_us
-                for t in t_us]
+        return [f.timestamp_us for f in self._history_frames(camera, t_us)]
 
     def frames(self, camera: str, t_us):
-        frames = self._by_cam.get(camera) or []
-        if not frames:
-            return []
         out = []
-        for t in t_us:
-            f = min(frames, key=lambda fr: abs(fr.timestamp_us - t))
+        for f in self._history_frames(camera, t_us):
             img = f.image
             if isinstance(img, torch.Tensor):
                 img = img.detach().cpu().numpy()

@@ -63,11 +63,20 @@ def struggle(clip_id, blank=False, first=False):
     del inp; torch.cuda.empty_cache()
     return spread, ade, ent
 
-def auc(rows,k):
-    pos=[r[k] for r in rows if r['ood'] and r.get(k) is not None]; neg=[r[k] for r in rows if not r['ood'] and r.get(k) is not None]
-    if not pos or not neg: return float('nan')
-    al=sorted([r for r in rows if r.get(k) is not None],key=lambda r:r[k]); rsum=sum(i+1 for i,r in enumerate(al) if r['ood'])
-    return (rsum-len(pos)*(len(pos)+1)/2)/(len(pos)*len(neg))
+def auc(rows, k):
+    """Mann–Whitney ROC AUC, with half credit for equal scores."""
+    from bisect import bisect_left, bisect_right
+
+    pairs = [(row[k], row["ood"]) for row in rows if row.get(k) is not None]
+    positive = [score for score, label in pairs if label]
+    negative = sorted(score for score, label in pairs if not label)
+    if not positive or not negative:
+        return float("nan")
+    wins_twice = sum(
+        bisect_left(negative, score) + bisect_right(negative, score)
+        for score in positive
+    )
+    return wins_twice / (2 * len(positive) * len(negative))
 def rank(xs):
     o=sorted(range(len(xs)),key=lambda i:xs[i]);r=[0.]*len(xs);i=0
     while i<len(xs):

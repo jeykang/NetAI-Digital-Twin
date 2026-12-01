@@ -13,7 +13,7 @@ spec:
     requests: { storage: {{ .Values.rawData.size | quote }} }
 ---
 {{- end }}
-# Long-running Spark pod with the ingestion code baked in. `kubectl exec` into it to
+# Long-running Spark pod with the ingestion packages on its Python path. `kubectl exec` into it to
 # run the pipeline (register_bronze -> pipeline -> run_gold_score) against the raw data
 # mounted read-only — the K8s analogue of `docker exec spark-iceberg spark-submit ...`.
 apiVersion: apps/v1
@@ -33,14 +33,31 @@ spec:
         - name: spark
           image: {{ .Values.spark.image | quote }}
           imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+          workingDir: /opt/spark
           command: ["sleep", "infinity"]
+          env:
+            - { name: PYTHONPATH, value: /opt/spark }
           envFrom: {{- include "lakehouse.envFrom" . | nindent 12 }}
           resources: {{- toYaml .Values.spark.resources | nindent 12 }}
           volumeMounts:
             - name: rawdata
               mountPath: {{ .Values.rawData.mountPath | quote }}
               readOnly: true
+            {{- if .Values.spark.mountCoreCode }}
+            {{- range $pkg := list "nvidia_ingestion" "kaist_ingestion" }}
+            - name: {{ $pkg | replace "_" "-" }}
+              mountPath: /opt/spark/{{ $pkg }}
+              readOnly: true
+            {{- end }}
+            {{- end }}
       volumes:
+        {{- if .Values.spark.mountCoreCode }}
+        {{- range $pkg := list "nvidia_ingestion" "kaist_ingestion" }}
+        - name: {{ $pkg | replace "_" "-" }}
+          configMap:
+            name: {{ $.Release.Name }}-{{ $pkg | replace "_" "-" }}
+        {{- end }}
+        {{- end }}
         - name: rawdata
           persistentVolumeClaim:
             claimName: {{ include "lakehouse.rawDataClaim" . }}

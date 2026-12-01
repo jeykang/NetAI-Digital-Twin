@@ -100,59 +100,6 @@ class QueryBenchResult:
     extra: Dict[str, Any] = field(default_factory=dict)
 
 
-# ── Camera symlink helper ─────────────────────────────────────────────
-def _prepare_camera_symlinks(fuse_root: str) -> Dict[str, str]:
-    """Create symlink directories that separate camera parquet types.
-
-    add_files() reads all parquets in a directory, but camera FUSE dirs
-    contain both .timestamps.parquet and .blurred_boxes.parquet with
-    different schemas. This creates filtered symlink dirs.
-
-    Returns a dict mapping table_name -> symlink_dir_path.
-    """
-    cam_fuse = os.path.join(fuse_root, "camera")
-    if not os.path.isdir(cam_fuse):
-        return {}
-
-    filter_root = "/tmp/nvidia-fuse-filtered/camera"
-    result = {}
-
-    for sensor in sorted(os.listdir(cam_fuse)):
-        sensor_dir = os.path.join(cam_fuse, sensor)
-        if not os.path.isdir(sensor_dir):
-            continue
-
-        safe = sensor.replace("-", "_")
-
-        for suffix, label in [
-            (".timestamps.parquet", f"cam_{safe}_ts"),
-            (".blurred_boxes.parquet", f"cam_{safe}_blur"),
-        ]:
-            out_dir = os.path.join(filter_root, label)
-            os.makedirs(out_dir, exist_ok=True)
-
-            # Clear old symlinks
-            for old in os.listdir(out_dir):
-                os.remove(os.path.join(out_dir, old))
-
-            # Create symlinks from all chunk subdirs
-            for chunk_dir in sorted(globmod.glob(os.path.join(sensor_dir, "*.zip"))):
-                if not os.path.isdir(chunk_dir):
-                    continue
-                for f in globmod.glob(os.path.join(chunk_dir, f"*{suffix}")):
-                    link = os.path.join(out_dir, os.path.basename(f))
-                    if not os.path.exists(link):
-                        os.symlink(f, link)
-
-            count = len(os.listdir(out_dir))
-            if count > 0:
-                result[label] = out_dir
-                print(f"  [SYMLINK] {label}: {count} files -> {out_dir}")
-
-    return result
-
-
-# ── Ingestion ─────────────────────────────────────────────────────────
 def run_ingestion_with_benchmarks(
     fuse_root: str = FUSE_ROOT,
 ) -> Tuple[List[PhaseResult], Dict]:
@@ -221,37 +168,17 @@ def run_ingestion_with_benchmarks(
                     table_name, f"radar/{sensor}", fuse_root=fuse_root,
                 )
 
-    # Camera metadata — needs symlink filtering
-    print("\n[CAMERA] Preparing symlink directories for schema separation...")
-    cam_tables = _prepare_camera_symlinks(fuse_root)
-    for table_name, symlink_dir in cam_tables.items():
-        print(f"[REGISTER] {table_name}")
-        if tracker_b:
-            tracker_b.begin("bronze", table_name)
-        full = f"{cfg.spark_catalog_name}.{cfg.nvidia.namespace_bronze}.{table_name}"
-        uri = f"file://{symlink_dir}"
-        try:
-            df = spark.read.parquet(uri)
-            bytes_in = 0  # skip per-file stat on FUSE symlinks (slow over NFS)
-            df.limit(0).writeTo(full).using("iceberg").tableProperty(
-                "format-version", "2"
-            ).createOrReplace()
-            spark.sql(
-                f"CALL {cfg.spark_catalog_name}.system.add_files("
-                f"  table => '{full}',"
-                f"  source_table => '`parquet`.`{uri}`'"
-                f")"
-            )
-            rows = spark.table(full).count()
-            bronze_results[table_name] = rows
-            if tracker_b:
-                tracker_b.end(rows_out=rows, bytes_in=bytes_in)
-            print(f"  [DONE] {full}: {rows:,} rows")
-        except Exception as e:
-            print(f"  [ERROR] {table_name}: {e}")
-            bronze_results[table_name] = 0
-            if tracker_b:
-                tracker_b.end()
+    cam_root = os.path.join(fuse_root, "camera")
+    if os.path.isdir(cam_root):
+        for sensor in sorted(os.listdir(cam_root)):
+            if not os.path.isdir(os.path.join(cam_root, sensor)):
+                continue
+            safe = sensor.replace("-", "_")
+            for suffix, label in ((".timestamps.parquet", "ts"), (".blurred_boxes.parquet", "blur")):
+                name = f"cam_{safe}_{label}"
+                bronze_results[name] = registrar.register_fuse_sensor(
+                    name, f"camera/{sensor}", suffix, fuse_root=fuse_root,
+                )
 
     bronze_wall = time.time() - bronze_t0
     bronze_mem = bronze_sampler.stop()

@@ -19,6 +19,9 @@ import { generateSimulatedRuns, deriveSummaries } from '../simulatedData';
 export default function transformProps(chartProps: ChartProps): DatabannPipelinesChartProps {
   const { width, height, formData, queriesData } = chartProps;
   const fd = formData as unknown as DatabannPipelinesFormData;
+  const now = Date.now();
+  const windowHours = fd.lookback_hours > 0 ? fd.lookback_hours : 24;
+  const cutoff = now - windowHours * 3600_000;
 
   // ------------------------------------------------------------------
   // If real query data is present, use it.  Otherwise fall back to the
@@ -55,10 +58,14 @@ export default function transformProps(chartProps: ChartProps): DatabannPipeline
     }));
   } else {
     // ── Simulated placeholder data ────────────────────────────────────
-    runs = generateSimulatedRuns();
+    runs = generateSimulatedRuns(80, now);
   }
 
   // Apply client-side filters from the control panel
+  runs = runs.filter(run => {
+    const timestamp = Date.parse(run.triggered_at);
+    return timestamp >= cutoff && timestamp <= now;
+  });
   if (fd.pipeline_filter) {
     const f = fd.pipeline_filter.toLowerCase();
     runs = runs.filter(r => r.pipeline_name.toLowerCase().includes(f));
@@ -66,11 +73,14 @@ export default function transformProps(chartProps: ChartProps): DatabannPipeline
   if (fd.status_filter) {
     runs = runs.filter(r => r.status === fd.status_filter);
   }
+  runs.sort((a, b) => Date.parse(b.triggered_at) - Date.parse(a.triggered_at));
+  const summaries: PipelineSummary[] = deriveSummaries(runs, windowHours);
+  if (fd.show_steps === false) {
+    runs = runs.map(run => ({ ...run, steps: undefined }));
+  }
   if (fd.row_limit) {
     runs = runs.slice(0, fd.row_limit);
   }
-
-  const summaries: PipelineSummary[] = deriveSummaries(runs);
 
   return { width, height, formData: fd, runs, summaries };
 }

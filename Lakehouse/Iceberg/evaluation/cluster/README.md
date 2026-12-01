@@ -28,8 +28,9 @@ whether they carry 40 GB or 80 GB cards is still unknown — worth checking, bec
 ## Runbook
 
 ```bash
-# 1. environment on /scratch (detached; ~20 min)
-python cosmos_augmentation/cluster.py "nohup bash $E/setup_env.sh > $E/env.log 2>&1 &"
+# 1. build the Singularity image locally and stage it for eval.sbatch
+apptainer build --fakeroot /tmp/alpamayo_eval.sif evaluation/cluster/alpamayo.def
+python evaluation/cluster/ship_sif.py /tmp/alpamayo_eval.sif
 
 # 2. weights (detached; 22 GB for R1, ~68 GB for Alpamayo2)
 python cosmos_augmentation/cluster.py \
@@ -72,9 +73,9 @@ Use `TAG` whenever the horizon differs, or runs overwrite each other's parquet.
 
 ## Notes and traps
 
-- **No container.** The Cosmos work showed a bare conda env on `/scratch` is enough
-  here; the login node cannot build images, so avoiding a SIF removes the
-  build-locally-then-transfer step entirely.
+- **Evaluation image.** `eval.sbatch` runs `singularity exec --nv` against
+  `$CLUSTER_HOME/alpamayo_eval/alpamayo_eval.sif`. Build the image on a
+  host with Apptainer and stage it before submitting an evaluation.
 - **flash-attn is not installed** (needs nvcc, absent on the login node). 1.5 falls
   back to SDPA, R1 to eager. Verify Alpamayo2's attention support *before* booking a
   node: if it also lacks SDPA, eager attention will push peak memory above the 72 GB

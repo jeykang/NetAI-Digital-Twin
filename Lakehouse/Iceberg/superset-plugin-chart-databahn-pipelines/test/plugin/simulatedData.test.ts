@@ -19,7 +19,7 @@ describe('simulatedData', () => {
   it('produces deterministic output (same seed)', () => {
     const a = generateSimulatedRuns(10);
     const b = generateSimulatedRuns(10);
-    expect(a.map(r => r.run_id)).toEqual(b.map(r => r.run_id));
+    expect(a).toEqual(b);
   });
 
   it('deriveSummaries groups runs by pipeline', () => {

@@ -21,7 +21,6 @@ import argparse
 import importlib
 import json
 import os
-import random
 import statistics as st
 import sys
 import time
@@ -31,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adapters                     # noqa: E402
 import evaluator                    # noqa: E402
 import policies as P                # noqa: E402
+from selection import select_clips as choose_clips  # noqa: E402
 
 
 def load_policy(spec: str, adapter):
@@ -44,22 +44,7 @@ def load_policy(spec: str, adapter):
 
 
 def select_clips(a, adapter):
-    if a.clips_file:
-        ids = [l.strip().split(",")[0] for l in open(a.clips_file) if l.strip()]
-    elif a.clips_from_parquet:
-        import pyarrow.parquet as pq
-        cols = ["clip_id"] + ([a.rank_col] if a.rank_col else [])
-        d = pq.read_table(a.clips_from_parquet, columns=cols).to_pydict()
-        ids = list(d["clip_id"])
-        if a.rank_col:
-            ids = [c for _, c in sorted(zip(d[a.rank_col], ids), reverse=True)]
-            if a.top_frac:
-                ids = ids[:max(1, int(len(ids) * a.top_frac))]
-    else:
-        ids = list(adapter.list_clips())
-    if a.shuffle:
-        random.Random(a.seed).shuffle(ids)
-    return ids[:a.limit] if a.limit else ids
+    return choose_clips(a, adapter.list_clips if adapter is not None else None)
 
 
 def _model_stats(policy) -> dict:
@@ -172,7 +157,9 @@ def main():
     el = time.time() - t0
     if not rows:
         raise SystemExit("[eval] no clips scored — check the adapter root / clip ids")
-    decisions = [dict(d, clip_id=r["clip_id"], policy=r["policy"]) for r in rows for d in r.pop("_decisions", [])]
+    decisions = [dict(d, clip_id=r["clip_id"], policy=r["policy"], dataset=r["dataset"],
+                      horizon_s=r["horizon_s"], dt_s=r["dt_s"])
+                 for r in rows for d in r.pop("_decisions", [])]
 
     print(f"\n===== MF-PDMS  policy={policy.name}  n={len(rows)} clips "
           f"({el/len(rows):.3f}s/clip) =====")

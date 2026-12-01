@@ -151,7 +151,7 @@ def main():
         print("\n[CLEANUP] Dropping test namespace")
         for t in ["clip_index", "sensor_extrinsics", "radar_test"]:
             try:
-                spark.sql(f"DROP TABLE IF EXISTS {cat}.{ns}.{t} PURGE")
+                spark.sql(f"DROP TABLE IF EXISTS {cat}.{ns}.{t}")
             except Exception:
                 pass
         spark.sql(f"DROP NAMESPACE IF EXISTS {cat}.{ns}")

@@ -75,6 +75,8 @@ def main():
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     sha = _git_sha()
     for r in rows:
+        # Pairing evidence stays in the run parquet; keep the Iceberg append schema stable.
+        r.pop("decision_ids", None)
         r.update(run_id=run_id, evaluated_at=stamp, code_sha=sha)
     print(f"[publish] {len(rows)} rows  run_id={run_id}  policy={rows[0]['policy']}")
     if a.dry_run:

@@ -1,0 +1,28 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-catalog-setup
+  labels: {{- include "lakehouse.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "2"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 10
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: setup
+          image: {{ .Values.polaris.setupImage | quote }}
+          envFrom:
+            - configMapRef: { name: {{ .Release.Name }}-config }
+          env:
+            {{- range list "POLARIS_ROOT_CLIENT_ID" "POLARIS_ROOT_CLIENT_SECRET" }}
+            - name: {{ . }}
+              valueFrom: { secretKeyRef: { name: {{ include "lakehouse.secretName" $ }}, key: {{ . }} } }
+            {{- end }}
+          command: ["python3", "-c"]
+          args:
+            - |
+              {{- .Files.Get "files/ensure_catalog.py" | nindent 14 }}

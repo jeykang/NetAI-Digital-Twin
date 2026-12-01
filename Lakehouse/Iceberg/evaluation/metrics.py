@@ -151,16 +151,19 @@ def no_collision(poses: List[Pose], agents: Dict[str, List[AgentBox]],
 
 
 def time_to_collision(poses: List[Pose], agents: Dict[str, List[AgentBox]],
-                      el: float, ew: float) -> float:
+                      el: float, ew: float, start: Optional[Pose] = None) -> float:
     """TTC in {0,1}: 0 if a constant-velocity projection from any planned pose
     collides within TTC_HORIZON_S. Ego is projected along its own planned path."""
     n = len(poses)
     for i, p in enumerate(poses):
         if i + 1 < n:
-            dt = max(1e-3, (poses[i + 1].t_us - p.t_us) / 1e6)
-            evx, evy = (poses[i + 1].x - p.x) / dt, (poses[i + 1].y - p.y) / dt
+            before, after = p, poses[i + 1]
         else:
-            evx = evy = 0.0
+            before, after = (poses[i - 1] if i else start), p
+        evx = evy = 0.0
+        if before is not None and after.t_us > before.t_us:
+            dt = (after.t_us - before.t_us) / 1e6
+            evx, evy = (after.x - before.x) / dt, (after.y - before.y) / dt
         steps = int(TTC_HORIZON_S / TTC_DT)
         for track in agents.values():
             a = agent_at(track, p.t_us)
@@ -295,10 +298,11 @@ def mf_pdms(poses: List[Pose], human: List[Pose], history: List[Pose],
             agents: Dict[str, List[AgentBox]], el: float, ew: float) -> dict:
     """All five sub-metrics plus the aggregate, as a flat dict."""
     nc, diag = no_collision(poses, agents, el, ew)
+    origin = history[-1:]  # planned waypoints and recorded future both start at this ego pose
     sub = {
         "nc": nc,
-        "ttc": time_to_collision(poses, agents, el, ew),
-        "ep": ego_progress(poses, human),
+        "ttc": time_to_collision(poses, agents, el, ew, history[-1] if history else None),
+        "ep": ego_progress(origin + poses, origin + human),
         "hc": history_comfort(poses, history),
         "ec": extended_comfort(poses),
     }

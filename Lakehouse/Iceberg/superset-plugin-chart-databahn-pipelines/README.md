@@ -33,7 +33,7 @@ in the chart area.
 
 Because we don't yet have access to the real Databahn database or API, the
 plugin ships with a **deterministic simulated-data generator** that produces
-realistic-looking pipeline runs, so the UI can be evaluated immediately.
+the same set of runs for a given reference time. The chart uses the current time and filters to the selected lookback window before deriving summaries.
 
 ---
 
@@ -99,7 +99,7 @@ Derived from runs; one record per pipeline:
 - Total / successful / failed / cancelled / timeout / running / queued counts
 - Success rate, avg duration, p50/p90/p99 duration
 - Last run timestamp & status
-- Throughput (runs/hour)
+- Throughput (matching runs divided by the lookback window in hours)
 
 ---
 

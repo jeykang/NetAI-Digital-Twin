@@ -68,10 +68,14 @@ def hallucination_gate(day_mp4, aug_mp4, idxs=(30, 60, 90), tol=0.34):
     """Compare detections in the (trimmed) original vs the augmented clip on matched
     frames. PASS if the augmentation did not ADD agents (aug_ndet - day_ndet <= tol).
     tol allows ~1/3 frame of slack (one spurious det in one of 3 frames)."""
-    dn = np.mean([_ndet(f)[0] for f in _frames_at(day_mp4, idxs)] or [0.0])
-    an = np.mean([_ndet(f)[0] for f in _frames_at(aug_mp4, idxs)] or [0.0])
-    dc = np.mean([_ndet(f)[1] for f in _frames_at(day_mp4, idxs)] or [0.0])
-    ac = np.mean([_ndet(f)[1] for f in _frames_at(aug_mp4, idxs)] or [0.0])
+    day_frames = _frames_at(day_mp4, idxs)
+    aug_frames = _frames_at(aug_mp4, idxs)
+    if len(idxs) == 0 or len(day_frames) != len(idxs) or len(aug_frames) != len(idxs):
+        return {"day_ndet": 0.0, "aug_ndet": 0.0, "added": 0.0, "day_conf": 0.0,
+                "aug_conf": 0.0, "harder": False, "passed": False,
+                "reason": "could not decode all matched frames"}
+    dn, dc = np.mean([_ndet(frame) for frame in day_frames], axis=0)
+    an, ac = np.mean([_ndet(frame) for frame in aug_frames], axis=0)
     return {"day_ndet": round(float(dn), 2), "aug_ndet": round(float(an), 2),
             "added": round(float(an - dn), 2), "day_conf": round(float(dc), 3),
             "aug_conf": round(float(ac), 3), "harder": bool(ac < dc or an < dn),

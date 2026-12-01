@@ -29,7 +29,11 @@ Strategy notes:
 """
 from __future__ import annotations
 
+import shutil
+import tempfile
 import time
+import zipfile
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from pyspark.sql import DataFrame, SparkSession
@@ -38,6 +42,7 @@ from pyspark.sql.types import (
     ArrayType, BooleanType, IntegerType, LongType, StringType, StructField, StructType,
 )
 
+from .table_updates import ensure_table, replace_groups
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
 
 
@@ -112,13 +117,17 @@ def _session_id(chunk_col):
 
 class CanonicalBronzeBuilder:
     def __init__(self, spark: SparkSession, cfg: NvidiaPipelineConfig,
-                 tracker=None, limit_clips: int = 0):
+                 tracker=None, limit_clips: int = 0, raw_namespace: Optional[str] = None):
         self.spark = spark
         self.cfg = cfg
         self.tracker = tracker
         self.limit_clips = limit_clips
         self.cat = cfg.spark_catalog_name
         self.ns = cfg.nvidia.namespace_bronze
+        self.raw_ns = self.ns if raw_namespace is None else raw_namespace
+
+    def _raw(self, name: str) -> str:
+        return f"{self.cat}.{self.raw_ns}.{name}"
 
     def _full(self, name: str) -> str:
         return f"{self.cat}.{self.ns}.{name}"
@@ -149,7 +158,7 @@ class CanonicalBronzeBuilder:
     def build_session(self) -> int:
         """340 rows: one per chunk, with clip_id_list as JSON-encoded array."""
         t0 = self._begin("canonical-session", "Session")
-        clip_index = self.spark.table(self._full("clip_index"))
+        clip_index = self.spark.table(self._raw("clip_index"))
         df = (
             clip_index
             .groupBy("chunk")
@@ -167,8 +176,8 @@ class CanonicalBronzeBuilder:
     def build_clip(self) -> int:
         """310,895 rows: clip_index ⨝ data_collection."""
         t0 = self._begin("canonical-clip", "Clip")
-        clip_index = self.spark.table(self._full("clip_index"))
-        data_coll = self.spark.table(self._full("data_collection"))
+        clip_index = self.spark.table(self._raw("clip_index"))
+        data_coll = self.spark.table(self._raw("data_collection"))
         joined = clip_index.alias("ci").join(
             data_coll.alias("dc"), on="clip_id", how="left"
         )
@@ -202,9 +211,9 @@ class CanonicalBronzeBuilder:
     def build_calibration(self) -> int:
         """Per (clip_id, sensor_name): extrinsics + camera_intrinsics merged."""
         t0 = self._begin("canonical-calibration", "Calibration")
-        cam_int = self.spark.table(self._full("camera_intrinsics"))
-        sen_ext = self.spark.table(self._full("sensor_extrinsics"))
-        veh_dim = self.spark.table(self._full("vehicle_dimensions"))
+        cam_int = self.spark.table(self._raw("camera_intrinsics"))
+        sen_ext = self.spark.table(self._raw("sensor_extrinsics"))
+        veh_dim = self.spark.table(self._raw("vehicle_dimensions"))
 
         # camera_intrinsics → JSON of all intrinsic params
         cam_int_j = cam_int.select(
@@ -250,11 +259,11 @@ class CanonicalBronzeBuilder:
         numbers don't match the real data layout, so we can't use it directly.
         """
         t0 = self._begin("canonical-camera", "Camera")
-        clip_index = self.spark.table(self._full("clip_index")).select("clip_id", "chunk")
+        clip_index = self.spark.table(self._raw("clip_index")).select("clip_id", "chunk")
         src_root = self.cfg.nvidia.source_path
         parts: List[DataFrame] = []
         for sensor in CAMERA_SENSORS:
-            tbl = self._full(f"cam_{sensor}_ts")
+            tbl = self._raw(f"cam_{sensor}_ts")
             try:
                 src = self.spark.table(tbl)
             except Exception as e:
@@ -295,7 +304,7 @@ class CanonicalBronzeBuilder:
     def build_lidar(self) -> int:
         """6.16M rows from lidar table; clip_id from filename."""
         t0 = self._begin("canonical-lidar", "Lidar")
-        src = self.spark.table(self._full("lidar"))
+        src = self.spark.table(self._raw("lidar"))
         path = F.input_file_name()
         df = src.select(
             _clip_id_from_path(path).alias("clip_id"),
@@ -319,7 +328,7 @@ class CanonicalBronzeBuilder:
         t0 = self._begin("canonical-radar", "Radar")
         parts: List[DataFrame] = []
         for sensor in RADAR_SENSORS:
-            tbl = self._full(f"radar_{sensor}")
+            tbl = self._raw(f"radar_{sensor}")
             try:
                 src = self.spark.table(tbl)
             except Exception as e:
@@ -347,8 +356,8 @@ class CanonicalBronzeBuilder:
     def build_egomotion(self) -> int:
         """Per-row egomotion with clip_id+session_id+frame_id derived."""
         t0 = self._begin("canonical-egomotion", "EgoMotion")
-        src = self.spark.table(self._full("egomotion"))
-        clip_index = self.spark.table(self._full("clip_index")).select("clip_id", "chunk")
+        src = self.spark.table(self._raw("egomotion"))
+        clip_index = self.spark.table(self._raw("clip_index")).select("clip_id", "chunk")
         path = F.input_file_name()
         annotated = (
             src.select(
@@ -382,7 +391,7 @@ class CanonicalBronzeBuilder:
         t0 = self._begin("canonical-frame", "Frame")
 
         # Egomotion
-        ego = self.spark.table(self._full("egomotion"))
+        ego = self.spark.table(self._raw("egomotion"))
         ego_path = F.input_file_name()
         ego_pairs = (ego.select(
             _clip_id_from_path(ego_path).alias("clip_id"),
@@ -390,7 +399,7 @@ class CanonicalBronzeBuilder:
         ).filter(F.col("clip_id") != "").distinct())
 
         # Lidar
-        lid = self.spark.table(self._full("lidar"))
+        lid = self.spark.table(self._raw("lidar"))
         lid_pairs = (lid.select(
             _clip_id_from_path(F.input_file_name()).alias("clip_id"),
             F.col("spin_start_timestamp").alias("sensor_timestamp"),
@@ -399,7 +408,7 @@ class CanonicalBronzeBuilder:
         # Cameras
         cam_pairs_list: List[DataFrame] = []
         for sensor in CAMERA_SENSORS:
-            tbl = self._full(f"cam_{sensor}_ts")
+            tbl = self._raw(f"cam_{sensor}_ts")
             try:
                 src = self.spark.table(tbl)
             except Exception:
@@ -412,7 +421,7 @@ class CanonicalBronzeBuilder:
         # Radar
         rad_pairs_list: List[DataFrame] = []
         for sensor in RADAR_SENSORS:
-            tbl = self._full(f"radar_{sensor}")
+            tbl = self._raw(f"radar_{sensor}")
             try:
                 src = self.spark.table(tbl)
             except Exception:
@@ -452,17 +461,77 @@ class CanonicalBronzeBuilder:
             ("HDMap", _hdmap_schema()),
             ("Session_EgoMotion", _session_egomotion_schema()),
             ("Category", _category_schema()),
-            ("DynamicObject", _dynamic_object_schema()),
             ("Occupancy", _occupancy_schema()),
             ("Motion", _motion_schema()),
         ]:
             results[name] = self._build_empty_with_schema(name, schema)
+        results["DynamicObject"] = self.build_dynamic_objects()
         return results
+
+    def build_dynamic_objects(self) -> int:
+        """Refresh supplied obstacle labels, retaining annotations for other clips.
+
+        NVIDIA distributes per-clip Parquets inside per-chunk ZIPs. Expanded
+        Parquets and files already in canonical form are also valid input.
+        """
+        root = Path(self.cfg.nvidia.source_path) / "labels" / "obstacle.offline"
+        full = self._full("DynamicObject")
+        ensure_table(self.spark, full, _dynamic_object_schema())
+        for archive_path in sorted(root.rglob("*.zip")):
+            if not archive_path.is_file():
+                continue
+            with tempfile.TemporaryDirectory(prefix="nvidia-labels-") as scratch:
+                members = []
+                with zipfile.ZipFile(archive_path) as archive:
+                    for index, entry in enumerate(archive.infolist()):
+                        if not entry.filename.endswith(".parquet"):
+                            continue
+                        # Only the basename is needed for clip identity. Keep
+                        # each file in its own private directory.
+                        dest = Path(scratch) / str(index) / Path(entry.filename).name
+                        dest.parent.mkdir()
+                        with archive.open(entry) as source, dest.open("wb") as out:
+                            shutil.copyfileobj(source, out)
+                        members.append(str(dest))
+                if members:
+                    self._refresh_object_files(full, members)
+        expanded = sorted(str(path) for path in root.rglob("*.parquet") if path.is_file())
+        if expanded:
+            self._refresh_object_files(full, expanded)
+        return self.spark.table(full).count()
+
+    def _refresh_object_files(self, table: str, paths: List[str]):
+        data = self.spark.read.option("mergeSchema", "true").parquet(*paths)
+        schema = _dynamic_object_schema()
+        incoming = self.spark.createDataFrame([], schema)
+        canonical = set(schema.names).issubset(data.columns)
+        if canonical:
+            incoming = data.filter(F.col("frame_id").isNotNull()).select(*schema.names)
+        if "timestamp_us" in data.columns:
+            clip_id = F.regexp_extract(F.col("_metadata.file_name"), r"^([^/]+)\.obstacle\.offline\.parquet$", 1)
+            if "clip_id" in data.columns:
+                clip_id = F.coalesce(F.col("clip_id"), clip_id)
+            box = ["center_x", "center_y", "center_z", "size_x", "size_y", "size_z",
+                   "orientation_x", "orientation_y", "orientation_z", "orientation_w"]
+            raw = data.filter(F.col("timestamp_us").isNotNull()).select(
+                clip_id.alias("clip_id"), _frame_id(clip_id, F.col("timestamp_us")).alias("frame_id"),
+                F.to_json(F.array(*box)).alias("boxes_3d"), F.col("label_class").alias("category"))
+            incoming = incoming.unionByName(raw)
+        elif not canonical:
+            raise ValueError("Unrecognized obstacle annotation schema")
+        incoming = incoming.distinct().persist()
+        try:
+            if incoming.filter(F.col("clip_id").isNull() | (F.col("clip_id") == "")).take(1):
+                raise ValueError("Obstacle annotations require a clip_id or a per-clip filename")
+            replace_groups(self.spark, table, incoming, "clip_id", incoming.select("clip_id"))
+        finally:
+            incoming.unpersist()
 
     def _build_empty_with_schema(self, table: str, schema: StructType) -> int:
         t0 = self._begin(f"canonical-empty-{table.lower()}", table)
-        empty_df = self.spark.createDataFrame([], schema)
-        n = self._write(empty_df, table)
+        full = self._full(table)
+        ensure_table(self.spark, full, schema)
+        n = self.spark.table(full).count()
         self._end(t0, table, n)
         return n
 
@@ -497,7 +566,7 @@ class CanonicalBronzeBuilder:
             old += [f"cam_{s}_ts", f"cam_{s}_blur"]
         dropped = []
         for t in old:
-            full = self._full(t)
+            full = self._raw(t)
             try:
                 self.spark.sql(f"DROP TABLE IF EXISTS {full}")  # NO PURGE
                 dropped.append(full)
@@ -587,13 +656,14 @@ def run_canonical_build(
     tracker=None,
     drop_old: bool = False,
     limit_clips: int = 0,
+    raw_namespace: Optional[str] = None,
 ) -> Dict[str, int]:
     if config is None:
         config = NvidiaPipelineConfig()
     spark = build_spark_session(config, app_name="nvidia-canonical-bronze")
     try:
         create_namespaces(spark, config)
-        b = CanonicalBronzeBuilder(spark, config, tracker=tracker, limit_clips=limit_clips)
+        b = CanonicalBronzeBuilder(spark, config, tracker=tracker, limit_clips=limit_clips, raw_namespace=raw_namespace)
         results = b.build_all()
         if drop_old:
             print("\n[FINALIZE] dropping old Bronze tables ...", flush=True)

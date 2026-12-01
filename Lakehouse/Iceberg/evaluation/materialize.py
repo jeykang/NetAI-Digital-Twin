@@ -35,14 +35,19 @@ from __future__ import annotations
 
 import argparse
 import csv
+import fcntl
 import json
 import os
 import shutil
 import subprocess
 import sys
 import time
+import tempfile
+from pathlib import Path
 
 import pyarrow.parquet as pq
+
+from selection import select_clips
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ALPASIM = os.path.join(HERE, "alpasim")
@@ -56,22 +61,6 @@ HUGSIM = os.path.join(HERE, "hugsim")
 
 
 # ----------------------------------------------------------------------------- selection
-def select_clips(a) -> list[str]:
-    if a.clips_file:
-        return [l.strip() for l in open(a.clips_file) if l.strip()]
-    t = pq.read_table(a.clips_from_parquet).to_pydict()
-    ids = t["clip_id"]
-    if a.rank_col:
-        score = t[a.rank_col]
-        order = sorted(range(len(ids)), key=lambda i: -(score[i] if score[i] is not None else -1e9))
-        ids = [ids[i] for i in order]
-    if a.top_frac:
-        ids = ids[: max(1, int(round(a.top_frac * len(ids))))]
-    if a.limit:
-        ids = ids[: a.limit]
-    return ids
-
-
 def triage(clips: list[str], path: str, budget: float) -> tuple[list[str], dict]:
     """The dial: keep the top `budget` (fraction <= 1, or a count) of clips by p_fail."""
     t = pq.read_table(path, columns=["clip_id", "p_fail"]).to_pydict()
@@ -97,43 +86,101 @@ def newest_artifacts() -> dict[str, dict]:
     return best
 
 
-def mode_nurec(clips, out_dir, download: bool):
+def publish_nurec(out, staged, manifest):
+    """Replace only previously served artifacts. A failed publication restores the prior set."""
+    manifest_file = out / "manifest.json"
+    (staged / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    lock = os.open(out, os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = json.loads(manifest_file.read_text()) if manifest_file.exists() else {}
+        prior_scenes = previous.get("served", []) if previous.get("mode") == "nurec" else []
+        owned = {out / (r["uuid"] + ".usdz") for r in prior_scenes}
+        existing = set(out.rglob("*.usdz"))
+        # Older versions downloaded a second hard link under .hf/ inside the serving tree.
+        prior_inodes = set()
+        for path in existing & owned:
+            stat = path.stat()
+            prior_inodes.add((stat.st_dev, stat.st_ino))
+        for path in (out / ".hf").rglob("*.usdz"):
+            stat = path.stat()
+            if (stat.st_dev, stat.st_ino) in prior_inodes:
+                owned.add(path)
+        if existing - owned:
+            raise ValueError(f"Unmanaged USDZ in {out}; choose a dedicated serving directory")
+        backup = staged / "previous"
+        backup.mkdir()
+        for asset in existing:
+            saved = backup / asset.relative_to(out).with_suffix(".usdz.prior")
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            os.link(asset, saved)
+        installed = []
+        try:
+            wanted = set()
+            for source in staged.glob("*.usdz.pending"):
+                target = out / source.name.removesuffix(".pending")
+                os.replace(source, target)
+                installed.append(target)
+                wanted.add(target)
+            for obsolete in existing - wanted:
+                obsolete.unlink()
+            os.replace(staged / "manifest.json", manifest_file)
+        except OSError:
+            for asset in installed:
+                if asset not in existing:
+                    asset.unlink(missing_ok=True)
+            for old in backup.rglob("*.prior"):
+                os.replace(old, out / old.relative_to(backup).with_suffix(""))
+            raise
+    finally:
+        os.close(lock)
+
+
+def mode_nurec(clips, out_dir, download: bool, triage_record=None):
     cat = newest_artifacts()
-    os.makedirs(out_dir, exist_ok=True)
-    served, missing_artifact, to_download = [], [], []
-    for c in clips:
-        r = cat.get(c)
-        if r is None:
-            missing_artifact.append(c); continue
-        src = os.path.join(USDZ_CACHE, f"{r['uuid']}.usdz")
-        dst = os.path.join(out_dir, f"{r['uuid']}.usdz")
-        if os.path.exists(src):
-            if not os.path.exists(dst):
-                os.link(src, dst)           # hardlink: symlinks do not resolve inside the bind mount
-            served.append({"clip_id": c, "uuid": r["uuid"], "hf_revision": r["hf_revision"], "from": "cache"})
-        else:
-            to_download.append((c, r))
-    if to_download and download:
-        from huggingface_hub import hf_hub_download
-        tok = open(os.path.expanduser("~/.cache/huggingface/token")).read().strip()
-        for c, r in to_download:
-            p = hf_hub_download(HF_REPO, r["path"], repo_type="dataset", revision=r["hf_revision"],
-                                token=tok, local_dir=os.path.join(out_dir, ".hf"))
-            dst = os.path.join(out_dir, f"{r['uuid']}.usdz")
-            os.link(p, dst) if not os.path.exists(dst) else None
-            served.append({"clip_id": c, "uuid": r["uuid"], "hf_revision": r["hf_revision"], "from": "huggingface"})
-        to_download = []
-    manifest = {
-        "mode": "nurec", "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "out_dir": os.path.abspath(out_dir),
-        "no_artifact_fallback": "materialize.py hugsim (our HUGS twin: no HD map or catalog scene needed)",
-        "run": f"LOCAL_USDZ_DIR={os.path.abspath(out_dir)} alpasim/run_scene.sh <policy-spec>",
-        "served": served,
-        "not_cached_pass_--download": [c for c, _ in to_download],
-        "no_nurec_artifact_reconstruct_these": missing_artifact,
-    }
-    json.dump(manifest, open(os.path.join(out_dir, "manifest.json"), "w"), indent=1)
-    print(f"[nurec] served {len(served)} scenes -> {out_dir}; "
-          f"{len(to_download)} cached-miss (use --download); "
+    out = Path(out_dir).absolute()
+    out.mkdir(parents=True, exist_ok=True)
+    served, missing_artifact, not_cached = [], [], []
+    # Stage on the destination filesystem. Pending assets and backups never match *.usdz.
+    with tempfile.TemporaryDirectory(prefix=".nurec-", dir=out) as tmp:
+        staged = Path(tmp)
+        for c in dict.fromkeys(clips):
+            r = cat.get(c)
+            if r is None:
+                missing_artifact.append(c)
+                continue
+            filename = f"{r['uuid']}.usdz"
+            source = os.path.join(USDZ_CACHE, filename)
+            origin = "cache"
+            if not os.path.isfile(source):
+                if not download:
+                    not_cached.append(c)
+                    continue
+                from huggingface_hub import hf_hub_download
+                source = hf_hub_download(HF_REPO, r["path"], repo_type="dataset",
+                                         revision=r["hf_revision"], token=True)
+                origin = "huggingface"
+            dest = staged / (filename + ".pending")
+            if not dest.exists():
+                # HF cache entries may be symlinks into its blob store.
+                try:
+                    os.link(os.path.realpath(source), dest)
+                except OSError:
+                    shutil.copy2(source, dest)
+            served.append({"clip_id": c, "uuid": r["uuid"], "hf_revision": r["hf_revision"], "from": origin})
+
+        manifest = {
+            "mode": "nurec", "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "out_dir": str(out),
+            "no_artifact_fallback": "materialize.py hugsim (our HUGS twin: no HD map or catalog scene needed)",
+            "run": f"LOCAL_USDZ_DIR={out} alpasim/run_scene.sh <policy-spec>",
+            "served": served, "not_cached_pass_--download": not_cached,
+            "no_nurec_artifact_reconstruct_these": missing_artifact,
+        }
+        if triage_record is not None:
+            manifest["triage"] = triage_record
+        publish_nurec(out, staged, manifest)
+    print(f"[nurec] served {len(served)} scenes -> {out}; "
+          f"{len(not_cached)} cached-miss (use --download); "
           f"{len(missing_artifact)} have no NuRec artifact (reconstruction candidates)")
     return manifest
 
@@ -253,10 +300,10 @@ def main():
             sys.exit("--triage needs --budget")
         clips, tri = triage(clips, a.triage, a.budget)
     m = {"openloop": lambda: mode_openloop(clips, a.out),
-     "nurec": lambda: mode_nurec(clips, a.out, a.download),
+     "nurec": lambda: mode_nurec(clips, a.out, a.download, tri),
      "ncore": lambda: mode_ncore(clips, a.out, a.root),
      "hugsim": lambda: mode_hugsim(clips, a.out, a.build)}[a.mode]()
-    if tri:
+    if tri and a.mode != "nurec":
         m["triage"] = tri
         json.dump(m, open(os.path.join(a.out, "manifest.json"), "w"), indent=1)
 

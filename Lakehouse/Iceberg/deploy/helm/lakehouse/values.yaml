@@ -48,16 +48,19 @@ postgres:
 
 minio:
   image: "quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z"
+  clientImage: "quay.io/minio/mc:latest"
   storage: "200Gi"
 
 polaris:
   image: "apache/polaris:latest"
   adminImage: "apache/polaris-admin-tool:latest"
   realm: "POLARIS"
+  setupImage: "python:3.12-alpine"
 
 spark:
-  # Custom image with the ingestion code baked in (built by CI, see deploy/docker).
-  image: "ghcr.io/OWNER/lakehouse-spark:latest"
+  # Stock runtime with the chart’s core packages mounted under /opt/spark.
+  image: "tabulario/spark-iceberg:3.5.5_1.8.1"
+  mountCoreCode: true
   replicas: 1
   resources:
     requests: {cpu: "2", memory: "8Gi"}

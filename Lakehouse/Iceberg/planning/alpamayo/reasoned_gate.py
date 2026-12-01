@@ -31,11 +31,20 @@ def reasoned_score(data, blank=False):
     p = F.softmax(lg[DIG], dim=0); ev = float((p*torch.arange(10,device=p.device)).sum())/9.0
     return ev, R
 
-def auc(rows,k):
-    pos=[r[k] for r in rows if r['ood']]; neg=[r[k] for r in rows if not r['ood']]
-    if not pos or not neg: return float('nan')
-    al=sorted(rows,key=lambda r:r[k]); rsum=sum(i+1 for i,r in enumerate(al) if r['ood'])
-    return (rsum-len(pos)*(len(pos)+1)/2)/(len(pos)*len(neg))
+def auc(rows, k):
+    """Mann–Whitney ROC AUC, with half credit for equal scores."""
+    from bisect import bisect_left, bisect_right
+
+    pairs = [(row[k], row["ood"]) for row in rows]
+    positive = [score for score, label in pairs if label]
+    negative = sorted(score for score, label in pairs if not label)
+    if not positive or not negative:
+        return float("nan")
+    wins_twice = sum(
+        bisect_left(negative, score) + bisect_right(negative, score)
+        for score in positive
+    )
+    return wins_twice / (2 * len(positive) * len(negative))
 def rank(xs):
     o=sorted(range(len(xs)),key=lambda i:xs[i]);r=[0.]*len(xs);i=0
     while i<len(xs):

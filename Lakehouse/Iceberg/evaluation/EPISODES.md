@@ -55,9 +55,10 @@ One row per rollout (`rollouts.py`): simulator, run, clip, `episode_id`, serving
 driving policy, rollout id or seed, how the run was configured (route generator, image format,
 camera; read from the run's own files), each simulator's own metrics, and two harmonised columns:
 
-- `outcome`: AlpaSim `collision | off-road | clean` within the span AlpaSim scores; HUGSIM how the
-  episode ended, `collision | off-route | complete | step-cap`.
-- `failed`: AlpaSim `offroad_or_collision`; HUGSIM `collision`.
+- `outcome`: AlpaSim records `collision | off-road | clean` within its scoring window. HUGSIM records
+  `off-road` if that event precedes a collision. Otherwise it records the terminal result
+  `collision | off-route | complete | step-cap`.
+- `failed` uses `offroad_or_collision` in AlpaSim. HUGSIM marks both `collision` and `off-road` as failures.
 
 They are not interchangeable: a roadside barrier is off-road in AlpaSim (scenery has no collision
 geometry) and a background collision in HUGSIM (`HUGSIM.md`, caveats). Compare where and when a

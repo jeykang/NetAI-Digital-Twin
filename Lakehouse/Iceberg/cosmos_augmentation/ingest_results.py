@@ -6,8 +6,12 @@ nvidia_cosmos Iceberg namespace.  Never touches nvidia_bronze/silver/gold.
 """
 
 import io
+import hashlib
+import json
+import time
 from datetime import datetime, timezone
 from typing import List
+from uuid import uuid4
 
 import boto3
 from pyspark.sql import SparkSession
@@ -79,9 +83,76 @@ class CosmosResultIngester:
 
     # ── S3 upload ────────────────────────────────────────────────────────
 
+    def _video_key(self, video: GeneratedVideo) -> str:
+        # A second seed, model or output must not overwrite an earlier artifact.
+        identity = json.dumps([video.model, video.seed, video.prompt]).encode()
+        digest = hashlib.sha256(identity + b"\x00")
+        digest.update(video.video_bytes)
+        return f"{self.s3_prefix}/{video.clip_id}/{video.variation}/{digest.hexdigest()}.mp4"
+
+    def _catalog_commit(self, table, commit):
+        # Hadoop-backed catalogs can reject concurrent branch metadata updates
+        # even when the branches differ. Replan only known optimistic conflicts.
+        from py4j.protocol import Py4JJavaError
+        for attempt in range(5):
+            try:
+                return commit()
+            except Py4JJavaError as exc:
+                cause = exc.java_exception
+                while cause is not None:
+                    if cause.getClass().getName() == "org.apache.iceberg.exceptions.CommitFailedException":
+                        break
+                    cause = cause.getCause()
+                if cause is None or attempt == 4:
+                    raise
+                self.spark.catalog.refreshTable(table)
+                time.sleep(0.05 * 2**attempt)
+
+    def _append_new(self, df, table: str, uri_column: str, partition=None):
+        """Keep a retry of a committed artifact from adding a second catalog row."""
+        from pyspark.errors import AnalysisException
+        df = df.dropDuplicates([uri_column])
+        if not self.spark.catalog.tableExists(table):
+            writer = df.writeTo(table).using("iceberg").tableProperty("format-version", "2")
+            if partition:
+                writer = writer.partitionedBy(partition)
+            try:
+                writer.create()
+                return
+            except AnalysisException:
+                if not self.spark.catalog.tableExists(table):
+                    raise
+        # Compare with a fixed snapshot on a short-lived Iceberg branch. A main
+        # branch that advanced concurrently cannot fast-forward to a sibling
+        # snapshot; recompute the anti-join on the new base before publishing.
+        identifier = table.split(".", 1)[1]
+        for attempt in range(3):
+            branch = "ingest_" + uuid4().hex
+            self._catalog_commit(table, lambda: self.spark.sql(f"ALTER TABLE {table} CREATE BRANCH {branch}"))
+            try:
+                target = f"{table}.branch_{branch}"
+                existing = self.spark.table(target).select(uri_column)
+                new = df.join(existing, uri_column, "left_anti").select(*df.columns)
+                if new.isEmpty():
+                    return
+                self._catalog_commit(table, lambda: new.writeTo(target).append())
+                try:
+                    self._catalog_commit(table, lambda: self.spark.sql(
+                        f"CALL {self.cat}.system.fast_forward('{identifier}', 'main', '{branch}')"))
+                    return
+                except Exception:
+                    # Retry only if main no longer points to the branch's parent.
+                    refs = {r.name: r.snapshot_id for r in self.spark.table(table + ".refs").collect()}
+                    parent = (self.spark.table(table + ".snapshots")
+                              .where(f"snapshot_id = {int(refs[branch])}").select("parent_id").first())
+                    if attempt == 2 or refs["main"] == parent.parent_id:
+                        raise
+            finally:
+                self._catalog_commit(table, lambda: self.spark.sql(f"ALTER TABLE {table} DROP BRANCH IF EXISTS {branch}"))
+
     def upload_video(self, video: GeneratedVideo) -> str:
         """Upload an MP4 to MinIO and return its S3 URI."""
-        key = f"{self.s3_prefix}/{video.clip_id}/{video.variation}.mp4"
+        key = self._video_key(video)
         self._s3.upload_fileobj(
             io.BytesIO(video.video_bytes),
             self.bucket,
@@ -121,11 +192,7 @@ class CosmosResultIngester:
         df = self.spark.createDataFrame(rows, schema=GENERATED_SCENES_SCHEMA)
         fqn = self._fqn(self.SCENES_TABLE)
 
-        df.writeTo(fqn).tableProperty(
-            "format-version", "2"
-        ).partitionedBy(
-            "variation"
-        ).createOrReplace()
+        self._append_new(df, fqn, "video_s3_uri", partition="variation")
 
         # Apply AD-style optimizations (sort, metrics, snapshot retention)
         opt_cfg = KAISTConfig(
@@ -162,7 +229,7 @@ class CosmosResultIngester:
 
         rows = []
         for v in videos:
-            s3_uri = f"s3://{self.bucket}/{self.s3_prefix}/{v.clip_id}/{v.variation}.mp4"
+            s3_uri = f"s3://{self.bucket}/{self._video_key(v)}"
             rows.append((
                 v.clip_id,
                 source_table,
@@ -175,9 +242,7 @@ class CosmosResultIngester:
         df = self.spark.createDataFrame(rows, schema=GENERATION_LINEAGE_SCHEMA)
         fqn = self._fqn(self.LINEAGE_TABLE)
 
-        df.writeTo(fqn).tableProperty(
-            "format-version", "2"
-        ).createOrReplace()
+        self._append_new(df, fqn, "generated_video_uri")
 
         print(f"  Wrote {len(rows)} lineage rows to {fqn}")
         return len(rows)

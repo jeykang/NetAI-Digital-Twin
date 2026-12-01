@@ -7,9 +7,8 @@
  * finalized.
  */
 import { t } from '@superset-ui/core';
-import { ControlPanelConfig } from '@superset-ui/chart-controls';
 
-const config: ControlPanelConfig = {
+const config = {
   controlPanelSections: [
     // ── Display Mode ─────────────────────────────────────────────────────
     {

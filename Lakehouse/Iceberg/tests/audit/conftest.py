@@ -1,0 +1,100 @@
+import os
+import sys
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from .contracts import LAKEHOUSE
+
+
+@pytest.fixture
+def evaluation(monkeypatch):
+    # The evaluation programs import their sibling modules as top-level names.
+    monkeypatch.syspath_prepend(str(LAKEHOUSE / "evaluation"))
+
+
+@pytest.fixture(scope="session")
+def local_spark(tmp_path_factory):
+    sql = pytest.importorskip("pyspark.sql")
+    root = tmp_path_factory.mktemp("local-spark")
+    jar = os.environ.get("ICEBERG_LOCAL_JAR")
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("PYSPARK_PYTHON", sys.executable)
+        env.setenv("SPARK_LOCAL_IP", "127.0.0.1")
+        env.chdir(root)
+        builder = (
+            sql.SparkSession.builder.master("local[1]")
+            .appName("audit-regressions")
+            .config("spark.ui.enabled", "false")
+            .config("spark.ui.showConsoleProgress", "false")
+            .config("spark.driver.host", "127.0.0.1")
+            .config("spark.driver.bindAddress", "127.0.0.1")
+            .config("spark.sql.shuffle.partitions", 1)
+            .config("spark.sql.warehouse.dir", str(root / "warehouse"))
+        )
+        if jar:
+            if not Path(jar).is_file():
+                pytest.fail(
+                    "ICEBERG_LOCAL_JAR must point to the local Iceberg Spark runtime"
+                )
+            builder = (
+                builder.config("spark.jars", jar)
+                .config(
+                    "spark.sql.extensions",
+                    "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions",
+                )
+                .config(
+                    "spark.sql.catalog.audit", "org.apache.iceberg.spark.SparkCatalog"
+                )
+                .config("spark.sql.catalog.audit.type", "hadoop")
+                .config("spark.sql.catalog.audit.warehouse", str(root / "iceberg"))
+            )
+        spark = builder.getOrCreate()
+        spark.sparkContext.setLogLevel("OFF")
+        try:
+            yield spark
+        finally:
+            spark.stop()
+
+
+@pytest.fixture
+def config(tmp_path):
+    from nvidia_ingestion.config import NvidiaPipelineConfig
+
+    cfg = NvidiaPipelineConfig()
+    cfg.nvidia.source_path = str(tmp_path)
+    suffix = uuid4().hex[:12]
+    cfg.nvidia.namespace_bronze = "bronze_" + suffix
+    cfg.nvidia.namespace_silver = "silver_" + suffix
+    cfg.nvidia.namespace_gold = "gold_" + suffix
+    return cfg
+
+
+@pytest.fixture
+def catalogs(local_spark, config):
+    """Create isolated, temporary namespaces in either actual local catalog."""
+
+    def create(name):
+        config.spark_catalog_name = name
+        for ns in (
+            config.nvidia.namespace_bronze,
+            config.nvidia.namespace_silver,
+            config.nvidia.namespace_gold,
+        ):
+            local_spark.sql(f"CREATE NAMESPACE {name}.{ns}")
+        return local_spark, config
+
+    return create
+
+
+@pytest.fixture
+def iceberg(catalogs):
+    if not os.environ.get("ICEBERG_LOCAL_JAR"):
+        pytest.skip("requires local Iceberg 1.8.1 runtime via ICEBERG_LOCAL_JAR")
+    return catalogs("audit")
+
+
+@pytest.fixture
+def spark_tables(catalogs):
+    return catalogs("spark_catalog")

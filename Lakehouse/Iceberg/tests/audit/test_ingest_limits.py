@@ -7,11 +7,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from .contracts import expect, known_issue
+from .contracts import expect
 
 
 @pytest.mark.parametrize("limit", ["clips-per-archive", "calibration-chunks"])
-@known_issue("M13")
+# Audit regression M13
 def test_ingest_limits_have_the_documented_scope(iceberg, tmp_path, monkeypatch, limit):
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")

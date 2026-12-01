@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from typing import List
 
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import monotonically_increasing_id, concat_ws, col, lit
 
 from .config import CosmosPipelineConfig
 
@@ -33,10 +32,7 @@ def extract_clips(
 ) -> List[ClipRecord]:
     """Query the Gold sensor_fusion_clip table for eligible clips.
 
-    The sensor_fusion_clip table has one row per clip with metadata
-    columns (split, country, month, hour_of_day, etc.) but no UUID
-    clip_id.  We synthesise a deterministic clip_id from
-    chunk + row position for traceability.
+    Source UUIDs identify both the selected rows and their generation lineage.
 
     If max_clips is set in the config, only that many clips are returned.
     """
@@ -46,13 +42,6 @@ def extract_clips(
 
     print(f"  Reading clip index from {table} ...")
     df = spark.table(table).filter("clip_is_valid = true")
-
-    # Build a deterministic clip_id from chunk + monotonic row id
-    df = df.withColumn("_row_id", monotonically_increasing_id())
-    df = df.withColumn(
-        "clip_id",
-        concat_ws("-", lit("clip"), col("chunk").cast("string"), col("_row_id").cast("string")),
-    )
 
     # Detect available columns
     columns = set(df.columns)

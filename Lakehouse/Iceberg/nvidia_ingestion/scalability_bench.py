@@ -11,7 +11,7 @@ Optimizations for TB-scale within 3 hours:
   - Parquet validation removes truncated files from NFS timeouts
   - Resumable extraction (-n flag skips already-extracted files)
   - Batched add_files() avoids JVM OOM on large file sets
-  - Persistent symlink dirs survive until after query phase
+  - Explicit source paths stay readable throughout the query phase
 
 Usage (inside spark-iceberg container):
     python -u nvidia_ingestion/scalability_bench.py [--scales 2,10,50,200]
@@ -25,7 +25,11 @@ import resource
 import shutil
 import subprocess
 import sys
-import tempfile
+if __package__:
+    from .parquet_registration import register_parquet_files
+else:
+    from parquet_registration import register_parquet_files
+
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -212,44 +216,7 @@ def register_table(spark, ns: str, table: str, parquet_path: str,
     if not files:
         return 0, time.time() - t0
 
-    # Create empty table from first file's schema
-    sample_dir = tempfile.mkdtemp(prefix="pq_schema_")
-    os.symlink(files[0], os.path.join(sample_dir, "sample.parquet"))
-    df = spark.read.parquet(f"file://{sample_dir}")
-    df.limit(0).writeTo(full).using("iceberg").tableProperty(
-        "format-version", "2"
-    ).createOrReplace()
-    shutil.rmtree(sample_dir)
-
-    # Batch add_files() — persistent dirs under extract path survive until teardown
-    total = len(files)
-    num_batches = (total + ADD_FILES_BATCH - 1) // ADD_FILES_BATCH
-
-    for i in range(0, total, ADD_FILES_BATCH):
-        batch = files[i:i + ADD_FILES_BATCH]
-        batch_num = i // ADD_FILES_BATCH + 1
-
-        if num_batches == 1:
-            reg_dir = os.path.dirname(files[0])
-        else:
-            reg_dir = os.path.join(parquet_path, f"_batch_{batch_num}")
-            os.makedirs(reg_dir, exist_ok=True)
-            for pf in batch:
-                link = os.path.join(reg_dir, os.path.basename(pf))
-                if not os.path.exists(link):
-                    os.symlink(pf, link)
-
-        spark.sql(
-            f"CALL {CAT}.system.add_files("
-            f"  table => '{full}',"
-            f"  source_table => '`parquet`.`file://{reg_dir}`'"
-            f")"
-        )
-        if num_batches > 1:
-            print(f"      add_files batch {batch_num}/{num_batches}: "
-                  f"{len(batch)} files", flush=True)
-
-    count = spark.table(full).count()
+    count = register_parquet_files(spark, full, files, ADD_FILES_BATCH)
     return count, time.time() - t0
 
 
@@ -385,7 +352,9 @@ def teardown(spark, ns_bronze, ns_silver, ns_gold):
             tables = [r[1] for r in
                       spark.sql(f"SHOW TABLES IN {CAT}.{ns}").collect()]
             for t in tables:
-                spark.sql(f"DROP TABLE IF EXISTS {CAT}.{ns}.{t} PURGE")
+                # Imported Bronze files belong to the source dataset.
+                suffix = "" if ns == ns_bronze else " PURGE"
+                spark.sql(f"DROP TABLE IF EXISTS {CAT}.{ns}.{t}{suffix}")
         except Exception:
             pass
 
@@ -590,9 +559,6 @@ def run_scale_factor(spark, max_chunks: int) -> Dict:
     teardown(spark, ns_bronze, ns_silver, ns_gold)
     # Clean extracted data to free disk
     shutil.rmtree(extract_base, ignore_errors=True)
-    # Clean any leftover symlink temp dirs
-    for d in glob.glob("/tmp/pq_*"):
-        shutil.rmtree(d, ignore_errors=True)
     print("  Done")
 
     return result

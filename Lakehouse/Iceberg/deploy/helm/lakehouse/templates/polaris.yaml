@@ -45,9 +45,7 @@ spec:
               valueFrom: { secretKeyRef: { name: {{ include "lakehouse.secretName" . }}, key: POLARIS_ROOT_CLIENT_ID } }
             - name: ROOT_SECRET
               valueFrom: { secretKeyRef: { name: {{ include "lakehouse.secretName" . }}, key: POLARIS_ROOT_CLIENT_SECRET } }
-          command: ["sh", "-c"]
-          args:
-            - 'bootstrap -r "$POLARIS_REALM" -c "$POLARIS_REALM,$ROOT_ID,$ROOT_SECRET" || echo "already bootstrapped"'
+          args: ["bootstrap", "-r", "$(POLARIS_REALM)", "-c", "$(POLARIS_REALM),$(ROOT_ID),$(ROOT_SECRET)"]
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -72,6 +70,12 @@ spec:
           imagePullPolicy: {{ .Values.global.imagePullPolicy }}
           env:
             {{- include "lakehouse.polarisEnv" . | nindent 12 }}
+            - name: AWS_REGION
+              value: {{ .Values.config.awsRegion | quote }}
+            {{- range list "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" }}
+            - name: {{ . }}
+              valueFrom: { secretKeyRef: { name: {{ include "lakehouse.secretName" $ }}, key: {{ . }} } }
+            {{- end }}
           ports:
             - { containerPort: 8181 }
             - { containerPort: 8182 }

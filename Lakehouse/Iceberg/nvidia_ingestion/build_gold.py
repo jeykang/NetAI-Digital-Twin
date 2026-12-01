@@ -31,7 +31,6 @@ from pyspark.sql.functions import (
     count,
     first,
     lit,
-    monotonically_increasing_id,
     struct,
 )
 
@@ -155,38 +154,17 @@ class NvidiaGoldBuilder:
         return rows_out
 
     def build_sensor_fusion_clip(self) -> int:
-        """Positionally merge per-clip metadata tables.
-
-        Note: This table always materializes because it uses
-        monotonically_increasing_id() for positional joins, which is
-        non-deterministic and cannot be expressed as a stable view.
-        """
+        """Join the collection context and sensor metadata for each source UUID."""
         print("[GOLD] sensor_fusion_clip (always materialized)")
         if self.tracker:
             self.tracker.begin("gold", "sensor_fusion_clip")
 
-        def _with_row(tbl):
-            return self._read_silver(tbl).withColumn("_row", monotonically_increasing_id())
-
-        def _dedup_join(left, right):
-            """Join on _row, dropping duplicate columns from right side."""
-            left_cols = set(left.columns)
-            # Rename duplicate columns in right (except _row join key)
-            dups = [c for c in right.columns if c in left_cols and c != "_row"]
-            for c in dups:
-                right = right.drop(c)
-            return left.join(right, on="_row", how="left")
-
-        clip_index = _with_row("clip_index")
-        data_coll  = _with_row("data_collection")
-        sensor_pres = _with_row("sensor_presence")
-        veh_dim    = _with_row("vehicle_dimensions")
-
-        df = clip_index
-        df = _dedup_join(df, data_coll)
-        df = _dedup_join(df, sensor_pres)
-        df = _dedup_join(df, veh_dim)
-        df = df.drop("_row")
+        df = self._read_silver("clip_index")
+        for table in ("data_collection", "sensor_presence", "vehicle_dimensions"):
+            other = self._read_silver(table)
+            # The index owns shared attributes such as split and chunk.
+            columns = [name for name in other.columns if name not in df.columns]
+            df = df.join(other.select("clip_id", *columns), on="clip_id", how="left")
 
         rows_out = self._write_gold(df, "sensor_fusion_clip", partition_by=["split"])
         if self.tracker:

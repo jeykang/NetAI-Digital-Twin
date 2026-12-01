@@ -33,11 +33,11 @@ This research compares three architectural approaches to handling this complex m
 ### Phase 1: Pure Python (Nested Loop)
 
 * **Modeling Strategy:** **Unstructured (Schema-on-Read)**.
-* The dataset remains as scattered sensor files and **7 distinct JSON metadata files**. No indexing or partitioning is applied.
+* The dataset remains as scattered sensor files and **7 distinct JSON metadata files**. The timed Python baseline builds in-memory lookup indexes before each scale-factor test.
 
 * **Processing Method:** **Iterative Parsing & Nested Loops**.
-* The system loads all JSON files into memory as Python dictionaries.
-* Data linkage relies on **nested loops** to manually associate `sample` → `sample_data` → `annotation`.
+* The timed baseline reads the six JSON tables needed for this query and indexes the reference metadata in Python dictionaries.
+* The timed loop scans `sample_data` and retrieves annotations by their shared `sample_token`.
 
 * **Limitation:** Performance is severely **bottlenecked by CPU overhead** due to Python's iterative processing. Query time increases aggressively as data scale grows.
 
@@ -123,6 +123,8 @@ All three experiments produce the exact same dataset required for training 3D ob
 ## 📊 5. Performance Benchmarks
 
 We measured query execution time across **18 scale factors from 1× to 50×** to evaluate scalability. The scale factor represents linear growth of observation data (`sample_data` replicated n-times) while reference tables (`category`, `sensor`, etc.) remain at 1×, reflecting realistic data growth patterns where sensor observations accumulate faster than metadata.
+
+> **Historical measurements.** The table and chart below come from an earlier benchmark that collected filenames in Python and counted projected rows in Spark. The current benchmark materializes image paths and all three box fields in every strategy. New runs of that workload have different timings.
 
 > **Methodology:** Python Baseline — median of 5 timed runs; Spark strategies — 1 warmup + median of 3 timed runs. Benchmark script: [`scalability_benchmark.py`](scalability_benchmark.py). Full data: [`scalability_results.json`](scalability_results.json).
 

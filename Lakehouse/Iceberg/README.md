@@ -8,7 +8,7 @@
 
 | Software | Version | Repository / Base Image |
 | --- | --- | --- |
-| **Nessie** | `0.106.0` | `ghcr.io/projectnessie/nessie` |
+| **Apache Polaris** | Compose image tag | `apache/polaris` |
 | **MinIO** | `2025-09-07T16-13-09Z` | `quay.io/minio/minio` |
 | **Apache Spark** | `3.5.5` | `tabulario/spark-iceberg` |
 | **Scala** | `2.12.18` | `tabulario/spark-iceberg` |
@@ -20,11 +20,13 @@
 
 You can verify the installed software versions using the following commands:
 
-1. **Project Nessie**
+1. **Apache Polaris**
 
-    Check the container logs to find the version and build information.
+    Inspect the catalog image selected by Compose and its health status.
+
     ```bash
-    docker logs [nessie_container_name]
+    docker compose images polaris
+    docker compose ps polaris
     ```
 
 2. **MinIO**
@@ -58,10 +60,9 @@ You can verify the installed software versions using the following commands:
 
 # Start Iceberg
 
-0. **Clone the repository**
+0. **Open the lakehouse directory from the repository root**
     ```bash
-    git clone <REPO>
-    cd <REPO>
+    cd Lakehouse/Iceberg
     ```
 
 1.  **Create a `.env` file**
@@ -81,65 +82,23 @@ You can verify the installed software versions using the following commands:
     ./start.sh
     ```
 
-3.  **Create a `spark1` bucket in MinIO** (Required for the Spark test script)
-          
-    You can create the required `spark1` bucket using either the Web UI or the Container CLI.
-    
-    #### **Option A: Via Web UI (Recommended for GUI users)**
-    
-    1. **Access the Console:** Open [http://localhost:9001](https://www.google.com/search?q=http://localhost:9001) in your browser.
-    2. **Login:** Use the `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` defined in your `.env` file.
-    3. **Create Bucket:** Click on **'Buckets'** -> **'Create Bucket'** and name it `spark1`.
-    
-    #### **Option B: Via Container CLI (Recommended for terminal users)**
-    
-    1. **Access the MinIO container:**
-        ```bash
-        docker exec -it minio bash
-        
-        ```
-    
-    
-    2. **Configure alias and create the bucket:**
-        ```bash
-        # Use the credentials from your .env file
-        mc alias set local http://localhost:9000 admin password
-        mc mb local/spark1
-        
-        ```
-    3. **Check created bucket**
-       ```bash
-       mc ls local
-       ```
-
----
-
-4.  **Access the `spark-iceberg` container**
+3. **Verify initial provisioning**
 
     ```bash
-    docker exec -it spark-iceberg bash
+    docker compose ps --all polaris-bootstrap setup_bucket polaris-setup
     ```
 
-5.  **Run the environment setup test**
+    The three one-shot services should exit successfully. The bucket and named
+    Polaris catalog are created during setup. Open the MinIO console at
+    `http://localhost:9001` to inspect the configured bucket.
+
+4. **Verify Spark can read the catalog**
 
     ```bash
-    spark-submit archive/python-scripts/spark-iceberg-nessie_test.py
+    docker compose exec -w /opt/spark spark-iceberg python -c 'from nvidia_ingestion.config import NvidiaPipelineConfig, build_spark_session; c = NvidiaPipelineConfig(); s = build_spark_session(c); s.sql(f"SHOW NAMESPACES IN {c.spark_catalog_name}").show(); s.stop()'
     ```
 
-6.  **Monitor Spark Jobs**
-
-      - While the Python code is running, check the Spark Web UI.
-      - Access: http://localhost:4040 (or 4041)
-
-7.  **Verify data in MinIO Console**
-
-      - Access: http://localhost:9001
-      - Check the `spark1` bucket to see if data has been created.
-
-8.  **Verify results in Nessie Web UI**
-
-      - Access: http://localhost:19120
-      - Check if the `db` namespace/folder has been created.
-
-> [!NOTE]
-> The MinIO and Nessie data are stored in the `minio_data` and `nessie_data` folders within the directory where the Docker Compose command is executed, so the data is preserved even if the containers are removed and restarted.
+    A fresh warehouse can return an empty namespace list. Spark exposes its job UI
+    on port 4040 while the application is running. Compose stores the MinIO
+    objects in `minio_data/` and the PostgreSQL-backed Polaris catalog in
+    `polaris_pg_data/` alongside the Compose file.

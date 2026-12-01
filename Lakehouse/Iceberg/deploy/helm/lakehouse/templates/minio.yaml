@@ -76,12 +76,13 @@ spec:
       restartPolicy: OnFailure
       containers:
         - name: mc
-          image: {{ .Values.minio.image | quote }}
+          image: {{ .Values.minio.clientImage | quote }}
           envFrom: {{- include "lakehouse.envFrom" . | nindent 12 }}
           command:
             - sh
             - -c
             - |
-              until mc alias set h {{ .Values.config.awsS3Endpoint }} "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"; do sleep 3; done
+              set -e
+              mc alias set h {{ .Values.config.awsS3Endpoint }} "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"
               mc mb --ignore-existing h/{{ .Values.config.s3Bucket }}
               echo "bucket {{ .Values.config.s3Bucket }} ready"

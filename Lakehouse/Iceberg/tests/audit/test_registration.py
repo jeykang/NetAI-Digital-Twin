@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from .contracts import expect, known_issue
+from .contracts import expect
 
 pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")
@@ -21,7 +21,7 @@ def write_sample(path, value):
 @pytest.mark.parametrize(
     "interrupt", [False, True], ids=["complete", "retry-after-short-write"]
 )
-@known_issue("C01")
+# Audit regression C01
 def test_camera_archive_members_survive_enrichment(tmp_path, monkeypatch, interrupt):
     pytest.importorskip("pyspark")
     from nvidia_ingestion.transform_silver import InplaceSilverTransformer
@@ -76,10 +76,42 @@ def test_camera_archive_members_survive_enrichment(tmp_path, monkeypatch, interr
     )
 
 
+def test_camera_enrichment_recovers_partial_output_without_following_links(tmp_path):
+    pytest.importorskip("pyspark")
+    from nvidia_ingestion.transform_silver import InplaceSilverTransformer
+
+    camera = tmp_path / "camera/camera_front_wide_120fov"
+    chunk = camera / "chunk_a"
+    chunk.mkdir(parents=True)
+    unrelated = chunk / "already-there"
+    unrelated.write_bytes(b"keep")
+    protected = tmp_path / "outside"
+    protected.mkdir()
+    output_link = chunk / "nested"
+    output_link.symlink_to(protected, target_is_directory=True)
+    archive = camera / "chunk_a.zip"
+    data = io.BytesIO()
+    pq.write_table(pa.table({"sample": [17]}), data)
+    with zipfile.ZipFile(archive, "w") as source:
+        source.writestr("nested/a.timestamps.parquet", data.getvalue())
+        source.writestr("nested/a.mp4", b"movie")
+    transform = InplaceSilverTransformer(str(tmp_path))
+    with pytest.raises(ValueError, match="directory symlink"):
+        transform.transform_all()
+    assert archive.exists()
+    assert list(protected.iterdir()) == []
+    output_link.unlink()
+    transform.transform_all()
+    assert not archive.exists()
+    assert unrelated.read_bytes() == b"keep"
+    assert (chunk / "nested/a.mp4").read_bytes() == b"movie"
+    assert pq.read_table(chunk / "nested/a.timestamps.parquet")["clip_id"].to_pylist() == ["a"]
+
+
 @pytest.mark.parametrize(
     "mode", ["camera-history", "interrupted-camera-history", "full-ingest-current"]
 )
-@known_issue("M01")
+# Audit regression M01
 def test_registered_snapshot_still_reads_its_data(iceberg, tmp_path, monkeypatch, mode):
     from nvidia_ingestion.register_bronze import BronzeRegistrar
     from nvidia_ingestion import full_ingest
@@ -136,8 +168,8 @@ def test_registered_snapshot_still_reads_its_data(iceberg, tmp_path, monkeypatch
     expect(values == [42], f"{mode} projected {values}, expected the original value")
 
 
-@pytest.mark.parametrize("case", ["stubs", "append-fault", "camera-suffix"])
-@known_issue("M02")
+@pytest.mark.parametrize("case", ["stubs", "camera-suffix"])
+# Audit regression M02
 def test_registration_membership_and_completion(tmp_path, config, monkeypatch, case):
     from nvidia_ingestion.register_bronze import BronzeRegistrar
 
@@ -162,48 +194,72 @@ def test_registration_membership_and_completion(tmp_path, config, monkeypatch, c
         write_sample(chunk / "a.blurred_boxes.parquet", 8)
         seen = []
 
-        def inspect_import(table, uri):
-            seen.extend(
-                p.name for p in Path(uri.removeprefix("file://")).glob("*.parquet")
-            )
+        def inspect_import(table, source, remaining=()):
+            assert not list(remaining)
+            if isinstance(source, str):
+                path = Path(source.removeprefix("file://"))
+                files = sorted(path.glob("*.parquet")) if path.is_dir() else [path]
+            else:
+                files = [Path(path) for path in source]
+            seen.extend((p.name, pq.read_table(p)["sample"][0].as_py()) for p in files)
             return len(seen)
 
         monkeypatch.setattr(reg, "_register", inspect_import)
         reg.register_fuse_sensor(
             "camera", "sensor", ".timestamps.parquet", str(tmp_path)
         )
-        expect(seen == ["a.timestamps.parquet"], f"timestamp table selected {seen}")
+        expect(seen == [("a.timestamps.parquet", 7)], f"timestamp table selected {seen}")
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["new-table", "existing-table"])
+def test_failed_import_never_publishes_a_partial_table(iceberg, tmp_path, existing):
+    from nvidia_ingestion.register_bronze import BronzeRegistrar
+    from py4j.protocol import Py4JJavaError
+
+    spark, cfg = iceberg
+    reg = BronzeRegistrar(spark, cfg)
+    first = tmp_path / "sensor/chunk_0/first.parquet"
+    write_sample(first, 7)
+    target = reg._full("sensor")
+    if existing:
+        assert reg.register_nfs_sensor("sensor", "sensor") == 1
+        previous = spark.sql(f"SELECT snapshot_id FROM {target}.snapshots").first()[0]
+    write_sample(tmp_path / "sensor/chunk_1/second.parquet", 8)
+    broken = tmp_path / "sensor/chunk_2/bad.parquet"
+    broken.parent.mkdir()
+    broken.write_bytes(b"invalid parquet footer")
+
+    with pytest.raises(Py4JJavaError, match="(?i)parquet"):
+        reg.register_nfs_sensor("sensor", "sensor")
+    if existing:
+        assert spark.sql(f"SELECT sample FROM {target}").first()[0] == 7
+        assert {row.snapshot_id for row in spark.table(target + ".snapshots").collect()} == {previous}
     else:
-        from types import SimpleNamespace
-
-        write_sample(chunk / "first.parquet", 7)
-        broken = tmp_path / "sensor/chunk_1/second.parquet"
-        write_sample(broken, 8)
-        broken.write_bytes(b"truncated during copy")
-        visits = []
-
-        def import_chunk(table, uri):
-            path = Path(uri.removeprefix("file://"))
-            visits.append(path.name)
-            return pq.read_table(path).num_rows
-
-        monkeypatch.setattr(reg, "_register", import_chunk)
-        monkeypatch.setattr(reg, "_append_files", import_chunk)
-        reg.spark = SimpleNamespace(table=lambda _: SimpleNamespace(count=lambda: 1))
-        try:
-            count = reg.register_nfs_sensor("sensor", "sensor")
-        except pa.ArrowInvalid:
-            return
-        assert visits == ["chunk_0", "chunk_1"], (
-            "both read boundaries should be exercised"
-        )
-        expect(
-            count <= 0,
-            f"reported {count} rows as a successful registration after I/O failure",
-        )
+        assert not spark.catalog.tableExists(target)
 
 
-@known_issue("M06")
+
+def test_filtered_chunk_manifests_name_only_readable_original_files(iceberg, tmp_path):
+    from nvidia_ingestion.register_bronze import BronzeRegistrar
+
+    spark, cfg = iceberg
+    chunk = tmp_path / "sensor/chunk_a"
+    first = chunk / "a.timestamps.parquet"
+    second = chunk / "clip with spaces.timestamps.parquet"
+    write_sample(first, 9)
+    write_sample(second, 17)
+    write_sample(chunk / "b.blurred_boxes.parquet", 23)
+    (chunk / "stub.timestamps.parquet").touch()
+    reg = BronzeRegistrar(spark, cfg)
+    assert reg.register_nfs_sensor("camera", "sensor", ".timestamps.parquet") == 2
+    target = reg._full("camera")
+    assert sorted(row.sample for row in spark.table(target).select("sample").collect()) == [9, 17]
+    from urllib.parse import urlparse
+    actual = {Path(urlparse(row.file_path).path) for row in spark.table(target + ".files").collect()}
+    assert actual == {first, second}
+
+
+# Audit regression M06
 def test_camera_registration_on_read_only_source(iceberg, tmp_path):
     from nvidia_ingestion.register_bronze import BronzeRegistrar
 

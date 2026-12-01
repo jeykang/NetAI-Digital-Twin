@@ -6,7 +6,7 @@ import random
 
 import pytest
 
-from .contracts import LAKEHOUSE, expect, known_issue
+from .contracts import LAKEHOUSE, expect
 
 PROGRAMS = """
 bevfusion/agent_conflict_test bevfusion/agent_conflict_test2
@@ -62,7 +62,7 @@ def measured(function, pairs):
 
 
 @pytest.mark.parametrize("program", PROGRAMS)
-@known_issue("M15")
+# Audit regression M15
 def test_auc_equals_cross_class_win_probability(program):
     function = auc_function(program)
     rng = random.Random(20261201)

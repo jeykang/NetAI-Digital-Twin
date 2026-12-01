@@ -22,6 +22,7 @@ Tables produced:
 import glob
 import io
 import os
+from itertools import islice
 import zipfile
 from typing import Dict, List, Optional
 
@@ -170,8 +171,7 @@ class NvidiaBronzeIngester:
         bytes_in = sum(os.path.getsize(p) for p in paths)
 
         # Let Spark read the parquets directly (parallel across cores)
-        abs_dir = os.path.join(self.src, subdir)
-        df = self.spark.read.parquet(f"file://{abs_dir}")
+        df = self.spark.read.parquet(*(f"file://{p}" for p in paths))
         rows_in = df.count()
 
         full = self._full(table)
@@ -220,7 +220,6 @@ class NvidiaBronzeIngester:
         total_bytes_in = 0
         total_parquets = 0
         table_created = False
-        clips_so_far = 0
 
         if compression_override:
             prev = self.spark.conf.get("spark.sql.parquet.compression.codec")
@@ -240,15 +239,13 @@ class NvidiaBronzeIngester:
             batch_tables: List[pa.Table] = []
             for zp in batch_zips:
                 total_bytes_in += os.path.getsize(zp)
-                for fname, tbl in _read_parquets_from_zip(zp, suffix_filter):
-                    if self._limit_clips and clips_so_far >= self._limit_clips:
-                        break
+                members = _read_parquets_from_zip(zp, suffix_filter)
+                if self._limit_clips:
+                    members = islice(members, self._limit_clips)
+                for fname, tbl in members:
                     if transform_fn:
                         tbl = transform_fn(tbl)
                     batch_tables.append(tbl)
-                    clips_so_far += 1
-                if self._limit_clips and clips_so_far >= self._limit_clips:
-                    break
 
             if not batch_tables:
                 continue
@@ -279,8 +276,6 @@ class NvidiaBronzeIngester:
 
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-            if self._limit_clips and clips_so_far >= self._limit_clips:
-                break
 
         if compression_override:
             self.spark.conf.set("spark.sql.parquet.compression.codec", prev)

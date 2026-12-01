@@ -10,6 +10,7 @@ boxes. Nothing else.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 import glob
 import io
 import math
@@ -242,10 +243,8 @@ class NvidiaSensorReader:
     def lidar(self, t_us: int, sensor: str = "lidar_top_360fov"):
         """Decoded point cloud (N,3) at or before t_us, or None.
 
-        Bounded by max_t_us like frames(). Sweep selection prefers a timestamp
-        column if the parquet has one and otherwise falls back to position within
-        the camera span — the same fractional indexing the earlier DiffusionDrive
-        runner used, kept so results stay comparable to that work.
+        Use the end of the sweep when available so that the whole cloud is in
+        the observation history. Without a capture timestamp its age is unknown.
         """
         import numpy as np
         if t_us > self.max_t_us:
@@ -254,32 +253,23 @@ class NvidiaSensorReader:
              f"{self.clip_id}.{sensor}.parquet")
         if not os.path.exists(p):
             return None
+        f = pq.ParquetFile(p)
+        timestamps = ("spin_end_timestamp", "reference_timestamp", "spin_start_timestamp",
+                      "timestamp_us", "timestamp", "sensor_timestamp")
+        tcol = next((c for c in timestamps if c in f.schema_arrow.names), None)
+        if tcol is None:
+            return None
+        ts = f.read(columns=[tcol]).column(0).to_pylist()
+        eligible = ((t, i) for i, t in enumerate(ts) if t is not None and t <= t_us)
+        sweep = max(eligible, default=None)
+        if sweep is None:
+            return None
+        _, i = sweep
         try:
             import DracoPy
         except ImportError:
             raise RuntimeError("lidar decoding needs DracoPy (present in the "
                                "diffusiondrive-runner image)")
-        f = pq.ParquetFile(p)
-        n = f.metadata.num_rows
-        if not n:
-            return None
-        tcol = next((c for c in f.schema_arrow.names if "time" in c.lower()), None)
-
-        # Pick the sweep index WITHOUT materialising the point clouds. Each clip
-        # holds ~200 Draco blobs totalling hundreds of MB; reading them all to use
-        # one is what made the first version appear to hang over NFS.
-        if tcol:
-            ts = pq.read_table(p, columns=[tcol]).column(0).to_pylist()
-            cand = [k for k, t in enumerate(ts) if t <= t_us]
-            i = max(cand) if cand else 0
-        else:
-            cam_ts = self._timestamps("camera_front_wide_120fov")
-            if cam_ts:
-                lo, hi = cam_ts[0][0], cam_ts[-1][0]
-                frac = 0.0 if hi <= lo else max(0.0, min(1.0, (t_us - lo) / (hi - lo)))
-            else:
-                frac = 0.5
-            i = min(n - 1, int(n * frac))
 
         # Read only the row group containing that sweep.
         seen = 0
@@ -292,49 +282,37 @@ class NvidiaSensorReader:
             seen += rows
         return None
 
-    def frame_times(self, camera: str, t_us: Sequence[int]):
-        """Actual timestamps of the frames `frames()` would return.
-
-        Alpamayo 2 consumes absolute per-frame timestamps (it derives relative time
-        and the ego-t0 offset from them), so a policy needs the real capture times,
-        not the requested ones.
-        """
+    def _history_frames(self, camera: str, t_us: Sequence[int]):
+        if any(t > self.max_t_us for t in t_us):
+            raise ValueError(f"{camera}: request past decision time {self.max_t_us}")
         ts = self._timestamps(camera)
         if not ts:
             return []
-        return [min(ts, key=lambda r: abs(r[0] - t))[0] for t in t_us]
+        lo, hi = ts[0][0], ts[-1][0]
+        tol = 2 * (ts[1][0] - lo) if len(ts) > 1 else 100_000
+        if any(t < lo - tol or t > hi + tol for t in t_us):
+            raise ValueError(f"{camera}: request outside recorded coverage [{lo}, {hi}] us")
+        if any(t < lo for t in t_us):
+            return []  # no history available at the start of this requested sequence
+        return [ts[bisect_right(ts, t, key=lambda sample: sample[0]) - 1] for t in t_us]
+
+    def frame_times(self, camera: str, t_us: Sequence[int]):
+        """Actual capture timestamps for the frames served to the policy."""
+        return [stamp for stamp, _ in self._history_frames(camera, t_us)]
 
     def frames(self, camera: str, t_us: Sequence[int]):
         import cv2
         import numpy as np
 
-        over = [t for t in t_us if t > self.max_t_us]
-        if over:
-            raise ValueError(
-                f"SensorReader is bounded to t<={self.max_t_us}; refused {len(over)} "
-                "future request(s). A policy must not observe past its decision time.")
-        ts = self._timestamps(camera)
+        samples = self._history_frames(camera, t_us)
         mp4, _ = self._paths(camera)
-        if not ts or not os.path.exists(mp4):
+        if not samples or not os.path.exists(mp4):
             return []
-        # Refuse requests outside the recorded window. Nearest-frame lookup would
-        # otherwise silently clamp: a request 22 s past the end of a 20 s video
-        # returns the final frame, pairing stale pixels with fresh ego history and
-        # producing confidently wrong trajectories. Found exactly that way.
-        lo, hi = ts[0][0], ts[-1][0]
-        tol = 2 * (ts[1][0] - ts[0][0]) if len(ts) > 1 else 100_000
-        out_of_range = [t for t in t_us if t < lo - tol or t > hi + tol]
-        if out_of_range:
-            raise ValueError(
-                f"{camera} covers [{lo}, {hi}] us; refused {len(out_of_range)} "
-                f"request(s) outside it (e.g. {out_of_range[0]}). Sensor coverage is "
-                "much shorter than the egomotion track on this dataset.")
         cap = cv2.VideoCapture(mp4)
         out = []
         try:
-            for t in t_us:
-                idx = min(range(len(ts)), key=lambda i: abs(ts[i][0] - t))
-                cap.set(cv2.CAP_PROP_POS_FRAMES, int(ts[idx][1]))
+            for _, frame_index in samples:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_index))
                 ok, fr = cap.read()
                 out.append(cv2.cvtColor(fr, cv2.COLOR_BGR2RGB) if ok
                            else np.zeros((1080, 1920, 3), np.uint8))

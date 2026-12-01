@@ -4,7 +4,7 @@ import zipfile
 
 import pytest
 
-from .contracts import expect, known_issue
+from .contracts import expect
 
 
 def video(path, intensities):
@@ -20,7 +20,7 @@ def video(path, intensities):
         writer.release()
 
 
-@known_issue("M12")
+# Audit regression M12
 def test_unreadable_augmentation_is_ineligible(tmp_path, monkeypatch):
     # The gate itself and both decode paths are real. No detector weights are needed.
     detector_module = types.ModuleType("ultralytics")
@@ -41,7 +41,7 @@ def test_unreadable_augmentation_is_ineligible(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("sensor", ["frame", "timestamp", "lidar"])
-@known_issue("M14")
+# Audit regression M14
 def test_observations_are_bounded_by_capture_time(tmp_path, evaluation, sensor):
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")
@@ -87,7 +87,7 @@ def test_observations_are_bounded_by_capture_time(tmp_path, evaluation, sensor):
 
 
 @pytest.mark.parametrize("metric", ["ep", "ttc"])
-@known_issue("M17")
+# Audit regression M17
 def test_trajectory_metrics_include_endpoints(evaluation, metric):
     from scenario import AgentBox, EgoState, Scenario
     import evaluator
@@ -124,7 +124,7 @@ def test_trajectory_metrics_include_endpoints(evaluation, metric):
     )
 
 
-@known_issue("M16")
+# Audit regression M16
 def test_paired_comparison_requires_a_shared_decision(
     tmp_path, evaluation, monkeypatch, capsys
 ):
@@ -174,7 +174,7 @@ def test_paired_comparison_requires_a_shared_decision(
     )
 
 
-@known_issue("M18")
+# Audit regression M18
 def test_serving_replaces_directory_membership(tmp_path, evaluation, monkeypatch):
     pytest.importorskip("pyarrow")
     import materialize

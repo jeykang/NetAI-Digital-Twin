@@ -1,6 +1,6 @@
 # planning/ — driving model-based scene difficulty (detachable module)
 
-Scores each clip by *how hard it was to drive*, as an optional Gold sub-score.
+Computes per-clip planning diagnostics that the Gold scorer can record.
 Designed to be **fully detachable** (MEDALLION_PROGRESS.md §13): if this never
 matures, delete it with no effect on the rest of the pipeline.
 
@@ -10,8 +10,8 @@ matures, delete it with no effect on the rest of the pipeline.
 trivial **constant-velocity planner** vs the ground-truth ego trajectory, from
 `labels/egomotion`. CPU + NFS only — **no GPU, no catalog, no learned model**.
 
-Gate-proven (§13, 2026-06-22): Spearman 0.69 vs `ego_dynamics` — correlated but
-NOT redundant (~half its variance is independent), so it adds real signal.
+The June 22 gate measured Spearman 0.69 against `ego_dynamics`. The subsequent
+validity battery found that this L2 signal mainly measures ego kinematics.
 
 Later rungs (separate work) keep the same output contract:
 - rung 2: map-free PDMS (collision / time-to-collision / progress) using a real
@@ -23,10 +23,10 @@ Later rungs (separate work) keep the same output contract:
 - **Output**: `<NFS>/.planning/planning_shard_NN.parquet` with columns
   `clip_id, planning_score ∈ [0,1], cv_l2_3s_m, n_points, scored_at`.
 - **Consumer hook**: `edge_case_scorer._load_planning_scores()` reads that dir
-  via Spark; `compute_scene_score(..., planning_score=...)` adds a `planning`
-  dimension and renormalizes the active weights (drops it when absent).
-- **Weight**: `_SCENE_WEIGHTS["planning"]` (0.15, conservative — overlaps
-  `ego_dynamics`; tunable).
+  via Spark. `compute_scene_score(..., planning_score=...)` stores it in the
+  score detail under `sub_scores.planning`, or null when unavailable.
+- **Gold selection** uses the noisy-OR of behavioral conflict and the ranked
+  perceptual axis. The old planning weight has no effect on either modality.
 
 Nothing in the core Spark pipeline (`canonical_bronze`, `quality_checks`,
 `pipeline`) imports this module.
@@ -40,7 +40,7 @@ python3 planning/runner.py            # scores all on-disk egomotion clips
 ```
 
 Then re-run Gold scoring (`edge_case_scorer --backend metadata`) — it will log
-"Loaded planning scores for N clips" and blend the dimension in.
+"Loaded planning scores for N clips" and record the diagnostic.
 
 ## Remove (cost = 3 deletions)
 
@@ -50,4 +50,4 @@ Then re-run Gold scoring (`edge_case_scorer --backend metadata`) — it will log
    `compute_scene_score`).
 
 Optionally `rm -rf <NFS>/.planning/`. No schema migration is involved — the
-score flows through `difficulty_score` + the `detail` JSON only.
+planning diagnostic is stored in the `detail` JSON.

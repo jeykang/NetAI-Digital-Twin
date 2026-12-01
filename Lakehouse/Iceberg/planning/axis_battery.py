@@ -93,12 +93,16 @@ def load_kv(subdir, col):
 
 
 def auc(x, y):
-    x=np.asarray(x); y=np.asarray(y); m=~np.isnan(x)
-    x,y=x[m],y[m]; pos=x[y==1]; neg=x[y==0]
-    if len(pos)==0 or len(neg)==0: return np.nan
-    order=np.argsort(x); ranks=np.empty(len(x)); ranks[order]=np.arange(1,len(x)+1)
-    rsum=ranks[y==1].sum()
-    return (rsum-len(pos)*(len(pos)+1)/2)/(len(pos)*len(neg))
+    scores = np.asarray(x)
+    labels = np.asarray(y)
+    present = ~np.isnan(scores)
+    positive = scores[present & (labels == 1)]
+    negative = np.sort(scores[present & (labels == 0)])
+    if not len(positive) or not len(negative):
+        return np.nan
+    left = np.searchsorted(negative, positive, side="left")
+    right = np.searchsorted(negative, positive, side="right")
+    return (left + right).mean() / (2 * len(negative))
 
 
 def logistic_cv_auc(X, y, folds=5, iters=300, lr=0.3):

@@ -95,12 +95,19 @@ def conflict(clip):
 
 
 def auc(rows, key):
-    o = [r[key] for r in rows if r["ood"]]; nn = [r[key] for r in rows if not r["ood"]]
-    if not o or not nn:
+    """Mann–Whitney ROC AUC, with half credit for equal scores."""
+    from bisect import bisect_left, bisect_right
+
+    pairs = [(row[key], row["ood"]) for row in rows]
+    positive = [score for score, label in pairs if label]
+    negative = sorted(score for score, label in pairs if not label)
+    if not positive or not negative:
         return float("nan")
-    al = sorted(rows, key=lambda r: r[key])
-    rsum = sum(i + 1 for i, r in enumerate(al) if r["ood"])
-    return (rsum - len(o) * (len(o) + 1) / 2) / (len(o) * len(nn))
+    wins_twice = sum(
+        bisect_left(negative, score) + bisect_right(negative, score)
+        for score in positive
+    )
+    return wins_twice / (2 * len(positive) * len(negative))
 
 
 def main():

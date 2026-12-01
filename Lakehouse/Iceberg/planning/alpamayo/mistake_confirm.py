@@ -63,11 +63,20 @@ def score(clip,tracks,blank=False,seed=0):
     P=rollout_P(data,blank,seed); E=data["ego_future_xyz"][0,0,:,:2].cpu().numpy()
     return mistake_of(P,E,int(data["t0_us"]),tracks)
 
-def auc(rows,k):
-    pos=[r[k] for r in rows if r['ood']]; neg=[r[k] for r in rows if not r['ood']]
-    if not pos or not neg: return float('nan')
-    al=sorted(rows,key=lambda r:r[k]); rs=sum(i+1 for i,r in enumerate(al) if r['ood'])
-    return (rs-len(pos)*(len(pos)+1)/2)/(len(pos)*len(neg))
+def auc(rows, k):
+    """Mann–Whitney ROC AUC, with half credit for equal scores."""
+    from bisect import bisect_left, bisect_right
+
+    pairs = [(row[k], row["ood"]) for row in rows]
+    positive = [score for score, label in pairs if label]
+    negative = sorted(score for score, label in pairs if not label)
+    if not positive or not negative:
+        return float("nan")
+    wins_twice = sum(
+        bisect_left(negative, score) + bisect_right(negative, score)
+        for score in positive
+    )
+    return wins_twice / (2 * len(positive) * len(negative))
 def rk(xs):
     o=sorted(range(len(xs)),key=lambda i:xs[i]);r=[0.]*len(xs);i=0
     while i<len(xs):

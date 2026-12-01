@@ -15,12 +15,18 @@ OOD_FILE = "/opt/spark/nvidia_ingestion/_ood_clips.txt"
 
 
 def auc(pairs):
-    pos = [v for v, o in pairs if o]; neg = [v for v, o in pairs if not o]
-    if not pos or not neg:
+    """Mann–Whitney ROC AUC, with half credit for equal scores."""
+    from bisect import bisect_left, bisect_right
+
+    positive = [score for score, label in pairs if label]
+    negative = sorted(score for score, label in pairs if not label)
+    if not positive or not negative:
         return float("nan")
-    al = sorted(pairs, key=lambda p: p[0])
-    rsum = sum(i + 1 for i, p in enumerate(al) if p[1])
-    return (rsum - len(pos) * (len(pos) + 1) / 2) / (len(pos) * len(neg))
+    wins_twice = sum(
+        bisect_left(negative, score) + bisect_right(negative, score)
+        for score in positive
+    )
+    return wins_twice / (2 * len(positive) * len(negative))
 
 
 def rank(xs):

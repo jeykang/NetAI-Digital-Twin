@@ -99,7 +99,7 @@ print(f"  [OK] {time.time()-t0:.2f}s")
 # Cleanup
 print("\n[CLEANUP]")
 spark.sql("DROP TABLE IF EXISTS iceberg.nvidia_test.clip_index_copy PURGE")
-spark.sql("DROP TABLE IF EXISTS iceberg.nvidia_test.cam_intrinsics PURGE")
+spark.sql("DROP TABLE IF EXISTS iceberg.nvidia_test.cam_intrinsics")
 spark.sql("DROP NAMESPACE IF EXISTS iceberg.nvidia_test")
 print("  Done")
 

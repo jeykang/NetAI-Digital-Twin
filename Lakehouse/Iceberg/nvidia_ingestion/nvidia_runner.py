@@ -106,6 +106,9 @@ def run_upload_s3(cfg: NvidiaPipelineConfig, args) -> Dict:
         source=cfg.nvidia.source_path,
         max_chunks=cfg.nvidia.max_zip_chunks,
         max_clips=cfg.nvidia.max_clips_per_chunk,
+        endpoint=cfg.storage.endpoint,
+        bucket=cfg.storage.bucket,
+        prefix=getattr(args, "s3_prefix", "nvidia_bronze"),
         dry_run=getattr(args, "dry_run", False),
     )
 
@@ -226,7 +229,7 @@ def run_zerocopy_s3(cfg: NvidiaPipelineConfig, tracker: BenchmarkTracker,
     print("\n[PHASE 2/4] Bronze Registration (S3)")
     print("-" * 50)
     t = time.time()
-    bronze = run_register_s3(cfg, tracker)
+    bronze = run_register_s3(cfg, tracker, s3_prefix=getattr(args, "s3_prefix", "nvidia_bronze"))
     print(f"Bronze registration completed in {time.time()-t:.2f}s")
     _print_results("BRONZE (S3)", bronze)
 

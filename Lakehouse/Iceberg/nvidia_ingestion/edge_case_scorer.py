@@ -871,7 +871,7 @@ class EdgeCaseScorer:
             d = row.asDict()
             clip_id = d["clip_id"]
             chunk = d.get("chunk") or 0
-            hour = d.get("hour_of_day") or 12
+            hour = d["hour_of_day"] if d.get("hour_of_day") is not None else 12
             country = d.get("country") or "Unknown"
             season = chunk_seasons.get(chunk, "summer")
             sensor_flags = {rc: bool(d.get(rc)) for rc in radar_cols}
@@ -986,7 +986,7 @@ class EdgeCaseScorer:
             d = row.asDict()
             clip_id = d["clip_id"]
             chunk = d.get("chunk") or 0
-            hour = d.get("hour_of_day") or 12
+            hour = d["hour_of_day"] if d.get("hour_of_day") is not None else 12
             country = d.get("country") or "Unknown"
             season = chunk_seasons.get(chunk, "summer")
             sensor_flags = {rc: bool(d.get(rc)) for rc in radar_cols}
@@ -1057,6 +1057,8 @@ class EdgeCaseScorer:
             scores.append(Row(
                 clip_id=clip_id,
                 difficulty_score=float(final),
+                difficulty_camera=None,
+                difficulty_lidar=None,
                 scene_score=float(scene_score),
                 perception_score=float(percep_score),
                 backend=self.backend.name(),
@@ -1090,7 +1092,12 @@ class EdgeCaseScorer:
         Returns:
             Dict of Gold table name -> row count
         """
-        diff_col = "difficulty_camera" if gold_axis == "camera" else "difficulty_lidar"
+        axes = {"camera": "difficulty_camera", "lidar": "difficulty_lidar"}
+        if not isinstance(self.backend, MetadataBackend):
+            # Per-clip backends emit one model score, without separate modality scores.
+            gold_axis = self.backend.name()
+            axes = {gold_axis: "difficulty_score"}
+        diff_col = axes[gold_axis]
         print(f"[GOLD] Building Gold subset (top {top_pct}%, axis={gold_axis} -> {diff_col})")
 
         # Write scores table (both difficulty columns persisted)
@@ -1110,7 +1117,7 @@ class EdgeCaseScorer:
 
         # Report BOTH tiers (camera + lidar) so each Gold subset is quantified.
         q = 1.0 - top_pct / 100.0
-        for ax, col in (("camera", "difficulty_camera"), ("lidar", "difficulty_lidar")):
+        for ax, col in axes.items():
             tr = covered.filter(F.col(col) >= 0).selectExpr(
                 f"percentile_approx({col}, {q}) as t").collect()
             if tr and tr[0].t is not None:
@@ -1124,10 +1131,9 @@ class EdgeCaseScorer:
             .selectExpr(f"percentile_approx({diff_col}, {q}) as threshold")
             .collect()
         )
-        if not threshold_row:
-            print("  [SKIP] No valid scores — cannot build Gold subset")
-            return {}
         threshold = threshold_row[0].threshold
+        # No eligible rows means an empty Gold selection.
+        threshold_sql = "NULL" if threshold is None else str(threshold)
 
         # Gold clip_ids (sensor-covered + above threshold on the chosen axis)
         n_gold = (
@@ -1182,7 +1188,7 @@ class EdgeCaseScorer:
                         f"FROM {self.cat}.{source_ns}.{tbl} s "
                         f"WHERE s.clip_id IN ("
                         f"  SELECT clip_id FROM {scores_table} "
-                        f"  WHERE {diff_col} >= {threshold} "
+                        f"  WHERE {diff_col} >= {threshold_sql} "
                         f"  AND {diff_col} >= 0 "
                         f"  AND sensor_covered"
                         f")"
@@ -1267,8 +1273,10 @@ def run_gold_scoring(
         print(f"{'='*60}")
         print(f"  Backend:       {backend_name}")
         print(f"  Clips scored:  {scores_df.count():,}")
-        print(f"  Score range:   [{stats['min']:.4f}, {stats['max']:.4f}]")
-        print(f"  Score mean:    {stats['mean']:.4f} (std: {stats['std']:.4f})")
+        if stats["mean"] is not None:
+            deviation = "n/a" if stats["std"] is None else f"{stats['std']:.4f}"
+            print(f"  Score range:   [{stats['min']:.4f}, {stats['max']:.4f}]")
+            print(f"  Score mean:    {stats['mean']:.4f} (std: {deviation})")
         print(f"  Top {top_pct}%:     {sum(1 for v in gold_results.values() if v > 0)} Gold views")
 
         return scores_df, gold_results

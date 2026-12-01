@@ -13,7 +13,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from .contracts import LAKEHOUSE, expect, known_issue
+from .contracts import LAKEHOUSE, expect
 
 
 OVERRIDES = {
@@ -76,7 +76,7 @@ def container(manifests, name):
 
 
 @pytest.mark.parametrize("boundary", ["compose", "s3"])
-@known_issue("M03")
+# Audit regression M03
 def test_source_overrides_reach_producer_and_reader(
     config, tmp_path, monkeypatch, boundary
 ):
@@ -143,18 +143,26 @@ def executable(path, script):
 
 
 @pytest.mark.parametrize(
-    "job", ["helm-minio", "helm-polaris", "compose-minio", "batch"]
+    "job",
+    ["helm-minio", "helm-polaris", "compose-minio", "batch-launch", "batch-summary"],
 )
-@known_issue("M04")
+# Audit regression M04
 def test_failed_job_propagates_io_error(tmp_path, request, job):
     marker = tmp_path / "failed-child"
     env = {"MARKER": str(marker), "PATH": str(tmp_path)}
-    if job == "batch":
+    if job.startswith("batch-"):
         shutil.copy(
             LAKEHOUSE / "evaluation/alpasim/run_batch.sh", tmp_path / "run_batch.sh"
         )
-        executable(tmp_path / "run_scene.sh", 'touch "$MARKER"; exit 42')
-        executable(tmp_path / "repo/.venv/bin/python", "exit 43")
+        if job == "batch-launch":
+            executable(tmp_path / "run_scene.sh", 'touch "$MARKER"; exit 42')
+            executable(tmp_path / "repo/.venv/bin/python", "exit 0")
+        else:
+            executable(tmp_path / "run_scene.sh", "exit 0")
+            executable(
+                tmp_path / "repo/.venv/bin/python",
+                'echo partial > "$4"; touch "$MARKER"; exit 43',
+            )
         executable(tmp_path / "df", "echo 20G")
         env["PATH"] += os.pathsep + os.defpath
         (tmp_path / "scenes").write_text("clipgt-a123\n")
@@ -181,13 +189,15 @@ def test_failed_job_propagates_io_error(tmp_path, request, job):
     )
     assert marker.is_file(), "fixture must reach the failing child"
     expect(proc.returncode != 0, f"{job} reported success after child I/O failure")
+    if job.startswith("batch-"):
+        assert not (tmp_path / "runs/trial-c01/per_clip.parquet").exists()
 
 
 @pytest.mark.parametrize(
     "doc", ["deploy/README.md", "deploy/helm/lakehouse/templates/NOTES.txt"]
 )
 @pytest.mark.parametrize("boundary", ["entry", "arguments"])
-@known_issue("M05")
+# Audit regression M05
 def test_documented_bronze_command_reaches_registration_parser(
     doc, boundary, monkeypatch
 ):
@@ -232,7 +242,7 @@ def test_documented_bronze_command_reaches_registration_parser(
 @pytest.mark.parametrize(
     "requirement", ["spark-image", "realm-command", "warehouse-catalog"]
 )
-@known_issue("M20")
+# Audit regression M20
 def test_fresh_helm_release_provides_ingestion_environment(chart, requirement):
     if requirement == "spark-image":
         image = container(chart, "spark")["image"].rsplit("/", 1)
@@ -262,3 +272,80 @@ def test_fresh_helm_release_provides_ingestion_environment(chart, requirement):
             any("/api/management/v1/catalogs" in str(spec) for spec in jobs),
             "fresh Helm release has no warehouse-catalog provisioning step",
         )
+
+
+def test_default_chart_mounts_runnable_core_packages(chart):
+    import ast
+
+    spark = container(chart, "spark")
+    volumes = chart["fixture-spark"]["spec"]["template"]["spec"]["volumes"]
+    configs = {v["name"]: v["configMap"]["name"] for v in volumes if "configMap" in v}
+    modules = {}
+    for mount in spark["volumeMounts"]:
+        if mount["name"] not in configs:
+            continue
+        package = Path(mount["mountPath"]).name
+        for filename, source in chart[configs[mount["name"]]]["data"].items():
+            modules[f"{package}.{Path(filename).stem}"] = ast.parse(source)
+    assert {
+        "nvidia_ingestion.run_register_bronze",
+        "nvidia_ingestion.pipeline",
+    } <= modules.keys()
+    for name, tree in modules.items():
+        for imp in (
+            node for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+        ):
+            package = name.split(".")[0]
+            dependency = f"{package}.{imp.module}" if imp.level else imp.module
+            if dependency and dependency.startswith(
+                ("nvidia_ingestion.", "kaist_ingestion.")
+            ):
+                assert dependency in modules, (
+                    f"{name} imports missing module {dependency}"
+                )
+
+
+def test_chart_catalog_job_creates_the_requested_warehouse_once(chart, monkeypatch):
+    import io
+    from urllib import request
+    from urllib.error import HTTPError
+
+    resources = {}
+    creates = []
+
+    def respond(req, timeout):
+        if req.full_url.endswith("/v1/oauth/tokens"):
+            return io.BytesIO(b'{"access_token":"fixture"}')
+        assert req.headers["Polaris-realm"] == "unit"
+        if req.get_method() == "POST":
+            assert req.full_url.endswith("/api/management/v1/catalogs")
+            catalog = json.loads(req.data)["catalog"]
+            resources[catalog["name"]] = catalog
+            creates.append(catalog["name"])
+        elif req.full_url.endswith("/api/management/v1/catalogs/test%20catalog"):
+            if "test catalog" not in resources:
+                raise HTTPError(req.full_url, 404, "absent", {}, None)
+        else:
+            pytest.fail("unexpected management operation")
+        return io.BytesIO(b"{}")
+
+    monkeypatch.setattr(request, "urlopen", respond)
+    env = dict(
+        POLARIS_URI="https://unit.invalid/api/catalog",
+        POLARIS_REALM="unit",
+        POLARIS_ROOT_CLIENT_ID="fixture",
+        POLARIS_ROOT_CLIENT_SECRET="fixture",
+        POLARIS_SCOPE="unit",
+        POLARIS_CATALOG_NAME="test catalog",
+        S3_BUCKET="unit-warehouse",
+        AWS_S3_ENDPOINT="https://storage.invalid",
+    )
+    module = {"__name__": "setup_under_test"}
+    (script,) = container(chart, "catalog-setup")["args"]
+    exec(compile(script, "rendered-catalog-job", "exec"), module)
+    for _ in range(2):
+        module["ensure_catalog"](env)
+    assert creates == ["test catalog"]
+    result = resources["test catalog"]
+    assert result["properties"]["default-base-location"] == "s3://unit-warehouse"
+    assert result["storageConfigInfo"]["endpoint"] == env["AWS_S3_ENDPOINT"]

@@ -13,7 +13,6 @@ import glob
 import json
 import os
 import resource
-import shutil
 import subprocess
 import sys
 import time
@@ -23,6 +22,11 @@ from typing import Dict, List, Optional, Tuple
 # ── PySpark imports ──────────────────────────────────────────────────
 os.environ["PYSPARK_SUBMIT_ARGS"] = "--driver-memory 4g pyspark-shell"
 from pyspark.sql import SparkSession
+
+if __package__:
+    from .parquet_registration import register_parquet_files
+else:
+    from parquet_registration import register_parquet_files
 
 
 # ── Constants ────────────────────────────────────────────────────────
@@ -269,83 +273,22 @@ def register_table(spark, table: str, parquet_uri: str,
                    suffix_filter: str = ".parquet") -> int:
     """Create Iceberg table from Parquet via add_files() (zero-copy).
 
-    For directories with mixed content (e.g. .mp4 + .parquet), creates a
-    temp directory with symlinks to only the Parquet files, then registers
-    from there.  For large directories (>ADD_FILES_BATCH files), batches
-    the add_files() calls to avoid JVM heap exhaustion.
+    Only matching files are imported, in batches at their durable source paths.
     """
-    import tempfile
+    from pathlib import Path
+    from urllib.parse import unquote
 
     full = f"{CAT}.{NS_BRONZE}.{table}"
+    source = Path(parquet_uri.removeprefix("file://"))
+    if parquet_uri.startswith("file://") and not source.exists():
+        source = Path(unquote(str(source)))
+    files = ([source] if source.is_file() else sorted(source.rglob(f"*{suffix_filter}")))
+    paths = [str(p.resolve() if p.is_symlink() else p.absolute()) for p in files
+             if p.is_file() and p.stat().st_size and p.name.endswith(suffix_filter)]
+    if not paths:
+        return 0
 
-    # Check if directory has non-parquet files that would confuse add_files()
-    actual_path = parquet_uri.replace("file://", "")
-    needs_filter = False
-    if os.path.isdir(actual_path):
-        all_files = os.listdir(actual_path)
-        non_parquet = [f for f in all_files
-                       if not f.endswith(suffix_filter) and not f.startswith(".")]
-        if non_parquet:
-            needs_filter = True
-
-    if needs_filter:
-        # Collect only matching files
-        parquet_files = sorted(glob.glob(
-            os.path.join(actual_path, f"**/*{suffix_filter}"), recursive=True
-        ))
-        if not parquet_files:
-            return 0
-    else:
-        # Collect all parquet files in the directory
-        if os.path.isdir(actual_path):
-            parquet_files = sorted(glob.glob(
-                os.path.join(actual_path, "**/*.parquet"), recursive=True
-            ))
-        else:
-            parquet_files = [actual_path]
-
-    # Create the empty Iceberg table from schema of first file
-    sample_dir = tempfile.mkdtemp(prefix=f"pq_schema_{table}_")
-    os.symlink(parquet_files[0], os.path.join(sample_dir, "sample.parquet"))
-    df = spark.read.parquet(f"file://{sample_dir}")
-    df.limit(0).writeTo(full).using("iceberg").tableProperty(
-        "format-version", "2"
-    ).createOrReplace()
-    shutil.rmtree(sample_dir)
-
-    # Batch the add_files() calls
-    total_files = len(parquet_files)
-    num_batches = (total_files + ADD_FILES_BATCH - 1) // ADD_FILES_BATCH
-    print(f"    Registering {total_files} files in {num_batches} "
-          f"add_files() batch(es)...", flush=True)
-
-    for i in range(0, total_files, ADD_FILES_BATCH):
-        batch = parquet_files[i:i + ADD_FILES_BATCH]
-        batch_num = i // ADD_FILES_BATCH + 1
-
-        # Create temp dir with symlinks for this batch
-        batch_dir = tempfile.mkdtemp(prefix=f"pq_{table}_b{batch_num}_")
-        for pf in batch:
-            link_name = os.path.join(batch_dir, os.path.basename(pf))
-            if not os.path.exists(link_name):
-                os.symlink(pf, link_name)
-        batch_uri = f"file://{batch_dir}"
-
-        t0 = time.time()
-        spark.sql(
-            f"CALL {CAT}.system.add_files("
-            f"  table => '{full}',"
-            f"  source_table => '`parquet`.`{batch_uri}`'"
-            f")"
-        )
-        elapsed = time.time() - t0
-        print(f"    Batch {batch_num}/{num_batches}: "
-              f"{len(batch)} files in {elapsed:.1f}s", flush=True)
-
-        # Clean up batch symlinks
-        shutil.rmtree(batch_dir, ignore_errors=True)
-
-    return spark.table(full).count()
+    return register_parquet_files(spark, full, paths, ADD_FILES_BATCH)
 
 
 def append_to_table(spark, table: str, parquet_uri: str) -> int:

@@ -119,6 +119,7 @@ services:
     command:
       - -c
       - >-
+        set -e;
         echo Creating MinIO bucket...;
         mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}";
         mc mb --ignore-existing local/${S3_BUCKET:-spark1};
@@ -223,6 +224,16 @@ services:
       - POLARIS_CREDENTIAL=${POLARIS_ROOT_CLIENT_ID:-root}:${POLARIS_ROOT_CLIENT_SECRET:-s3cr3t}
       - POLARIS_SCOPE=PRINCIPAL_ROLE:ALL
       - KAIST_SOURCE_PATH=/user_data/kaist-simulated
+      - S3_BUCKET
+      - SPARK_CATALOG_NAME
+      - NVIDIA_SOURCE_PATH
+      - NVIDIA_NS_BRONZE
+      - NVIDIA_NS_SILVER
+      - NVIDIA_NS_GOLD
+      - NVIDIA_SILVER_MODE
+      - NVIDIA_GOLD_MODE
+      - NVIDIA_LIDAR_MODE
+      - SPARK_DRIVER_MEMORY
       - PYTHONPATH=/opt/spark
     ports:
       - "4040-4045:4040-4045" # Spark Web UI

@@ -9,10 +9,14 @@ Ingestion is **register-in-place over data-at-rest** — the services come up em
 touch raw data when you run the ingestion jobs. So the SSD data can be uploaded first and
 the lakehouse stood up later (or vice-versa). Register-in-place stores **absolute paths** in
 Iceberg manifests, so the raw-data mount (`rawData.mountPath`) must stay **stable** after
-registration.
+registration. Existing snapshots created by an older registrar may still name its staging
+links. Keep those paths and any backing FUSE mounts available for as long as those
+snapshots must be readable. A new registration publishes the original selected
+Parquet paths in one Iceberg commit.
 
 ## Deploy
 ```bash
+# Run from Lakehouse/Iceberg.
 # dev / self-contained (in-cluster MinIO + chart-managed secrets + PVCs)
 helm upgrade --install lakehouse deploy/helm/lakehouse -n lakehouse --create-namespace
 
@@ -23,11 +27,20 @@ helm upgrade --install lakehouse deploy/helm/lakehouse -n lakehouse \
   -f deploy/helm/lakehouse/values-prod.yaml
 ```
 
-## Run ingestion (after data is uploaded under `rawData.mountPath`)
+## Run ingestion after uploading the data
+
+The default pod uses the public Spark/Iceberg image with the core Python packages
+mounted by the chart. The install jobs bootstrap the realm, create the bucket, and
+provision the named warehouse catalog. A custom image can supply its own packages
+with `spark.mountCoreCode=false`.
+
+Run the full pipeline on the extracted files in `rawData.mountPath`.
 ```bash
 POD=$(kubectl get pod -l app=spark -n lakehouse -o name | head -1)
-kubectl exec -it $POD -n lakehouse -- spark-submit nvidia_ingestion/register_bronze.py
-kubectl exec -it $POD -n lakehouse -- spark-submit nvidia_ingestion/run_gold_score.py --gold-axis camera
+kubectl exec -it $POD -n lakehouse -- python -m nvidia_ingestion.pipeline --all
+
+# To run only raw Bronze registration instead:
+kubectl exec -it $POD -n lakehouse -- spark-submit nvidia_ingestion/run_register_bronze.py nfs
 ```
 
 ## Layout

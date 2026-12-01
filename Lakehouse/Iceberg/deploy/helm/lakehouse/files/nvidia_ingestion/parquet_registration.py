@@ -1,0 +1,1 @@
+../../../../../nvidia_ingestion/parquet_registration.py

@@ -11,7 +11,7 @@ from .contracts import LAKEHOUSE, expect, known_issue
 
 
 @pytest.mark.parametrize("operation", ["auxiliary", "smoke", "minimal", "benchmark"])
-@known_issue("C02")
+# Audit regression C02
 def test_cleanup_respects_externally_owned_files(config, monkeypatch, operation):
     spark = MagicMock()
     spark.table.return_value.count.return_value = 1
@@ -148,7 +148,7 @@ def test_reachable_history_omits_literal_minio_client_pairs():
 
 
 @pytest.mark.parametrize("consumer", ["silver", "gold"])
-@known_issue("M21")
+# Audit regression M21
 def test_pipeline_provides_required_inputs_at_consumer_entry(
     iceberg, tmp_path, monkeypatch, consumer
 ):

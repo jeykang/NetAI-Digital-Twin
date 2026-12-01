@@ -15,7 +15,7 @@
 #
 # Environment, passed through to run_scene.sh: DRIVER (default here: vavam, AlpaSim's native
 # VaVAM driver, as in batches 1-3), N_ROLLOUTS (default 1), EXTRA_ARGS.
-set -uo pipefail
+set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 LIST=$(readlink -f "${1:?usage: run_batch.sh <scene-list.txt> <run-prefix> [chunk]}")
 PREFIX=${2:?run prefix}; CHUNK=${3:-16}
@@ -27,15 +27,20 @@ log "batch $PREFIX: $n scenes, $nc chunks of <= $CHUNK, driver=$DRIVER, n_rollou
 for ((c = 0; c < nc; c++)); do
   R=$HERE/runs/$(printf '%s-c%02d' "$PREFIX" $((c + 1)))
   chunk=("${IDS[@]:c*CHUNK:CHUNK}")
-  if [ -f "$R/per_clip.parquet" ]; then log "chunk $((c + 1))/$nc already done"; continue; fi
+  if [ -s "$R/per_clip.parquet" ]; then log "chunk $((c + 1))/$nc already done"; continue; fi
   avail=$(df --output=avail -BG "$HERE" | tail -1 | tr -dc '0-9')
   need=$(( ${#chunk[@]} * 2 + 5 ))
   if [ "$avail" -lt "$need" ]; then log "only ${avail} GB free, chunk needs ~${need} GB: stopping"; exit 3; fi
   mkdir -p "$R"; printf '%s\n' "${chunk[@]}" > "$R.scenes.txt"
   log "chunk $((c + 1))/$nc: ${#chunk[@]} scenes -> $R (${avail} GB free)"
   RUN_DIR=$R "$HERE/run_scene.sh" "$DRIVER" "${chunk[@]}" > "$R.log" 2>&1
-  log "  run_scene exit $?; aggregate: $(ls "$R/aggregate" 2>/dev/null | tr '\n' ' ')"
-  "$HERE/repo/.venv/bin/python" "$HERE/per_clip.py" "$R" -o "$R/per_clip.parquet" > "$R.per_clip.txt" 2>&1
-  log "  per_clip: $(grep -E 'validation|wrote' "$R.per_clip.txt" | tr '\n' ' ')"
+  # Publish the resume marker only after successful summarization.
+  partial=$(mktemp "$R/.per_clip.XXXXXX")
+  trap 'rm -f -- "$partial"' EXIT
+  "$HERE/repo/.venv/bin/python" "$HERE/per_clip.py" "$R" -o "$partial" > "$R.per_clip.txt" 2>&1
+  test -s "$partial"
+  mv -- "$partial" "$R/per_clip.parquet"
+  trap - EXIT
+  log "  wrote $R/per_clip.parquet"
 done
 log "batch $PREFIX finished"

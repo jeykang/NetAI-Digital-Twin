@@ -151,7 +151,8 @@ def evaluate_scenario(policy, sc: Scenario) -> Optional[dict]:
                # everything that is not the policy: sensor decode, label reads, metrics
                overhead_s=round(max(0.0, total - sum(plan_s)), 4),
                clip_id=sc.clip_id, dataset=sc.dataset, policy=policy.name,
-               n_decisions=len(rows), n_tracks=len(sc.agents),
+               n_decisions=len(rows), decision_ids=[d["episode_id"] for d in decisions],
+               n_tracks=len(sc.agents),
                is_oracle=bool(getattr(policy, "is_oracle", False)),
                horizon_s=HORIZON_S, dt_s=DT_S, _decisions=decisions)
     return out

@@ -78,9 +78,8 @@ function generateSteps(category: string, runStatus: PipelineRun['status']): Step
   });
 }
 
-export function generateSimulatedRuns(count: number = 80): PipelineRun[] {
+export function generateSimulatedRuns(count: number = 80, now = Date.UTC(2026, 0, 1)): PipelineRun[] {
   _seed = 42; // reset for determinism
-  const now = Date.now();
   const runs: PipelineRun[] = [];
 
   for (let i = 0; i < count; i++) {
@@ -126,7 +125,7 @@ export function generateSimulatedRuns(count: number = 80): PipelineRun[] {
 
 // ── Derive summaries from run records ────────────────────────────────────────
 
-export function deriveSummaries(runs: PipelineRun[]): PipelineSummary[] {
+export function deriveSummaries(runs: PipelineRun[], windowHours = 24): PipelineSummary[] {
   const grouped = new Map<string, PipelineRun[]>();
   for (const r of runs) {
     const arr = grouped.get(r.pipeline_name) ?? [];
@@ -160,6 +159,7 @@ export function deriveSummaries(runs: PipelineRun[]): PipelineSummary[] {
       pipeline_label: pipelineRuns[0]?.pipeline_label,
       pipeline_category: pipelineRuns[0]?.pipeline_category,
       total_runs: pipelineRuns.length,
+      throughput_per_hour: pipelineRuns.length / windowHours,
       successful_runs: successful.length,
       failed_runs: failed.length,
       cancelled_runs: cancelled.length,

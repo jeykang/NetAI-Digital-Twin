@@ -106,7 +106,12 @@ def run_baseline(sf):
             for ann in ann_by_sample.get(sd["sample_token"], []):
                 cn = cat_map.get(i2c.get(ann["instance_token"]))
                 if cn == "human.pedestrian.adult":
-                    pairs.append(sd["filename"])
+                    pairs.append({
+                        "img_path": sd["filename"],
+                        "bbox_translation": ann["translation"],
+                        "bbox_size": ann["size"],
+                        "bbox_rotation": ann["rotation"],
+                    })
         timings.append(time.perf_counter() - t0)
         row_count = len(pairs)
 
@@ -170,7 +175,8 @@ def _timed_query(spark, sql):
     row_count = 0
     for i in range(SPARK_WARMUP + SPARK_TIMED):
         t0 = time.perf_counter()
-        row_count = spark.sql(sql).count()
+        # Force the same four projected training fields into driver memory as Python.
+        row_count = len(spark.sql(sql).collect())
         elapsed = time.perf_counter() - t0
         if i >= SPARK_WARMUP:
             timings.append(elapsed)
@@ -221,7 +227,8 @@ def _ingest_silver_facts(spark, ns, sf):
 
 def _query_silver(spark, ns):
     sql = f"""
-        SELECT sd.filename AS img_path, a.translation, a.size, a.rotation
+        SELECT sd.filename AS img_path, a.translation AS bbox_translation,
+               a.size AS bbox_size, a.rotation AS bbox_rotation
         FROM {ns}.samples s
         JOIN {ns}.sample_data sd ON s.token = sd.sample_token
         JOIN {ns}.annotations a ON s.token = a.sample_token
@@ -269,7 +276,8 @@ def _ingest_gold(spark, ns, sf):
 
 def _query_gold(spark, ns):
     sql = f"""
-        SELECT img_path, translation, size, rotation
+        SELECT img_path, translation AS bbox_translation,
+               size AS bbox_size, rotation AS bbox_rotation
         FROM {ns}.gold_train_set
         WHERE channel       = 'CAM_FRONT'
           AND category_name = 'human.pedestrian.adult'

@@ -26,6 +26,7 @@ Usage:
 import argparse
 import json
 import time
+from dataclasses import replace
 from typing import Any, Dict
 
 from .config import NvidiaPipelineConfig
@@ -73,12 +74,24 @@ def run_pipeline(
         from .register_bronze import run_fuse_registration, run_nfs_registration
         from .benchmark import BenchmarkTracker
 
+        from .canonical_bronze import run_canonical_build
+        from .aux_registration import run_aux_registration
+
         tracker = BenchmarkTracker("bronze-registration")
+        # Raw egomotion/lidar and canonical EgoMotion/Lidar must remain distinct
+        # even on a catalog that resolves identifiers case-insensitively.
+        raw_ns = config.nvidia.namespace_bronze + "_raw"
+        raw_config = replace(config, nvidia=replace(config.nvidia, namespace_bronze=raw_ns))
         if bronze_mode == "nfs":
-            bronze_results = run_nfs_registration(config=config, tracker=tracker)
+            bronze_results = run_nfs_registration(config=raw_config, tracker=tracker)
         else:
             bronze_results = run_fuse_registration(
-                config=config, tracker=tracker, fuse_root=fuse_root)
+                config=raw_config, tracker=tracker, fuse_root=fuse_root)
+        canonical = run_canonical_build(config=config, tracker=tracker, raw_namespace=raw_ns)
+        auxiliary = run_aux_registration(config=config, tracker=tracker,
+                                         fuse_root=fuse_root if bronze_mode == "fuse" else None)
+        bronze_results = {**{f"{raw_ns}.{k}": v for k, v in bronze_results.items()},
+                          **canonical, **auxiliary}
         tracker.print_summary()
 
         elapsed = time.time() - t0

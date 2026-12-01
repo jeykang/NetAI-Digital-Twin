@@ -14,8 +14,11 @@ import glob
 import json
 import os
 import resource
-import shutil
-import tempfile
+if __package__:
+    from .parquet_registration import register_parquet_files
+else:
+    from parquet_registration import register_parquet_files
+
 import time
 from typing import Dict, List, Tuple
 
@@ -112,36 +115,7 @@ def register_table_subset(spark, ns: str, table: str, source_dir: str,
     if not files:
         return 0, 0, 0
 
-    # Create empty table from schema
-    sample_dir = tempfile.mkdtemp(prefix="pq_schema_")
-    os.symlink(files[0], os.path.join(sample_dir, "sample.parquet"))
-    df = spark.read.parquet(f"file://{sample_dir}")
-    df.limit(0).writeTo(full).using("iceberg").tableProperty(
-        "format-version", "2"
-    ).createOrReplace()
-    shutil.rmtree(sample_dir)
-
-    # Batch add_files
-    total = len(files)
-    for i in range(0, total, ADD_FILES_BATCH):
-        batch = files[i:i + ADD_FILES_BATCH]
-        batch_num = i // ADD_FILES_BATCH + 1
-
-        # Create persistent symlink dir for this batch
-        batch_dir = tempfile.mkdtemp(prefix=f"pq_{table}_b{batch_num}_")
-        for pf in batch:
-            link = os.path.join(batch_dir, os.path.basename(pf))
-            if not os.path.exists(link):
-                os.symlink(pf, link)
-
-        spark.sql(
-            f"CALL {CAT}.system.add_files("
-            f"  table => '{full}',"
-            f"  source_table => '`parquet`.`file://{batch_dir}`'"
-            f")"
-        )
-
-    count = spark.table(full).count()
+    count = register_parquet_files(spark, full, files, ADD_FILES_BATCH)
     return count, time.time() - t0, len(files)
 
 
@@ -307,13 +281,12 @@ def run_scale(spark, scale: int) -> Dict:
             pass
         try:
             for r in spark.sql(f"SHOW TABLES IN {CAT}.{ns}").collect():
-                spark.sql(f"DROP TABLE IF EXISTS {CAT}.{ns}.{r[1]} PURGE")
+                # Imported Bronze files belong to the source dataset.
+                suffix = "" if ns == ns_bronze else " PURGE"
+                spark.sql(f"DROP TABLE IF EXISTS {CAT}.{ns}.{r[1]}{suffix}")
         except Exception:
             pass
 
-    # Clean temp symlink dirs
-    for d in glob.glob("/tmp/pq_*"):
-        shutil.rmtree(d, ignore_errors=True)
 
     return result
 

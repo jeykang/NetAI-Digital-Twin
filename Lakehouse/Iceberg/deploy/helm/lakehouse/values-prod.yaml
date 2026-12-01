@@ -23,5 +23,5 @@ rawData:
   existingClaim: "lakehouse-rawdata"
   mountPath: "/data/raw"
 
-spark:
-  image: "ghcr.io/OWNER/lakehouse-spark:TAG"   # built + pushed by CI (deploy/docker/Dockerfile.spark)
+# For an image with the ingestion packages baked in, set spark.image to the
+# published image and spark.mountCoreCode to false.

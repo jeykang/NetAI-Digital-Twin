@@ -42,6 +42,31 @@ describe('transformProps', () => {
     }
   });
 
+  it('filters by time and derives summaries before limiting the newest runs', () => {
+    const now = Date.now();
+    const row = (id: string, minutesAgo: number, status: string) => ({
+      run_id: id,
+      pipeline_name: 'pipeline',
+      triggered_at: new Date(now - minutesAgo * 60_000).toISOString(),
+      status,
+      steps: [{ step_name: 'extract' }],
+    });
+    const props = makeMockChartProps({
+      formData: { row_limit: 1, lookback_hours: 1, show_steps: false },
+      queriesData: [{ data: [
+        row('outside', 120, 'failure'),
+        row('older', 40, 'failure'),
+        row('newest', 10, 'success'),
+      ] }],
+    });
+    const { runs, summaries } = transformProps(props as any);
+    expect(runs.map(run => run.run_id)).toEqual(['newest']);
+    expect(runs[0].steps).toBeUndefined();
+    expect(summaries[0]).toMatchObject({
+      total_runs: 2, throughput_per_hour: 2, last_run_status: 'success',
+    });
+  });
+
   it('respects row_limit', () => {
     const result = transformProps(makeMockChartProps({
       formData: { display_mode: 'timeline', row_limit: 5 },

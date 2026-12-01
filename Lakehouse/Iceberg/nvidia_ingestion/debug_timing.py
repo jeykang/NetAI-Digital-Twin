@@ -75,7 +75,7 @@ t5 = time.time()
 count = spark.table("iceberg.debug_test.clip_index").count()
 print(f"[6] Count: {count} rows in {time.time()-t5:.1f}s", flush=True)
 
-spark.sql("DROP TABLE IF EXISTS iceberg.debug_test.clip_index PURGE")
+spark.sql("DROP TABLE IF EXISTS iceberg.debug_test.clip_index")
 spark.sql("DROP NAMESPACE IF EXISTS iceberg.debug_test")
 shutil.rmtree(sample_dir)
 spark.stop()

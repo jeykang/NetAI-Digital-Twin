@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from .contracts import expect, known_issue
+from .contracts import expect
 
 
 def table_name(cfg, layer, table):
@@ -30,7 +30,7 @@ def midnight_scorers(spark_tables):
     return lambda backend: EdgeCaseScorer(spark, cfg, backend)
 
 
-@known_issue("M10")
+# Audit regression M10
 def test_midnight_scores_as_night(midnight_scorers):
     import json
     from nvidia_ingestion.edge_case_scorer import MetadataBackend
@@ -41,7 +41,7 @@ def test_midnight_scores_as_night(midnight_scorers):
     expect(observed == (0, 1.0), f"midnight was scored as {observed}")
 
 
-@known_issue("M11")
+# Audit regression M11
 def test_dummy_backend_returns_score_for_the_input_clip(midnight_scorers):
     from nvidia_ingestion.edge_case_scorer import DummyBackend
     from pyspark.errors import PySparkValueError
@@ -60,7 +60,7 @@ def test_dummy_backend_returns_score_for_the_input_clip(midnight_scorers):
     expect([r.clip_id for r in rows] == ["midnight-clip"], "input clip has no score")
 
 
-@known_issue("M08")
+# Audit regression M08
 def test_silver_excludes_all_failed_clips(spark_tables):
     from nvidia_ingestion.quality_checks import QualityChecker, SilverQualityBuilder
 
@@ -87,7 +87,7 @@ def test_silver_excludes_all_failed_clips(spark_tables):
 
 
 @pytest.mark.parametrize("consumer", ["fusion", "lineage-input"])
-@known_issue("M09")
+# Audit regression M09
 def test_uuid_survives_independently_ordered_inputs(iceberg, consumer):
     from nvidia_ingestion.build_gold import NvidiaGoldBuilder
     from cosmos_augmentation.extract import extract_clips
@@ -131,7 +131,7 @@ def test_uuid_survives_independently_ordered_inputs(iceberg, consumer):
 @pytest.mark.parametrize(
     "dataset", ["quality", "annotations", "generations", "generations-retry"]
 )
-@known_issue("M07")
+# Audit regression M07
 def test_updates_preserve_authoritative_records(
     iceberg, tmp_path, monkeypatch, dataset
 ):

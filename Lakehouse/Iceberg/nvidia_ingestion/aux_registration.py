@@ -13,6 +13,7 @@ Tables created:
 
 Run AFTER canonical_bronze.py + drop of old tables.
 """
+from pathlib import Path
 from typing import Dict
 
 from .config import (
@@ -21,7 +22,7 @@ from .config import (
 from .register_bronze import BronzeRegistrar
 
 
-def run_aux_registration(config=None, tracker=None) -> Dict[str, int]:
+def run_aux_registration(config=None, tracker=None, fuse_root=None) -> Dict[str, int]:
     if config is None:
         config = NvidiaPipelineConfig()
     spark = build_spark_session(config, app_name="nvidia-aux-register")
@@ -32,7 +33,6 @@ def run_aux_registration(config=None, tracker=None) -> Dict[str, int]:
         results: Dict[str, int] = {}
 
         # data_collection — bare parquet
-        spark.sql(f"DROP TABLE IF EXISTS {ns}.aux_data_collection PURGE")
         rows = reg._register(
             "aux_data_collection",
             f"file://{config.nvidia.source_path}/metadata/data_collection.parquet",
@@ -43,17 +43,19 @@ def run_aux_registration(config=None, tracker=None) -> Dict[str, int]:
         # sensor_presence equivalent: HF dropped sensor_presence.parquet in
         # favour of feature_presence.parquet (v26.03). Same per-clip per-sensor
         # boolean schema plus extras (egomotion, *.offline variants).
-        spark.sql(f"DROP TABLE IF EXISTS {ns}.aux_sensor_presence")  # NO PURGE
-        rows = reg._register(
-            "aux_sensor_presence",
-            f"file://{config.nvidia.source_path}/metadata/feature_presence.parquet",
-        )
-        print(f"  [DONE] {ns}.aux_sensor_presence: {rows:,} rows (from feature_presence.parquet)")
+        metadata_dir = Path(config.nvidia.source_path) / "metadata"
+        presence = metadata_dir / "feature_presence.parquet"
+        if not presence.is_file() and (metadata_dir / "sensor_presence.parquet").is_file():
+            presence = metadata_dir / "sensor_presence.parquet"
+        rows = reg._register("aux_sensor_presence", presence.absolute().as_uri())
+        print(f"  [DONE] {ns}.aux_sensor_presence: {rows:,} rows (from {presence.name})")
         results["aux_sensor_presence"] = rows
 
         # egomotion — chunked parquet dirs (re-use NFS sensor registration)
-        spark.sql(f"DROP TABLE IF EXISTS {ns}.aux_egomotion PURGE")
-        rows = reg.register_nfs_sensor("aux_egomotion", "labels/egomotion")
+        if fuse_root is None:
+            rows = reg.register_nfs_sensor("aux_egomotion", "labels/egomotion")
+        else:
+            rows = reg.register_fuse_sensor("aux_egomotion", "labels/egomotion", fuse_root=fuse_root)
         print(f"  [DONE] {ns}.aux_egomotion: {rows:,} rows")
         results["aux_egomotion"] = rows
 

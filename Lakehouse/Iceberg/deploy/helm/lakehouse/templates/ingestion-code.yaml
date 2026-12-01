@@ -1,0 +1,12 @@
+{{- if .Values.spark.mountCoreCode }}
+{{- range $pkg := list "nvidia_ingestion" "kaist_ingestion" }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $.Release.Name }}-{{ $pkg | replace "_" "-" }}
+  labels: {{- include "lakehouse.labels" $ | nindent 4 }}
+data:
+  {{- ($.Files.Glob (printf "files/%s/*.py" $pkg)).AsConfig | nindent 2 }}
+{{- end }}
+{{- end }}

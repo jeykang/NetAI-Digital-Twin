@@ -105,7 +105,9 @@ def test_camera_enrichment_recovers_partial_output_without_following_links(tmp_p
     assert not archive.exists()
     assert unrelated.read_bytes() == b"keep"
     assert (chunk / "nested/a.mp4").read_bytes() == b"movie"
-    assert pq.read_table(chunk / "nested/a.timestamps.parquet")["clip_id"].to_pylist() == ["a"]
+    assert pq.read_table(chunk / "nested/a.timestamps.parquet")[
+        "clip_id"
+    ].to_pylist() == ["a"]
 
 
 @pytest.mark.parametrize(
@@ -208,7 +210,9 @@ def test_registration_membership_and_completion(tmp_path, config, monkeypatch, c
         reg.register_fuse_sensor(
             "camera", "sensor", ".timestamps.parquet", str(tmp_path)
         )
-        expect(seen == [("a.timestamps.parquet", 7)], f"timestamp table selected {seen}")
+        expect(
+            seen == [("a.timestamps.parquet", 7)], f"timestamp table selected {seen}"
+        )
 
 
 @pytest.mark.parametrize("existing", [False, True], ids=["new-table", "existing-table"])
@@ -233,10 +237,11 @@ def test_failed_import_never_publishes_a_partial_table(iceberg, tmp_path, existi
         reg.register_nfs_sensor("sensor", "sensor")
     if existing:
         assert spark.sql(f"SELECT sample FROM {target}").first()[0] == 7
-        assert {row.snapshot_id for row in spark.table(target + ".snapshots").collect()} == {previous}
+        assert {
+            row.snapshot_id for row in spark.table(target + ".snapshots").collect()
+        } == {previous}
     else:
         assert not spark.catalog.tableExists(target)
-
 
 
 def test_filtered_chunk_manifests_name_only_readable_original_files(iceberg, tmp_path):
@@ -253,9 +258,15 @@ def test_filtered_chunk_manifests_name_only_readable_original_files(iceberg, tmp
     reg = BronzeRegistrar(spark, cfg)
     assert reg.register_nfs_sensor("camera", "sensor", ".timestamps.parquet") == 2
     target = reg._full("camera")
-    assert sorted(row.sample for row in spark.table(target).select("sample").collect()) == [9, 17]
+    assert sorted(
+        row.sample for row in spark.table(target).select("sample").collect()
+    ) == [9, 17]
     from urllib.parse import urlparse
-    actual = {Path(urlparse(row.file_path).path) for row in spark.table(target + ".files").collect()}
+
+    actual = {
+        Path(urlparse(row.file_path).path)
+        for row in spark.table(target + ".files").collect()
+    }
     assert actual == {first, second}
 
 
@@ -291,3 +302,27 @@ def test_camera_registration_on_read_only_source(iceberg, tmp_path):
     finally:
         for d in directories:
             d.chmod(0o755)
+
+
+def test_full_ingest_mount_members_keep_archive_identity(tmp_path):
+    pytest.importorskip("pyspark")
+    from nvidia_ingestion.full_ingest import mounted_sensor_files
+
+    archives, mount = tmp_path / "source", tmp_path / "mounted"
+    archives.mkdir()
+
+    # The recursive FUSE helper exposes each ZIP as a directory under the mount.
+    def archive(name, sample):
+        with zipfile.ZipFile(archives / name, "w") as z:
+            buffer = io.BytesIO()
+            pq.write_table(pa.table({"sample": [sample]}), buffer)
+            z.writestr("frame.parquet", buffer.getvalue())
+            z.extractall(mount / name)
+        return mount / name / "frame.parquet"
+
+    old = archive("chunk_b.zip", 42)
+    assert mounted_sensor_files(archives, mount, 1) == [old]
+    earlier = archive("chunk_a.zip", 9)
+    assert mounted_sensor_files(archives, mount, 1) == [earlier]
+    assert mounted_sensor_files(archives, mount) == [earlier, old]
+    assert pq.read_table(old)["sample"].to_pylist() == [42]

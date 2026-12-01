@@ -17,15 +17,18 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Dict, List, Optional
 
 # ── PySpark imports ──────────────────────────────────────────────────
-os.environ["PYSPARK_SUBMIT_ARGS"] = "--driver-memory 4g pyspark-shell"
+os.environ.setdefault("PYSPARK_SUBMIT_ARGS", "--driver-memory 4g pyspark-shell")
 from pyspark.sql import SparkSession
 
 if __package__:
+    from .fuse_mount import mount_sensor as mount_recursive
     from .parquet_registration import register_parquet_files
 else:
+    from fuse_mount import mount_sensor as mount_recursive
     from parquet_registration import register_parquet_files
 
 
@@ -34,7 +37,7 @@ NFS_ROOT = (
     "/mnt/datax/hub/datasets--nvidia--PhysicalAI-Autonomous-Vehicles"
     "/snapshots/0c8e5b7813562ab6e907e55db6ead3351922073f"
 )
-FUSE_ROOT = "/tmp/nvidia-fuse"
+FUSE_ROOT = os.environ.get("NVIDIA_FUSE_ROOT", "/tmp/nvidia-fuse")
 BENCHMARK_FILE = "/tmp/full_ingest_benchmark.json"
 
 
@@ -110,94 +113,34 @@ class Benchmark:
 
 
 # ── FUSE mount helpers ───────────────────────────────────────────────
-def mount_sensor(sensor_dir: str, mount_point: str,
-                 max_chunks: int = 0,
-                 batch_size: int = 100) -> Tuple[bool, int]:
-    """Mount a sensor directory's zip files via ratarmount in batches.
+def mounted_sensor_files(sensor_dir: str, mount_point: str, max_chunks: int = 0) -> list[Path]:
+    """Return files below stable archive names, preserving duplicate member basenames."""
+    root = Path(mount_point)
+    archives = sorted(Path(sensor_dir).glob("*.zip"))
+    has_archive_dirs = any((root / z.name).is_dir() or (root / z.stem).is_dir() for z in archives)
+    if not has_archive_dirs and any(root.glob("*.parquet")):
+        # Earlier releases could mount a union of files without archive names.
+        if max_chunks and (not archives or len(archives) > max_chunks):
+            raise ValueError("Archive sampling requires a recursive FUSE mount")
+        return sorted(root.glob("*.parquet"))
 
-    For large directories (3000+ zips), mounts in batches using separate
-    mount points and collects all Parquet files via symlinks.
+    files = []
+    for archive in archives[:max_chunks or None]:
+        directory = root / archive.name
+        if not directory.is_dir():
+            directory = root / archive.stem
+        if not directory.is_dir():
+            raise FileNotFoundError(f"Archive {archive.name} is missing from {root}")
+        files.extend(sorted(directory.rglob("*.parquet")))
+    return files
 
-    Returns (success, num_parquet_files).
-    """
-    if os.path.ismount(mount_point):
-        parquets = glob.glob(os.path.join(mount_point, "**/*.parquet"),
-                             recursive=True)
-        return True, len(parquets)
 
-    os.makedirs(mount_point, exist_ok=True)
-
-    # Collect zip files
-    zips = sorted(glob.glob(os.path.join(sensor_dir, "*.zip")))
-    if not zips:
+def mount_sensor(sensor_dir: str, mount_point: str, max_chunks: int = 0,
+                 batch_size: int = 100) -> tuple[bool, int]:
+    """Mount archives and count the selected files; legacy batch size is no longer needed."""
+    if not mount_recursive(sensor_dir, mount_point, "ratarmount"):
         return False, 0
-
-    if max_chunks and len(zips) > max_chunks:
-        zips = zips[:max_chunks]
-
-    if len(zips) <= batch_size:
-        # Small enough for a single mount
-        cmd = ["ratarmount"] + zips + [mount_point]
-        try:
-            result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=3600
-            )
-            if result.returncode != 0:
-                print(f"    [FAIL] ratarmount: {result.stderr[:500]}")
-                return False, 0
-        except subprocess.TimeoutExpired:
-            print(f"    [TIMEOUT] ratarmount >60min")
-            return False, 0
-
-        parquets = glob.glob(os.path.join(mount_point, "**/*.parquet"),
-                             recursive=True)
-        return True, len(parquets)
-
-    # Large directory: mount in batches, collect via symlinks
-    # Use a staging area with sub-mounts
-    import tempfile
-    staging = tempfile.mkdtemp(prefix="fuse_staging_")
-    all_parquets = []
-
-    for i in range(0, len(zips), batch_size):
-        batch = zips[i:i + batch_size]
-        batch_mp = os.path.join(staging, f"batch_{i // batch_size:04d}")
-        os.makedirs(batch_mp, exist_ok=True)
-
-        batch_num = i // batch_size + 1
-        total_batches = (len(zips) + batch_size - 1) // batch_size
-        print(f"    Mounting batch {batch_num}/{total_batches} "
-              f"({len(batch)} zips)...", flush=True)
-
-        cmd = ["ratarmount"] + batch + [batch_mp]
-        try:
-            result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=3600
-            )
-            if result.returncode != 0:
-                print(f"    [WARN] batch {batch_num} failed: "
-                      f"{result.stderr[:300]}")
-                continue
-        except subprocess.TimeoutExpired:
-            print(f"    [WARN] batch {batch_num} timeout")
-            continue
-
-        batch_parquets = glob.glob(
-            os.path.join(batch_mp, "**/*.parquet"), recursive=True
-        )
-        all_parquets.extend(batch_parquets)
-        print(f"    Batch {batch_num}: {len(batch_parquets)} parquet files")
-
-    if not all_parquets:
-        return False, 0
-
-    # Create symlinks in the mount_point for all Parquet files
-    for pf in all_parquets:
-        link_name = os.path.join(mount_point, os.path.basename(pf))
-        if not os.path.exists(link_name):
-            os.symlink(pf, link_name)
-
-    return True, len(all_parquets)
+    return True, len(mounted_sensor_files(sensor_dir, mount_point, max_chunks))
 
 
 def unmount_all():
@@ -275,14 +218,17 @@ def register_table(spark, table: str, parquet_uri: str,
 
     Only matching files are imported, in batches at their durable source paths.
     """
-    from pathlib import Path
     from urllib.parse import unquote
 
-    full = f"{CAT}.{NS_BRONZE}.{table}"
     source = Path(parquet_uri.removeprefix("file://"))
     if parquet_uri.startswith("file://") and not source.exists():
         source = Path(unquote(str(source)))
     files = ([source] if source.is_file() else sorted(source.rglob(f"*{suffix_filter}")))
+    return register_selected(spark, table, files, suffix_filter)
+
+
+def register_selected(spark, table, files, suffix_filter):
+    full = f"{CAT}.{NS_BRONZE}.{table}"
     paths = [str(p.resolve() if p.is_symlink() else p.absolute()) for p in files
              if p.is_file() and p.stat().st_size and p.name.endswith(suffix_filter)]
     if not paths:
@@ -547,6 +493,7 @@ def main():
             except Exception as e:
                 bench.end(m)
                 print(f"    [FAIL] {e}")
+                raise
 
         # ── Phase 2: Mount & register sensor data ─────────────────
         print(f"\n{'='*70}")
@@ -554,48 +501,26 @@ def main():
         print(f"{'='*70}")
 
         # Group camera entries by source dir (same dir, different suffix)
-        mounted_dirs = {}  # nfs_dir → mount_point
+        sensor_files = {}
 
-        for table in sorted(sensor_dirs.keys()):
+        for table in sorted(sensor_dirs):
             entry = sensor_dirs[table]
-            # Unpack: tuple = (dir, suffix_filter), str = plain dir
-            if isinstance(entry, tuple):
-                nfs_dir, suffix_filter = entry
-            else:
-                nfs_dir, suffix_filter = entry, ".parquet"
-
-            # Mount (reuse if same dir already mounted)
-            mount_key = nfs_dir
-            if mount_key not in mounted_dirs:
+            nfs_dir, suffix_filter = entry if isinstance(entry, tuple) else (entry, ".parquet")
+            if nfs_dir not in sensor_files:
                 mount_point = os.path.join(FUSE_ROOT, os.path.basename(nfs_dir))
                 m_mount = bench.begin("mount", os.path.basename(nfs_dir))
-
-                if not args.skip_fuse:
-                    print(f"\n  [{table}] Mounting {nfs_dir}...")
-                    ok, num_files = mount_sensor(nfs_dir, mount_point,
-                                                 max_chunks=args.max_chunks)
-                    bench.end(m_mount, files=num_files)
-                    if not ok:
-                        print(f"    [SKIP] Mount failed")
-                        continue
-                    print(f"    [MOUNT] {num_files} files in {m_mount.elapsed:.1f}s")
-                else:
-                    bench.end(m_mount)
-                    if not os.path.ismount(mount_point):
-                        print(f"    [SKIP] {mount_point} not mounted")
-                        continue
-
-                mounted_dirs[mount_key] = mount_point
-            else:
-                mount_point = mounted_dirs[mount_key]
+                if not args.skip_fuse and not mount_recursive(nfs_dir, mount_point, "ratarmount"):
+                    raise RuntimeError(f"Could not mount {nfs_dir} at {mount_point}")
+                if not os.path.ismount(mount_point):
+                    raise RuntimeError(f"Expected a FUSE mount at {mount_point}")
+                sensor_files[nfs_dir] = mounted_sensor_files(nfs_dir, mount_point, args.max_chunks)
+                bench.end(m_mount, files=len(sensor_files[nfs_dir]))
 
             # Register in Iceberg
             m_reg = bench.begin("bronze", table)
             print(f"  [{table}] Registering via add_files()...")
             try:
-                uri = f"file://{mount_point}"
-                rows = register_table(spark, table, uri,
-                                      suffix_filter=suffix_filter)
+                rows = register_selected(spark, table, sensor_files[nfs_dir], suffix_filter)
                 bench.end(m_reg, rows=rows)
                 all_bronze_tables.append(table)
                 if table.startswith("radar_"):
@@ -604,6 +529,7 @@ def main():
             except Exception as e:
                 bench.end(m_reg)
                 print(f"    [FAIL] {e}")
+                raise
     else:
         # Discover existing bronze tables
         try:

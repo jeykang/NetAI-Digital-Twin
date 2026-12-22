@@ -111,8 +111,10 @@ class QualityChecker:
         files are still on disk after its publisher removed it got no finding at
         all and stayed in every Silver sensor view. Three cases FAIL here:
 
-          - withdrawn: the clip is on the tracked list of clips removed upstream
-            (withdrawn_clips.csv), whether or not the local index still lists it;
+          - withdrawn: the clip is on the tracked list of clips that are not part
+            of the published dataset (withdrawn_clips.csv: announced removals, and
+            clips of the first download that no tagged release contains), whether
+            or not the local index still lists it;
           - not_in_index: rows in a sensor table but no row in Clip (= clip_index);
           - not_in_index: in Clip and with sensor rows, but without a
             feature_presence row. The metadata files then come from different
@@ -143,10 +145,12 @@ class QualityChecker:
                 known = clips.unionByName(seen.select("clip_id")).distinct()
                 for r in listed.join(known, on="clip_id", how="left_semi").collect():
                     row = withdrawn[r.clip_id]
+                    release = (row.get("release") or "").strip()
+                    where = f"withdrawn upstream in release {release}" if release \
+                        else "not part of the published dataset"
                     results.append(QualityResult(
                         r.clip_id, "withdrawn", "FAIL",
-                        f"withdrawn upstream in release {row.get('release') or '?'}: "
-                        f"{row.get('reason') or 'no reason given'}", "index"))
+                        f"{where}: {row.get('reason') or 'no reason given'}", "index"))
             n_withdrawn = len(results)
 
             not_indexed = seen.join(clips, on="clip_id", how="left_anti")
@@ -166,8 +170,9 @@ class QualityChecker:
             n_no_presence = len(results) - n_withdrawn - n_not_indexed
         finally:
             seen.unpersist()
-        print(f"  {n_withdrawn:,} withdrawn upstream, {n_not_indexed:,} with sensor rows but "
-              f"not in the clip index, {n_no_presence:,} without a feature_presence row")
+        print(f"  {n_withdrawn:,} on the tracked list of removed clips, {n_not_indexed:,} with "
+              f"sensor rows but not in the clip index, {n_no_presence:,} without a "
+              "feature_presence row")
         return results
 
     # -- Check 2: missing_sensors ---------------------------------------------

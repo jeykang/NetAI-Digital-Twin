@@ -6,15 +6,22 @@ then import it via the /api/v1/dashboard/import/ endpoint.
 This is the reliable way to create dashboards with properly linked charts.
 
 LEGACY LAYOUT. Every dataset here queries the `nvidia_bronze_blob` /
-`nvidia_silver_blob` / `nvidia_gold_blob` schemas and their materialized tables
-(`sensor_fusion_clip`, `radar_ego_fusion`, `lidar_with_ego`, raw `egomotion`/`lidar`).
-Nothing in this repository creates schemas with those names: `pipeline.py` builds
-`nvidia_bronze` (+ `nvidia_bronze_raw`), Silver views and Gold views selected by
-`clip_scores`, and the legacy runner (`nvidia_runner.py`) writes to the namespaces
-set by NVIDIA_NS_BRONZE / _SILVER / _GOLD (default `nvidia_bronze` / `nvidia_silver` /
-`nvidia_gold`). Against a lakehouse built by the current pipeline the charts cannot
-find their schemas. The dashboards have not been ported to the current tables: their
-SQL cannot be checked without a running Trino and Superset.
+`nvidia_silver_blob` / `nvidia_gold_blob` schemas: the lower-case tables of the legacy
+runner (`clip_index`, `egomotion`, `lidar`, ...) and its materialized Gold tables
+(`sensor_fusion_clip`, `radar_ego_fusion`, `lidar_with_ego`). Only
+`python -m nvidia_ingestion.nvidia_runner benchmark` writes to schemas with these
+names (its run with `lidar_mode = blob`). The medallion pipeline (`pipeline.py`)
+builds `nvidia_bronze` (+ `nvidia_bronze_raw`), Silver views and Gold views selected
+by `clip_scores`, so against a lakehouse built by it the charts cannot find their
+schemas.
+
+The dashboards have not been ported. A port cannot point the datasets at the Silver
+and Gold objects as they are: those are Iceberg views that Spark created, a view
+carries its SQL per engine, Spark stores a Spark text only, and Trino 479 then
+answers `Cannot read unsupported dialect 'spark'`. The same holds for the Silver
+charts here when the legacy runner builds Silver as views (NVIDIA_SILVER_MODE=view,
+the default). Trino does read the tables (`<bronze>.<Table>`,
+`<silver>.quality_report`, `<gold>.clip_scores`).
 """
 
 import io

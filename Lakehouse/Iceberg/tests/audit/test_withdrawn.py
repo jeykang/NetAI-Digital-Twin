@@ -1,7 +1,9 @@
 """Clips removed upstream, or left on disk without an index entry, must not be read."""
 import csv
 import io
+import json
 import os
+import re
 import subprocess
 import sys
 import zipfile
@@ -14,23 +16,37 @@ WITHDRAWN = "a87729de-9b43-4e2c-834c-4695ae82c8e4"
 KEPT = "11111111-1111-1111-1111-111111111111"
 INVALID = "22222222-2222-2222-2222-222222222222"
 ORPHAN = "33333333-3333-3333-3333-333333333333"
+UNTAGGED = "000065fa-dd58-4ee5-9976-517bf8b91e09"     # tracked list, no release names it
 CAMERA = "camera_front_wide_120fov"
 
 
 def test_tracked_list_names_the_clips_withdrawn_upstream():
-    from nvidia_ingestion.withdrawn import tracked_withdrawn
+    from nvidia_ingestion.withdrawn import TRACKED_LIST, tracked_withdrawn
 
     listed = tracked_withdrawn()
     expect(
-        {c: row["release"] for c, row in listed.items()}
+        {c: row["release"] for c, row in listed.items() if row["release"]}
         == {WITHDRAWN: "26.12", "b7546427-a80c-4982-889a-a1c73d7a10cc": "26.11"},
-        f"tracked list: {listed}",
+        "the announced withdrawals changed",
     )
-    expect(all(row["reason"] for row in listed.values()), "a withdrawal has no reason recorded")
+    # the rest: clips of the first download that no tagged release contains
+    untagged = [c for c, row in listed.items() if not row["release"]]
+    expect(len(untagged) == 781 and UNTAGGED in untagged, f"{len(untagged)} clips without a release")
+    expect(all(row["reason"] for row in listed.values()), "a row has no reason recorded")
+    expect(all(re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", c) for c in listed),
+           "a clip id is not a lowercase UUID, so it would never match a file name")
+    with open(TRACKED_LIST, newline="") as handle:
+        expect(sum(1 for _ in csv.DictReader(handle)) == len(listed), "a clip is listed twice")
+
     # no tracked selection of clips may still name one of them
     for path in sorted((LAKEHOUSE / "bevfusion" / "cohort").glob("*.csv")):
         with open(path, newline="") as handle:
             named = {row["clip_id"] for row in csv.DictReader(handle)} & set(listed)
+        expect(not named, f"{path.name} still lists withdrawn clip(s) {sorted(named)}")
+    for path in sorted((LAKEHOUSE / "evaluation" / "cluster").glob("slice_manifest*.json")):
+        manifest = json.loads(path.read_text())
+        named = set(manifest.get("clips", [])) & set(listed)
+        named |= {c for clips in manifest.get("clips_by_chunk", {}).values() for c in clips} & set(listed)
         expect(not named, f"{path.name} still lists withdrawn clip(s) {sorted(named)}")
 
 
@@ -48,15 +64,17 @@ def test_local_list_is_applied_and_order_is_kept(tmp_path, capsys):
         withdrawn_clip_ids(str(tmp_path))
 
 
-def _dataset(root):
+def _dataset(root, index_has=()):
     """A four-clip copy: one current clip, one the index marks invalid, one withdrawn
-    upstream but still indexed locally, and one whose files outlived its index row."""
+    upstream but still indexed locally, and one whose files outlived its index row.
+    `index_has` adds further index rows."""
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")
 
+    indexed = [KEPT, INVALID, WITHDRAWN, *index_has]
     pq.write_table(
-        pa.table({"clip_id": [KEPT, INVALID, WITHDRAWN], "chunk": [1, 1, 1],
-                  "clip_is_valid": [True, False, True]}),
+        pa.table({"clip_id": indexed, "chunk": [1] * len(indexed),
+                  "clip_is_valid": [c != INVALID for c in indexed]}),
         root / "clip_index.parquet",
     )
     (root / "metadata").mkdir()
@@ -125,6 +143,36 @@ def test_audit_finds_files_of_clips_outside_the_index(tmp_path, capsys):
            f"after quarantine: {after['flagged']}")
 
 
+# The tracked list also names the clips that no tagged release contains. The audit
+# still has to check them against the index of this copy: the list covers only what
+# somebody has already found, and it must not hide an index that is itself too old.
+def test_audit_checks_the_index_for_clips_on_the_tracked_list(tmp_path, capsys):
+    from nvidia_ingestion import audit_local_copy as tool
+
+    cam, _ = _dataset(tmp_path)
+    (cam / f"{UNTAGGED}.{CAMERA}.mp4").write_bytes(b"x" * 10)
+    report = tool.audit(str(tmp_path))
+    found = {c: (r["reason"], r["tracked"]) for c, r in report["flagged"].items()}
+    expect(found == {WITHDRAWN: (tool.WITHDRAWN, True), ORPHAN: (tool.NOT_INDEXED, False),
+                     UNTAGGED: (tool.NOT_INDEXED, True)}, f"flagged {found}")
+    tool.print_report(report)
+    expect("2 (1 on the tracked list, 1 not yet)" in capsys.readouterr().out, "no cross-check line")
+    tool.write_list(str(tmp_path), report["flagged"])
+    with open(tmp_path / ".withdrawn" / "not_in_index.csv", newline="") as handle:
+        tracked = {row["clip_id"]: row["tracked"] for row in csv.DictReader(handle)}
+    expect(tracked == {WITHDRAWN: "yes", ORPHAN: "no", UNTAGGED: "yes"}, f"list: {tracked}")
+
+    # an index that still lists such a clip is the index of the first download
+    older = tmp_path / "older"
+    older.mkdir()
+    cam, _ = _dataset(older, index_has=[UNTAGGED])
+    (cam / f"{UNTAGGED}.{CAMERA}.mp4").write_bytes(b"x" * 10)
+    report = tool.audit(str(older))
+    expect(report["flagged"][UNTAGGED]["reason"] == tool.UNTAGGED, f"{report['flagged'][UNTAGGED]}")
+    tool.print_report(report)
+    expect("older than the tagged releases" in capsys.readouterr().out, "the old index is not named")
+
+
 def test_audit_needs_the_index(tmp_path):
     pytest.importorskip("pyarrow")
     from nvidia_ingestion import audit_local_copy as tool
@@ -168,3 +216,71 @@ def test_sky_runner_skips_listed_clips_and_forgets_their_values(tmp_path):
     (tmp_path / ".withdrawn" / "not_in_index.csv").write_text(f"clip_id\n{ORPHAN}\n")
     expect(set(runner.run(str(tmp_path), workers=1)) == {KEPT}, "the listed clip kept its value")
     expect(set(runner.read_existing(runner.out_path(str(tmp_path)))) == {KEPT}, "stale row on disk")
+
+
+def _ego_file(root, clip, chunk="0001", rows=20):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    directory = root / "labels" / "egomotion" / f"egomotion.chunk_{chunk}"
+    directory.mkdir(parents=True, exist_ok=True)
+    steps = list(range(rows))
+    pq.write_table(
+        pa.table({"timestamp": [i * 100_000 for i in steps], "x": [float(i) for i in steps],
+                  "y": [0.0] * rows, "z": [0.0] * rows, "qx": [0.0] * rows, "qy": [0.0] * rows,
+                  "qz": [0.0] * rows, "qw": [1.0] * rows, "vx": [10.0] * rows, "vy": [0.0] * rows,
+                  "vz": [0.0] * rows, "ax": [0.0] * rows, "ay": [0.0] * rows, "az": [0.0] * rows,
+                  "curvature": [0.0] * rows}),
+        directory / f"{clip}.egomotion.parquet",
+    )
+
+
+# The 300-clip evaluation slice named six clips that no tagged release contains: the
+# evaluation lists and loads clips from the files on disk and never saw the index.
+def test_evaluation_adapter_does_not_serve_removed_clips(tmp_path, evaluation, monkeypatch):
+    pytest.importorskip("pyarrow")
+    import adapters
+
+    for clip in (KEPT, ORPHAN, UNTAGGED):
+        _ego_file(tmp_path, clip)
+    (tmp_path / ".withdrawn").mkdir()
+    (tmp_path / ".withdrawn" / "not_in_index.csv").write_text(f"clip_id\n{ORPHAN}\n")
+    monkeypatch.setattr(adapters.NvidiaAdapter, "_CLIP_CACHE", str(tmp_path / "clip_list.json"))
+
+    adapter = adapters.NvidiaAdapter(str(tmp_path))
+    expect(list(adapter.list_clips()) == [KEPT], f"listed {adapter.list_clips()}")
+    expect(json.loads((tmp_path / "clip_list.json").read_text()) == sorted([KEPT, ORPHAN, UNTAGGED]),
+           "the cache no longer holds what is on disk")
+    # a clip list from elsewhere (a manifest, --clips-file) can still name them
+    expect(adapter.load(ORPHAN) is None and adapter.load(UNTAGGED) is None,
+           "a removed clip was loaded because a list named it")
+    expect(adapter.load(KEPT) is not None, "the current clip was not loaded")
+    # served from the cache on the next call, and still filtered
+    expect(list(adapters.NvidiaAdapter(str(tmp_path)).list_clips()) == [KEPT], "cache hit is unfiltered")
+
+
+def test_slice_planning_leaves_out_removed_clips(tmp_path):
+    index = {f"{i:08d}-0000-4000-8000-000000000000": f"/data/camera/{CAMERA}/{CAMERA}.chunk_0007/x.mp4"
+             for i in range(6)}
+    index[UNTAGGED] = f"/data/camera/{CAMERA}/{CAMERA}.chunk_0007/y.mp4"
+    index[ORPHAN] = f"/data/camera/{CAMERA}/{CAMERA}.chunk_0007/z.mp4"
+    (tmp_path / "index.json").write_text(json.dumps(index))
+    (tmp_path / ".withdrawn").mkdir()
+    (tmp_path / ".withdrawn" / "not_in_index.csv").write_text(f"clip_id\n{ORPHAN}\n")
+
+    def plan(*extra):
+        run = subprocess.run(
+            [sys.executable, str(LAKEHOUSE / "evaluation" / "cluster" / "plan_slice.py"),
+             "--chunks", "1", "--per-chunk", "6", "--index", str(tmp_path / "index.json"),
+             "--out", str(tmp_path / "manifest.json"), *extra],
+            capture_output=True, text=True,
+        )
+        assert run.returncode == 0, run.stderr
+        return json.loads((tmp_path / "manifest.json").read_text()), run.stdout
+
+    # eight clips on disk, six wanted: without the filter the removed ones can be drawn
+    manifest, out = plan()
+    expect(UNTAGGED not in manifest["clips"] and len(manifest["clips"]) == 6, f"{manifest['clips']}")
+    expect("left out 1 clip(s)" in out, out)
+    manifest, out = plan("--dataset-root", str(tmp_path))
+    expect(not {UNTAGGED, ORPHAN} & set(manifest["clips"]), f"{manifest['clips']}")
+    expect(manifest["clips_by_chunk"]["0007"] == manifest["clips"] and "left out 2 clip(s)" in out, out)

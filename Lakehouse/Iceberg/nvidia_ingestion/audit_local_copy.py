@@ -5,8 +5,10 @@ clips. The files of a removed clip stay on disk until somebody deletes them, and
 nothing in the pipeline looked for them. This tool finds every clip that has files
 under the dataset root but
 
-  * is on the tracked list of clips withdrawn upstream (withdrawn_clips.csv), or
-  * has no row in <root>/clip_index.parquet,
+  * is a removal the publisher announced (withdrawn_clips.csv, rows with a release),
+  * has no row in <root>/clip_index.parquet, or
+  * is on the tracked list as part of no tagged release while the local index still
+    lists it (the index of this copy is then older than the tagged releases),
 
 reports how many files and bytes each sensor directory holds for those clips, and
 writes their ids to <root>/.withdrawn/not_in_index.csv. The runners that read files
@@ -43,8 +45,9 @@ LIST_NAME = "not_in_index.csv"
 CLIP_FILE = re.compile(r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.")
 METADATA_FILES = ("data_collection.parquet", "feature_presence.parquet", "sensor_presence.parquet")
 
-WITHDRAWN = "withdrawn_upstream"
+WITHDRAWN = "withdrawn_upstream"           # tracked list, with the release that announced it
 NOT_INDEXED = "not_in_clip_index"
+UNTAGGED = "not_in_tagged_release"         # tracked list without a release; still in the local index
 
 
 def default_root() -> str:
@@ -138,11 +141,19 @@ def audit(root: str) -> Dict[str, object]:
         group["files"] += 1
         group["clips"].add(clip_id)
         present.add(clip_id)
-        reason = WITHDRAWN if clip_id in withdrawn else None if clip_id in in_index else NOT_INDEXED
-        if reason is None:
+        # The index of this copy is checked for every clip, also for those on the tracked
+        # list: that list only covers what somebody has already found.
+        listed = withdrawn.get(clip_id)
+        if listed is not None and (listed.get("release") or "").strip():
+            reason = WITHDRAWN
+        elif clip_id not in in_index:
+            reason = NOT_INDEXED
+        elif listed is not None:
+            reason = UNTAGGED
+        else:
             continue
-        record = flagged.setdefault(clip_id, {"reason": reason, "files": 0, "bytes": 0,
-                                              "archive_members": 0})
+        record = flagged.setdefault(clip_id, {"reason": reason, "tracked": listed is not None,
+                                              "files": 0, "bytes": 0, "archive_members": 0})
         group["flagged_clips"].add(clip_id)
         if archive:
             record["archive_members"] += 1
@@ -190,10 +201,11 @@ def write_list(root: str, flagged: Dict[str, Dict[str, object]]) -> str:
     tmp = path + ".tmp"
     with open(tmp, "w", newline="") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["clip_id", "reason", "files", "bytes", "archive_members"])
+        writer.writerow(["clip_id", "reason", "files", "bytes", "archive_members", "tracked"])
         for clip_id in sorted(flagged):
             rec = flagged[clip_id]
-            writer.writerow([clip_id, rec["reason"], rec["files"], rec["bytes"], rec["archive_members"]])
+            writer.writerow([clip_id, rec["reason"], rec["files"], rec["bytes"],
+                             rec["archive_members"], "yes" if rec["tracked"] else "no"])
     os.replace(tmp, path)
     return path
 
@@ -231,8 +243,13 @@ def print_report(report: Dict[str, object]) -> None:
     for name, count in report["metadata_clips"].items():  # type: ignore[union-attr]
         print(f"  metadata/{name}: {count:,} clips")
     print(f"Clips on disk: {report['clips_on_disk']:,}")
-    print(f"  withdrawn upstream, still on disk : {by_reason[WITHDRAWN]:,}")
-    print(f"  on disk, not in the clip index    : {by_reason[NOT_INDEXED]:,}")
+    known = sum(1 for rec in flagged.values() if rec["reason"] == NOT_INDEXED and rec["tracked"])
+    print(f"  withdrawn upstream (announced), still on disk : {by_reason[WITHDRAWN]:,}")
+    print(f"  on disk, not in the clip index                : {by_reason[NOT_INDEXED]:,} "
+          f"({known:,} on the tracked list, {by_reason[NOT_INDEXED] - known:,} not yet)")
+    if by_reason[UNTAGGED]:
+        print(f"  in the clip index, but in no tagged release   : {by_reason[UNTAGGED]:,} "
+              "(the index of this copy is older than the tagged releases)")
     if report["invalid_on_disk"]:
         print(f"  in the index with clip_is_valid=false (left alone): {report['invalid_on_disk']:,}")
     for name, missing in report["metadata_gaps"].items():  # type: ignore[union-attr]

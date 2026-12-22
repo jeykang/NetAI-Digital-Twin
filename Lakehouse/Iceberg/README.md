@@ -13,7 +13,7 @@
 
 | Software | Version | Repository / Base Image |
 | --- | --- | --- |
-| **Apache Polaris** | `1.9.1` (`POLARIS_VERSION`) | `apache/polaris` |
+| **Apache Polaris** | `1.5.0` (`POLARIS_VERSION`) | `apache/polaris` |
 | **MinIO** | `2025-09-07T16-13-09Z` | `quay.io/minio/minio` |
 | **Apache Spark** | `3.5.5` | `tabulario/spark-iceberg` |
 | **Scala** | `2.12.18` | `tabulario/spark-iceberg` |
@@ -100,6 +100,12 @@ You can verify the installed software versions using the following commands:
     Polaris catalog are created during setup. Open the MinIO console at
     `http://localhost:9001` to inspect the configured bucket.
 
+    `polaris-bootstrap` also succeeds when `polaris_pg_data/` already holds the
+    catalog. It fails, and Polaris does not start, when that catalog was created by
+    a Polaris release with another database schema: the log then says `Incompatible
+    JDBC schema version`. `.env.example` explains which release goes with which
+    catalog (`POLARIS_VERSION`).
+
 4. **Verify Spark can read the catalog**
 
     ```bash
@@ -110,3 +116,18 @@ You can verify the installed software versions using the following commands:
     on port 4040 while the application is running. Compose stores the MinIO
     objects in `minio_data/` and the PostgreSQL-backed Polaris catalog in
     `polaris_pg_data/` alongside the Compose file.
+
+5. **Query through Trino (optional)**
+
+    ```bash
+    docker compose exec trino trino --execute "SHOW SCHEMAS FROM iceberg"
+    ```
+
+    Trino reads the tables of the catalog, also those whose names are not all lower
+    case (`iceberg.rest-catalog.case-insensitive-name-matching` in
+    `trino/etc/catalog/iceberg.properties`). It does not read the views Spark
+    creates: an Iceberg view carries its SQL per engine, Spark stores a Spark text
+    only, and Trino answers `Cannot read unsupported dialect 'spark'`. The Silver and
+    Gold layers of `nvidia_ingestion` are such views, so from Trino and Superset
+    query the tables behind them (`nvidia_bronze.<Table>`,
+    `nvidia_silver.quality_report`, `nvidia_gold.clip_scores`).

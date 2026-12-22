@@ -587,6 +587,21 @@ class GoldViewError(RuntimeError):
         self.results = results
 
 
+# The text of every Gold view this builder has written, whichever axis and release
+# built it: a mirror `s` of one source object, cut down to the clips that clip_scores
+# holds above a literal lower bound. Groups: the source, the scores table, the bound.
+_GOLD_MIRROR = re.compile(
+    r"SELECT\s+s\.\*\s+FROM\s+(\S+)\s+s\s+WHERE\s+s\.clip_id\s+IN\s*\(\s*"
+    r"SELECT\s+clip_id\s+FROM\s+(\S+)\s+WHERE\s+(\S+\s*>=\s*[-+.\w]+)",
+    re.IGNORECASE,
+)
+
+
+def _last_name(qualified: str) -> str:
+    """`cat.ns.Name` (parts optionally in backquotes) -> `Name`."""
+    return qualified.split(".")[-1].strip("`")
+
+
 def rank_normalize(values: List[float]) -> List[float]:
     """Rank-normalise `values` to [0, 1]. Equal values share the mean of the ranks
     they span, so the result does not depend on the order of the input."""
@@ -783,6 +798,49 @@ class EdgeCaseScorer:
 
     def _gold(self, t: str) -> str:
         return f"{self.cat}.{self.ns_g}.{t}"
+
+    # -- views of earlier runs -------------------------------------------
+
+    def _views_not_rebuilt(self, rebuilt) -> Tuple[Dict[str, str], List[str]]:
+        """Views in the Gold namespace that this run did not rebuild.
+
+        A Gold view is rebuilt for every object Silver has now. A view of an earlier
+        run whose source has since left Silver (the first runs mirrored Bronze,
+        auxiliary tables included) is not touched, and it goes on applying that
+        run's threshold to the scores this run has just written.
+
+        Returns ``(stale, other)``: ``stale`` maps each such view to the condition
+        it selects clips by, ``other`` names the remaining views, which are left
+        alone. A view counts as this builder's only if its text is the one the
+        builder writes: the mirror of a source object of the same name, selected
+        through clip_scores. A view somebody else defined over the scores, under a
+        name of its own, is not touched.
+        """
+        stale: Dict[str, str] = {}
+        other: List[str] = []
+        try:
+            rows = self.spark.sql(f"SHOW VIEWS IN {self.cat}.{self.ns_g}").collect()
+        except AnalysisException as e:
+            log.info("SHOW VIEWS IN %s.%s not available: %s", self.cat, self.ns_g, e)
+            return stale, other
+        for row in rows:
+            name = row[1]
+            if (len(row) > 2 and row[2]) or name in rebuilt:
+                continue        # a temporary view of this session, or rebuilt just now
+            try:
+                text = self.spark.sql(f"SHOW CREATE TABLE {self._gold(name)}").collect()[0][0]
+            except Exception as e:
+                print(f"  [WARN] {self._gold(name)} was not rebuilt by this run and its "
+                      f"definition cannot be read ({type(e).__name__}): check it by hand")
+                other.append(name)
+                continue
+            mirror = _GOLD_MIRROR.search(text or "")
+            if (mirror and _last_name(mirror.group(1)) == name
+                    and _last_name(mirror.group(2)) == "clip_scores"):
+                stale[name] = " ".join(mirror.group(3).split())
+            else:
+                other.append(name)
+        return stale, sorted(other)
 
     # -- sources ---------------------------------------------------------
 
@@ -1208,6 +1266,11 @@ class EdgeCaseScorer:
         which one materializes the Gold VIEWS (default "camera"); the other tier
         is reported + remains derivable from clip_scores by thresholding its column.
 
+        One view is built for every object Silver has. A score-selected mirror that an
+        earlier run of this builder left in Gold and that has no Silver source now is
+        dropped, since it would keep that run's threshold; other views in Gold are
+        not touched.
+
         Args:
             scores_df: DataFrame with difficulty scores
             top_pct: percentage of hardest clips to include (default 10%)
@@ -1345,6 +1408,23 @@ class EdgeCaseScorer:
                 print(f"  [ERROR] {tbl}: {e}")
                 results[tbl] = -1
                 failed[tbl] = f"{type(e).__name__}: {e}"
+
+        # Views this builder made in an earlier run and has no source for now would
+        # keep that run's threshold: remove them, so that every score-selected view in
+        # Gold describes the selection of this run.
+        stale, other = self._views_not_rebuilt(results)
+        for name, condition in sorted(stale.items()):
+            try:
+                self.spark.sql(f"DROP VIEW IF EXISTS {self._gold(name)}")
+                print(f"  [DROP] {self._gold(name)}: view of an earlier run ({condition}), "
+                      f"and {self.cat}.{source_ns} has no {name} to rebuild it from")
+            except Exception as e:
+                print(f"  [ERROR] {name}: {e}")
+                results[name] = -1
+                failed[name] = f"stale and could not be dropped, {type(e).__name__}: {e}"
+        if other:
+            print(f"  [INFO] other views in {self.cat}.{self.ns_g}, not written by this "
+                  f"builder as a score selection and left as they are: {', '.join(other)}")
 
         if failed:
             # A view that was not rebuilt still filters the NEW clip_scores with the

@@ -182,6 +182,10 @@ def test_failed_job_propagates_io_error(tmp_path, request, job):
             tmp_path / "mc", 'if [ "$1" = mb ]; then : > "$MARKER"; exit 42; fi\nexit 0'
         )
         executable(tmp_path / "bootstrap", ': > "$MARKER"; exit 42')
+        # the chart's bootstrap Job runs the admin tool through files/polaris_bootstrap.sh
+        executable(tmp_path / "java", ': > "$MARKER"; echo "database is gone"; exit 42')
+        env.update(POLARIS_REALM="POLARIS", POLARIS_ROOT_CLIENT_ID="root",
+                   POLARIS_ROOT_CLIENT_SECRET="fixture")
         if Path(command[0]).name == "sh":
             command[0] = "/bin/sh"
     proc = subprocess.run(
@@ -285,8 +289,14 @@ def test_default_chart_mounts_runnable_core_packages(chart):
         if mount["name"] not in configs:
             continue
         package = Path(mount["mountPath"]).name
-        for filename, source in chart[configs[mount["name"]]]["data"].items():
-            modules[f"{package}.{Path(filename).stem}"] = ast.parse(source)
+        shipped = chart[configs[mount["name"]]]["data"]
+        for filename, source in shipped.items():
+            if filename.endswith(".py"):
+                modules[f"{package}.{Path(filename).stem}"] = ast.parse(source)
+        # data a shipped module reads from its own directory has to travel with it
+        for filename in shipped:
+            for data_file in re.findall(r'__file__\)\), "([^"]+)"\)', shipped[filename]):
+                expect(data_file in shipped, f"{package}/{filename} reads {data_file}, not shipped")
     assert {
         "nvidia_ingestion.run_register_bronze",
         "nvidia_ingestion.pipeline",
@@ -408,6 +418,103 @@ def test_startup_check_sees_the_credentials_the_services_use():
                "the check and the services read different settings")
 
 
+BOOTSTRAP = LAKEHOUSE / "deploy/helm/lakehouse/files/polaris_bootstrap.sh"
+# what the admin tool of each release prints, taken from runs against a real database
+ALREADY_BOOTSTRAPPED = (
+    "java.lang.IllegalArgumentException: It appears this metastore manager has already been "
+    "bootstrapped. To continue bootstrapping, please first purge the metastore with the "
+    "`purge` command.\nBootstrap encountered errors during operation."
+)
+WRONG_SCHEMA = (
+    "java.lang.IllegalStateException: Incompatible JDBC schema version 4 (expected 6). Please "
+    "apply the required DDL migration before starting Polaris.\n"
+    "Bootstrap encountered errors during operation."
+)
+
+
+def bootstrap(tmp_path, printed, status, **env):
+    """Run the bootstrap script with a `java` that prints `printed` and exits `status`."""
+    (tmp_path / "printed").write_text(printed + "\n")
+    executable(tmp_path / "java",
+               f'echo "$*" > "{tmp_path}/called"\nwhile IFS= read -r line; do echo "$line"; done '
+               f'< "{tmp_path}/printed"\nexit {status}')
+    settings = {"POLARIS_REALM": "POLARIS", "POLARIS_ROOT_CLIENT_ID": "root",
+                "POLARIS_ROOT_CLIENT_SECRET": "fixture-secret", **env}
+    return subprocess.run(
+        ["/bin/sh", str(BOOTSTRAP)], capture_output=True, text=True, timeout=20,
+        env={"PATH": str(tmp_path), **{k: v for k, v in settings.items() if v is not None}},
+    )
+
+
+# The stack ran `polaris-admin bootstrap` at every start. Against the existing catalog
+# the 1.5.0 admin tool exits with code 3, and `polaris` waits for that step to succeed.
+def test_bootstrap_accepts_an_existing_realm_and_nothing_else(tmp_path):
+    first = bootstrap(tmp_path, "Realm 'POLARIS' successfully bootstrapped.\n"
+                                "Bootstrap completed successfully.", 0)
+    expect(first.returncode == 0, f"a first bootstrap failed: {first.stderr}")
+    called = (tmp_path / "called").read_text().split()
+    expect(called == ["-jar", "/deployments/polaris-admin-tool.jar", "bootstrap", "-r", "POLARIS",
+                      "-c", "POLARIS,root,fixture-secret"], f"admin tool called with {called}")
+
+    again = bootstrap(tmp_path, ALREADY_BOOTSTRAPPED, 3)
+    expect(again.returncode == 0, "an existing realm stops the stack from starting")
+    expect("already been bootstrapped" in again.stdout and "nothing to do" in again.stdout,
+           "the admin tool's own message, or the reason for ignoring it, is not shown")
+    expect("fixture-secret" not in again.stdout + again.stderr, "the root secret is printed")
+
+    for label, printed, status in (("schema of another release", WRONG_SCHEMA, 3),
+                                   ("database not reachable", "Connection refused", 3),
+                                   ("killed", "", 137)):
+        failed = bootstrap(tmp_path, printed, status)
+        expect(failed.returncode == status, f"{label}: exit {failed.returncode}, expected {status}")
+
+    (tmp_path / "called").unlink()
+    unset = bootstrap(tmp_path, "unused", 0, POLARIS_ROOT_CLIENT_SECRET=None)
+    expect(unset.returncode != 0 and not (tmp_path / "called").exists(),
+           "bootstrapped without a root secret")
+
+
+def test_compose_and_chart_bootstrap_through_the_same_script(request):
+    spec = compose()["polaris-bootstrap"]
+    mounted = {v["target"]: v for v in spec["volumes"]}
+    expect(spec["entrypoint"] == ["/bin/sh", "/polaris_bootstrap.sh"] and not spec.get("command"),
+           f"compose bootstrap runs {spec['entrypoint']} {spec.get('command')}")
+    expect(Path(mounted["/polaris_bootstrap.sh"]["source"]) == BOOTSTRAP
+           and mounted["/polaris_bootstrap.sh"].get("read_only"), f"mounted: {mounted}")
+    # a shell stands between Compose and the admin tool: dash drops names with dots
+    dotted = sorted(name for name in spec["environment"] if "." in name)
+    expect(not dotted, f"settings the shell may not pass on: {dotted}")
+    expect({"POLARIS_PERSISTENCE_TYPE", "QUARKUS_DATASOURCE_JDBC_URL", "QUARKUS_DATASOURCE_USERNAME",
+            "QUARKUS_DATASOURCE_PASSWORD", "POLARIS_REALM", "POLARIS_ROOT_CLIENT_ID",
+            "POLARIS_ROOT_CLIENT_SECRET"} <= set(spec["environment"]),
+           f"bootstrap environment: {sorted(spec['environment'])}")
+
+    values = (LAKEHOUSE / "deploy/helm/lakehouse/values.yaml").read_text()
+    in_chart = dict(re.findall(r'^  (image|adminImage): "apache/polaris[a-z-]*:([^"]+)"', values, re.M))
+    services = compose()
+    in_compose = {"image": services["polaris"]["image"].rsplit(":", 1)[1],
+                  "adminImage": spec["image"].rsplit(":", 1)[1]}
+    expect(in_chart == in_compose, f"chart pins {in_chart}, compose pins {in_compose}")
+
+    if shutil.which("helm"):
+        job = container(request.getfixturevalue("chart"), "polaris-bootstrap")
+        expect(job["command"] == ["/bin/sh", "-c"] and job["args"][0].strip() == BOOTSTRAP.read_text().strip(),
+               "the chart's bootstrap Job does not run files/polaris_bootstrap.sh")
+        names = {e["name"] for e in job["env"]}
+        expect({"POLARIS_REALM", "POLARIS_ROOT_CLIENT_ID", "POLARIS_ROOT_CLIENT_SECRET"} <= names,
+               f"the Job does not set what the script reads: {sorted(names)}")
+
+
+def test_chart_images_are_pinned(chart):
+    images = sorted({c["image"] for m in chart.values() if m["kind"] in ("Job", "Deployment", "StatefulSet")
+                     for group in ("initContainers", "containers")
+                     for c in m["spec"]["template"]["spec"].get(group, [])})
+    floating = [i for i in images if ":" not in i.rsplit("/", 1)[-1] or i.endswith(":latest")]
+    expect(len(images) >= 6 and not floating, f"chart images without a fixed version: {floating or images}")
+    expect(container(chart, "minio-setup")["image"] == container(chart, "minio")["image"],
+           "the bucket Job does not use the MinIO server image")
+
+
 # Review findings: ports published on all interfaces; images floating on `latest`
 def test_compose_publishes_locally_and_pins_images():
     def published(services):
@@ -434,20 +541,40 @@ def test_compose_publishes_locally_and_pins_images():
     images = {name: spec.get("image") for name, spec in services.items() if spec.get("image")}
     floating = sorted(name for name, image in images.items()
                       if ":" not in image.rsplit("/", 1)[-1] or image.endswith(":latest"))
-    # quay.io/minio/mc keeps `latest` until a release tag has been confirmed (MINIO_MC_TAG)
-    expect(floating == ["setup_bucket"], f"images without a fixed version: {floating}")
+    expect(not floating, f"images without a fixed version: {floating}")
+    # the bucket is created with the mc that the pinned MinIO server image ships
+    expect(images["setup_bucket"] == images["minio"] and "RELEASE." in images["minio"],
+           f"bucket setup runs {images['setup_bucket']}, the server {images['minio']}")
     expect(images["polaris"].rsplit(":", 1)[1] == images["polaris-bootstrap"].rsplit(":", 1)[1],
            "Polaris and its admin tool are on different releases")
-    version = compose(POLARIS_VERSION="1.8.0", SUPERSET_VERSION="6.0.0", MINIO_MC_TAG="RELEASE.x")
+    mixed = compose(POLARIS_VERSION="1.3.0-incubating", POLARIS_ADMIN_VERSION="1.5.0")
+    expect(mixed["polaris"]["image"].endswith(":1.3.0-incubating")
+           and mixed["polaris-bootstrap"]["image"].endswith(":1.5.0"),
+           "POLARIS_ADMIN_VERSION does not reach the admin tool image")
+    version = compose(POLARIS_VERSION="1.8.0", SUPERSET_VERSION="6.0.0")
     expect(version["polaris"]["image"].endswith(":1.8.0")
            and version["polaris-bootstrap"]["image"].endswith(":1.8.0")
-           and version["setup_bucket"]["image"].endswith(":RELEASE.x")
            and version["superset"]["build"]["args"]["SUPERSET_VERSION"] == "6.0.0"
            and version["superset-init"]["build"]["args"]["SUPERSET_VERSION"] == "6.0.0",
            "the version settings do not reach the images")
     dockerfile = (LAKEHOUSE / "superset/Dockerfile").read_text()
     expect("FROM apache/superset:${SUPERSET_VERSION}" in dockerfile and ":latest" not in dockerfile,
            "the Superset image is built from a floating base")
+
+
+# Trino writes every name in lower case and the REST catalog keeps the case: with the
+# catalog file as it was, Trino 479 listed the canonical tables and answered "Table
+# 'iceberg.nvidia_bronze.camera' does not exist" to a query on any of them
+def test_trino_can_reach_the_tables_with_capitals_in_their_names():
+    source = (LAKEHOUSE / "nvidia_ingestion/canonical_bronze.py").read_text()
+    names = re.findall(r'"(\w+)"', re.search(r"^CANONICAL_TABLES = \[(.*?)^\]", source, re.S | re.M).group(1))
+    assert "Camera" in names and any(name != name.lower() for name in names)
+
+    lines = (LAKEHOUSE / "trino/etc/catalog/iceberg.properties").read_text().splitlines()
+    settings = dict(line.split("=", 1) for line in lines if "=" in line and not line.startswith("#"))
+    expect(settings.get("iceberg.catalog.type") == "rest", "the Trino catalog is not the REST catalog")
+    expect(settings.get("iceberg.rest-catalog.case-insensitive-name-matching") == "true",
+           "Trino looks the canonical tables up by their lower-case names, which the catalog does not have")
 
 
 # Review finding: one metadata file that was never uploaded stopped the whole S3 registration

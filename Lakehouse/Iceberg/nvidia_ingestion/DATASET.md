@@ -28,6 +28,15 @@ The Nvidia PhysicalAI AV dataset is one of the largest publicly available multi-
 | Sensor platform | Hyperion 8 / 8.1 | Hyperion 8 / 8.1 |
 | Total size | ~133 TB | ~12-14 TB |
 
+> **Clip counts (added 2026-12-23).** 310,895 is the index of the first download.
+> The dataset card states 306,152 clips at the tags 25.10 and 26.03 (306,150 after
+> the two removals announced with 26.11 and 26.12), and the local metadata has
+> matched that since 2026-05. Of the 4,743 clips in between, 781 still have files
+> in the 340 local chunks. They are listed in `withdrawn_clips.csv`, so they fail
+> the Silver `index` check and are skipped by the scripts that read files directly.
+> `python -m nvidia_ingestion.audit_local_copy` reports their files and can move
+> them to a quarantine directory.
+
 Each "clip" is a multi-sensor recording identified by a UUID (e.g., `25cd4769-5dcf-4b53-a351-bf2c5deb6124`). Earlier docs stated 20-second clips, but a direct probe of 32,651 clips' egomotion data (2026-05-04) shows the actual per-clip relative-time span is **~140 seconds** (egomotion `max_ts` p50 = 139,257,000 µs, p99 = 140,192,000 µs). Whether the camera mp4s span the same range or only ~20s of it is not yet confirmed; treat the 140s figure as the egomotion timestamp span and verify against video duration before using.
 
 Each "chunk" is a batch of ~100 clips, packaged as a zip archive per sensor type.

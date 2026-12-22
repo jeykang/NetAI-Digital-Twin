@@ -7,6 +7,7 @@ metadata:
   name: {{ $.Release.Name }}-{{ $pkg | replace "_" "-" }}
   labels: {{- include "lakehouse.labels" $ | nindent 4 }}
 data:
-  {{- ($.Files.Glob (printf "files/%s/*.py" $pkg)).AsConfig | nindent 2 }}
+  {{- /* the modules, and the data files they read next to themselves (withdrawn_clips.csv) */}}
+  {{- ($.Files.Glob (printf "files/%s/*.{py,csv}" $pkg)).AsConfig | nindent 2 }}
 {{- end }}
 {{- end }}

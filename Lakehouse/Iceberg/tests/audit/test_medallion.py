@@ -256,6 +256,59 @@ def test_failed_gold_view_is_an_error(iceberg, monkeypatch):
     expect(failure.value.results == {"Camera": -1, "Clip": 6}, f"reported {failure.value.results}")
 
 
+# The catalog of 2026-10 still held Gold views from the first scorer runs, which had
+# mirrored Bronze: they selected clips by a June threshold on another axis, from the
+# scores written in July. A view the builder can no longer rebuild must not outlive a run.
+def test_gold_views_of_earlier_runs_do_not_keep_their_threshold(view_catalog, capsys):
+    from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, MetadataBackend
+
+    spark, cfg = view_catalog
+    for name in ("Clip", "Camera"):
+        spark.createDataFrame([(f"clip-{i}",) for i in range(10)], "clip_id string").writeTo(
+            table_name(cfg, "bronze", name)).using("iceberg").create()
+        spark.sql(f"CREATE VIEW {table_name(cfg, 'silver', name)} AS "
+                  f"SELECT * FROM {table_name(cfg, 'bronze', name)}")
+    collection = table_name(cfg, "bronze", "aux_data_collection")
+    spark.createDataFrame([(f"clip-{i}", "Germany") for i in range(10)],
+                          "clip_id string, country string").writeTo(collection).using("iceberg").create()
+    scores_table = table_name(cfg, "gold", "clip_scores")
+    scores = spark.createDataFrame(
+        [(f"clip-{i}", i / 10, i / 10, i / 10, 0.0, None, "metadata", "{}", "t", True) for i in range(10)],
+        "clip_id string, difficulty_score double, difficulty_camera double, difficulty_lidar double, "
+        "scene_score double, perception_score double, backend string, detail string, scored_at string, "
+        "sensor_covered boolean",
+    )
+    scores.writeTo(scores_table).using("iceberg").create()
+    # what the earlier run left: a selection by its own threshold, and a plain mirror
+    spark.sql(
+        f"CREATE VIEW {table_name(cfg, 'gold', 'aux_data_collection')} AS SELECT s.* FROM {collection} s "
+        f"WHERE s.clip_id IN (  SELECT clip_id FROM {scores_table}   "
+        "WHERE difficulty_score >= 0.5335526315789474)")
+    spark.sql(f"CREATE VIEW {table_name(cfg, 'gold', 'aux_mirror')} AS SELECT * FROM {collection}")
+    # views somebody else made: one reads the scores without selecting by them, one
+    # selects by a bound of its own, under its own name
+    spark.sql(f"CREATE VIEW {table_name(cfg, 'gold', 'score_report')} AS "
+              f"SELECT c.country, s.difficulty_camera FROM {collection} c JOIN {scores_table} s "
+              "ON c.clip_id = s.clip_id")
+    spark.sql(
+        f"CREATE VIEW {table_name(cfg, 'gold', 'hardest_collection')} AS SELECT s.* FROM {collection} s "
+        f"WHERE s.clip_id IN (SELECT clip_id FROM {scores_table} WHERE difficulty_camera >= 0.8)")
+
+    results = EdgeCaseScorer(spark, cfg, MetadataBackend()).build_gold_subset(scores, top_pct=20.0)
+    expect(results == {"Camera": 3, "Clip": 3}, f"Gold views: {results}")
+    views = {r[1] for r in spark.sql(
+        f"SHOW VIEWS IN {cfg.spark_catalog_name}.{cfg.nvidia.namespace_gold}").collect() if not r[2]}
+    expect(views == {"Camera", "Clip", "aux_mirror", "hardest_collection", "score_report"},
+           f"views in Gold after the run: {sorted(views)}")
+    out = capsys.readouterr().out
+    expect(out.count("[DROP]") == 1 and "aux_data_collection" in out
+           and "difficulty_score >= 0.5335526315789474" in out, "the removed view is not reported")
+    expect("aux_mirror, hardest_collection, score_report" in out, "the views left alone are not named")
+    expect(spark.table(table_name(cfg, "gold", "score_report")).count() == 10
+           and spark.table(table_name(cfg, "gold", "hardest_collection")).count() == 2,
+           "a view of somebody else broke")
+
+
 # Audit regression M08
 def test_silver_excludes_all_failed_clips(spark_tables):
     from nvidia_ingestion.quality_checks import QualityChecker, SilverQualityBuilder

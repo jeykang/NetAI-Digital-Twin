@@ -2,17 +2,30 @@
 
 Two lists, both CSV files with a ``clip_id`` column:
 
-* ``withdrawn_clips.csv`` next to this module: clips the dataset's publisher removed
-  after release. Each row names the release note that announced the removal
-  ("Version History" of the nvidia/PhysicalAI-Autonomous-Vehicles dataset card,
-  read 2026-12-22). The file is tracked, so the exclusion holds even while the
-  local copy of the metadata is older than the removal.
+* ``withdrawn_clips.csv`` next to this module: clips that are not part of the
+  published dataset any more. The file is tracked, so the exclusion holds even
+  while the local copy of the metadata is older than a removal, and for tools that
+  work from a cached file listing while the dataset is not mounted. Two kinds of
+  rows:
+
+  - with a ``release``: removals the publisher announced. Each row names the
+    release note ("Version History" of the nvidia/PhysicalAI-Autonomous-Vehicles
+    dataset card, read 2026-12-22).
+  - without a ``release``: 781 clips that have files in the local subset but are
+    in no tagged release. The first download carried an index of 310,895 clips.
+    The dataset card states 306,152 clips at the tags 25.10 and 26.03, where
+    ``clip_index.parquet`` is the same size (11,132,300 bytes; both read on the
+    Hub 2026-12-23), and nothing announces the difference of 4,743. The 781 are
+    those of the 4,743 with front-wide video in the 340 local chunks, from a
+    comparison of the Bronze ``Clip`` builds of 2026-04-28 (310,895 clips) and
+    2026-06-22 (306,152) that the repository owner supplied on 2026-12-23.
 * ``<dataset root>/.withdrawn/*.csv``: written by ``audit_local_copy``. The clips
   that have files in the local copy but no entry in its ``clip_index.parquet``.
 
 Silver applies the tracked list through the quality report (check ``index``). The
 runners that read files directly (planning, BEVFusion, sky brightness, camera
-perception) never see the catalog, so they call :func:`drop_withdrawn` instead.
+perception, the evaluation adapter) never see the catalog, so they call
+:func:`drop_withdrawn` or :func:`withdrawn_clip_ids` instead.
 
 Plain Python on purpose: no pyspark and no pyarrow, so any host-side script can
 import it.
@@ -38,7 +51,8 @@ def read_clip_list(path: str) -> Dict[str, Dict[str, str]]:
 
 
 def tracked_withdrawn() -> Dict[str, Dict[str, str]]:
-    """The clips withdrawn upstream, with the release and the stated reason."""
+    """The clips on the tracked list, with the release that announced the removal
+    (empty when none did) and the reason."""
     return read_clip_list(TRACKED_LIST)
 
 

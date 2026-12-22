@@ -26,10 +26,12 @@ services:
 
   # 1. Polaris (Iceberg REST Catalog)
   polaris:
-    # Server and admin tool share POLARIS_VERSION. A catalog that an older Polaris
-    # bootstrapped keeps its Postgres schema: set POLARIS_VERSION to that release in
-    # .env before the first start with it.
-    image: apache/polaris:${POLARIS_VERSION:-1.9.1}
+    # Each Polaris release expects one schema version in its Postgres database and
+    # does not start on another: the 1.5.0 admin tool creates version 4, which is what
+    # ./polaris_pg_data has held since 2026-06, and 1.9.1 accepts only version 6. Move
+    # to a newer release only together with the schema migration it documents. See
+    # .env.example for POLARIS_VERSION and POLARIS_ADMIN_VERSION.
+    image: apache/polaris:${POLARIS_VERSION:-1.5.0}
     container_name: polaris
     ports:
       - "${LAKEHOUSE_BIND_ADDR:-127.0.0.1}:8181:8181" # Polaris API
@@ -94,35 +96,39 @@ services:
       start_period: 5s
 
   # 1c. Polaris schema/realm bootstrap (one-shot). Creates the Polaris schema
-  # and root principal in Postgres via the admin tool. Safe to re-run on `compose up`
-  # from Polaris 1.7.0 on, where the tool skips a realm that already exists and exits 0;
-  # up to 1.6.0 it exits with an error instead, and `polaris` then never starts. The
-  # root secret is stored at the first bootstrap: changing POLARIS_ROOT_CLIENT_SECRET
-  # afterwards does not change it in an existing realm.
+  # and root principal in Postgres via the admin tool. It runs at every `compose up`:
+  # the script turns the admin tool's "already bootstrapped" error (exit code 3 in
+  # 1.5.0) into success, so that `polaris` starts on an existing catalog, and lets
+  # every other failure through. The root secret is stored at the first bootstrap:
+  # changing POLARIS_ROOT_CLIENT_SECRET afterwards does not change it in an existing
+  # realm.
   polaris-bootstrap:
-    image: apache/polaris-admin-tool:${POLARIS_VERSION:-1.9.1}
+    image: apache/polaris-admin-tool:${POLARIS_ADMIN_VERSION:-${POLARIS_VERSION:-1.5.0}}
     container_name: polaris_bootstrap
     depends_on:
       postgres:
         condition: service_healthy
     networks:
       - lakehouse_net
+    volumes:
+      - ./deploy/helm/lakehouse/files/polaris_bootstrap.sh:/polaris_bootstrap.sh:ro
+    entrypoint: ["/bin/sh", "/polaris_bootstrap.sh"]
     environment:
-      - polaris.persistence.type=relational-jdbc
-      - quarkus.datasource.db-kind=postgresql
-      - quarkus.datasource.username=${POLARIS_PG_USER:-polaris}
-      - quarkus.datasource.password=${POLARIS_PG_PASSWORD:-polaris}
-      - quarkus.datasource.jdbc.url=jdbc:postgresql://postgres:5432/${POLARIS_PG_DB:-polaris}
-    command:
-      - bootstrap
-      - -r
-      - ${POLARIS_REALM:-POLARIS}
-      - -c
-      - ${POLARIS_REALM:-POLARIS},${POLARIS_ROOT_CLIENT_ID:-root},${POLARIS_ROOT_CLIENT_SECRET:-s3cr3t}
+      # Upper-case names, as in the chart: the admin tool now runs under a shell, and
+      # not every shell hands names with dots on to the program it starts.
+      - POLARIS_PERSISTENCE_TYPE=relational-jdbc
+      - QUARKUS_DATASOURCE_DB_KIND=postgresql
+      - QUARKUS_DATASOURCE_USERNAME=${POLARIS_PG_USER:-polaris}
+      - QUARKUS_DATASOURCE_PASSWORD=${POLARIS_PG_PASSWORD:-polaris}
+      - QUARKUS_DATASOURCE_JDBC_URL=jdbc:postgresql://postgres:5432/${POLARIS_PG_DB:-polaris}
+      - POLARIS_REALM=${POLARIS_REALM:-POLARIS}
+      - POLARIS_ROOT_CLIENT_ID=${POLARIS_ROOT_CLIENT_ID:-root}
+      - POLARIS_ROOT_CLIENT_SECRET=${POLARIS_ROOT_CLIENT_SECRET:-s3cr3t}
+    restart: "no"
 
   # 2. MinIO (S3-compatible Object Storage)
   minio:
-    image: quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z #quay.io/minio/minio:latest
+    image: &minio_image quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z
     container_name: minio
     depends_on:
       preflight:
@@ -144,10 +150,11 @@ services:
       timeout: 10s
 
   setup_bucket:
-    # Still a floating tag by default: quay.io could not be queried when the other
-    # images were pinned, so no release tag was confirmed. Set MINIO_MC_TAG in .env to
-    # the release the host has (docker image inspect quay.io/minio/mc:latest).
-    image: quay.io/minio/mc:${MINIO_MC_TAG:-latest}
+    # The server image ships the `mc` client in /usr/bin (see Dockerfile.release of
+    # that MinIO release), so the bucket is created with the image pinned above. A
+    # separate quay.io/minio/mc image, which floated on `latest`, is not needed, and a
+    # host that already runs MinIO has nothing further to pull.
+    image: *minio_image
     container_name: setup_bucket
     depends_on:
       minio:

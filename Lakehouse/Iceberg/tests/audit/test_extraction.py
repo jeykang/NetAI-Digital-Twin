@@ -1,6 +1,7 @@
 """Zip extraction: a chunk directory is complete or it is not there."""
 import os
 import shutil
+import stat
 import subprocess
 import zipfile
 
@@ -20,9 +21,20 @@ MEMBERS = {
 def _archive(path, members=MEMBERS):
     path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as archive:
-        archive.writestr(zipfile.ZipInfo("nested/"), b"")      # a directory entry
+        # A directory entry written from a bare ZipInfo carries no search bit for its
+        # owner. unzip applies that to the directory once the files are out, and
+        # anyone but root can then neither count nor remove what is inside.
+        archive.writestr(zipfile.ZipInfo("nested/"), b"")
         for name, data in members.items():
             archive.writestr(name, data)
+
+
+def _closed_directories(directory):
+    """Directories at or below `directory` that their owner cannot read, write or search."""
+    found = [str(directory)] if directory.is_dir() else []
+    for current, names, _ in os.walk(directory):
+        found.extend(os.path.join(current, name) for name in names)
+    return [d for d in found if stat.S_IMODE(os.stat(d).st_mode) & 0o700 != 0o700]
 
 
 def _extract(root, tmp_path):
@@ -66,6 +78,8 @@ def test_interrupted_extraction_is_completed_not_skipped(tmp_path):
     expect(run.returncode == 0, f"extraction failed: {run.stdout}\n{run.stderr}")
     for name, chunk in chunks.items():
         expect(_contents(chunk) == MEMBERS, f"chunk {name} is incomplete after the run: {sorted(_contents(chunk))}")
+        expect(not _closed_directories(chunk),
+               f"chunk {name} has directories its owner cannot use: {_closed_directories(chunk)}")
     expect(not list(root.rglob("*.zip")), "zips of verified chunks were kept")
     expect(not list(sensor.glob(".*")), f"temporary directories left behind: {list(sensor.glob('.*'))}")
     expect("[RESUME]" in run.stdout and "already complete" in run.stdout, run.stdout)
@@ -100,6 +114,7 @@ def test_unverified_extraction_keeps_the_zip(tmp_path):
     again = _extract(root, tmp_path)
     expect(again.returncode == 0 and _contents(broken) == MEMBERS and _contents(foreign) == MEMBERS,
            f"the second run did not complete: {again.stdout}")
+    expect(not _closed_directories(sensor), f"directories their owner cannot use: {_closed_directories(sensor)}")
     expect(not list(root.rglob("*.zip")), "zips of verified chunks were kept")
 
 
@@ -124,6 +139,8 @@ def test_staged_extraction_also_completes_partial_chunks(tmp_path):
     )
     expect(_contents(fresh) == MEMBERS and _contents(partial) == MEMBERS,
            f"chunks are incomplete after the run: {run.stdout}")
+    expect(not _closed_directories(sensor) and not _closed_directories(tmp_path / "staging"),
+           f"directories their owner cannot use: {_closed_directories(sensor)}")
     expect(not fresh.with_name(fresh.name + ".zip").exists()
            and not partial.with_name(partial.name + ".zip").exists(), "zips of verified chunks were kept")
     expect(run.returncode != 0 and "[FAIL-FOREIGN]" in run.stdout

@@ -36,6 +36,21 @@ tree_totals() {
     find "$1" -type f -printf '%s\n' 2>/dev/null | awk '{ n++; s += $1 } END { printf "%d %.0f\n", n, s }'
 }
 
+# Remove a directory tree, whatever permissions an archive left in it. An archive
+# can store a directory without its owner's search or write bit (Python's zipfile
+# does, for an entry written from a bare ZipInfo); unzip applies those bits once the
+# files are out, and the user who extracted them can then neither count nor remove
+# them.
+owner_access() {
+    if [ -e "$1" ]; then
+        chmod -R u+rwX "$1" 2>/dev/null || true
+    fi
+}
+discard() {
+    owner_access "$1"
+    rm -rf "$1" 2>/dev/null
+}
+
 # Does the chunk directory hold exactly what its archive lists?
 is_complete() {    # zip  out_dir
     [ -d "$2" ] && [ "$(tree_totals "$2")" = "$(archive_totals "$1")" ] \
@@ -58,32 +73,39 @@ extract_one() {
 
     # Extract to local disk first
     local_out="$LOCAL_TMP/$base"
-    rm -rf "$local_out" 2>/dev/null
+    discard "$local_out" || true
     mkdir -p "$local_out"
 
     if unzip -q -o "$zip" -d "$local_out" 2>/dev/null; then
+        owner_access "$local_out"
         want="$(archive_totals "$zip")"
         if [ "$(tree_totals "$local_out")" != "$want" ]; then
             echo "[FAIL-VERIFY] $base (archive has $want (files bytes), staged $(tree_totals "$local_out"); zip kept)"
-            rm -rf "$local_out" 2>/dev/null
+            discard "$local_out" || true
             return 1
         fi
 
         # The staged copy replaces the directory. Anything in it that is not in the
         # archive would be lost, so such a directory is left alone.
         if [ -d "$out_dir" ]; then
+            owner_access "$out_dir"     # an earlier run can have left it unsearchable
             foreign="$(cd "$out_dir" && find . -type f | while IFS= read -r f; do
                 [ -e "$local_out/$f" ] || { echo "$f"; break; }; done)"
             if [ -n "$foreign" ]; then
                 echo "[FAIL-FOREIGN] $base (holds files that are not in the archive, e.g. $foreign; left as it is, zip kept)"
-                rm -rf "$local_out" 2>/dev/null
+                discard "$local_out" || true
                 return 1
             fi
         fi
 
         # Move to NFS. If mv fails (e.g. quota exceeded), keep staging
         # and the zip so the extraction can be retried.
-        rm -rf "$out_dir" 2>/dev/null
+        rm -rf "$out_dir" 2>/dev/null || true
+        if [ -e "$out_dir" ]; then
+            # mv would put the staged copy INSIDE a directory that is still there
+            echo "[FAIL-MOVE] $base (cannot remove the incomplete $out_dir; staging kept at $local_out, zip kept)"
+            return 1
+        fi
         if ! mv "$local_out" "$out_dir" 2>&1; then
             echo "[FAIL-MOVE] $base (staging kept at $local_out, zip kept)"
             return 1
@@ -99,11 +121,11 @@ extract_one() {
         rm -f "$zip"
     else
         echo "[FAIL] $base"
-        rm -rf "$local_out" 2>/dev/null
+        discard "$local_out" || true
         return 1
     fi
 }
-export -f extract_one archive_totals tree_totals is_complete
+export -f extract_one archive_totals tree_totals is_complete owner_access discard
 export LOCAL_TMP
 
 # Find the zips whose chunk directory is missing, empty or incomplete

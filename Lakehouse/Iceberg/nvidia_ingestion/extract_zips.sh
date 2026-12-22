@@ -75,6 +75,22 @@ tree_totals() {
     find "$1" -type f -printf '%s\n' 2>/dev/null | awk '{ n++; s += $1 } END { printf "%d %.0f\n", n, s }'
 }
 
+# Give the owner access to everything under a directory. An archive can store a
+# directory without its owner's search or write bit (Python's zipfile does, for an
+# entry written from a bare ZipInfo). unzip applies those bits once the files are
+# out, and the user who extracted them can then neither count nor remove them.
+owner_access() {
+    if [ -e "$1" ]; then
+        chmod -R u+rwX "$1" 2>>"$LOG" || true
+    fi
+}
+
+# Remove a temporary directory, whatever permissions an archive left in it.
+discard() {
+    owner_access "$1"
+    rm -rf "$1"
+}
+
 extract_one() {
     local zip="$1"
     local dir base out_dir tmp_dir want have
@@ -98,10 +114,12 @@ extract_one() {
             return 0
         fi
         echo "[RESUME] $base — directory is incomplete, extracting the rest"
+        owner_access "$out_dir"
         if ! unzip -q -o "$zip" -d "$out_dir" 2>>"$LOG"; then
             echo "[FAIL] $zip — see $LOG; zip kept"
             return 1
         fi
+        owner_access "$out_dir"
         have="$(tree_totals "$out_dir")"
         if [ "$have" != "$want" ]; then
             echo "[FAIL-VERIFY] $base — archive has $want (files bytes), directory has $have; zip kept"
@@ -112,17 +130,18 @@ extract_one() {
         return 0
     fi
 
-    rm -rf "$tmp_dir"
+    discard "$tmp_dir"              # what a killed run left behind
     mkdir -p "$tmp_dir"
     if ! unzip -q -o "$zip" -d "$tmp_dir" 2>>"$LOG"; then
         echo "[FAIL] $zip — see $LOG; zip kept"
-        rm -rf "$tmp_dir"
+        discard "$tmp_dir"
         return 1
     fi
+    owner_access "$tmp_dir"
     have="$(tree_totals "$tmp_dir")"
     if [ "$have" != "$want" ]; then
         echo "[FAIL-VERIFY] $base — archive has $want (files bytes), extracted $have; zip kept"
-        rm -rf "$tmp_dir"
+        discard "$tmp_dir"
         return 1
     fi
     if [ -d "$out_dir" ]; then
@@ -136,7 +155,7 @@ extract_one() {
     # Remove zip after verified extraction to free space
     rm -f "$zip"
 }
-export -f extract_one archive_totals tree_totals
+export -f extract_one archive_totals tree_totals owner_access discard
 export LOG
 
 T0=$(date +%s)

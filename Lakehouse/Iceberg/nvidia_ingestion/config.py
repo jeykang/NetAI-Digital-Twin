@@ -28,6 +28,12 @@ SNAP_DEFAULT = _NFS_LOCAL if os.path.isdir(_NFS_LOCAL) else (
     "/mnt/netai-e2e/nvidia-physicalai-av-subset"
 )
 
+# Where ratarmount exposes the zip archives (fuse mode). One value for the tool that
+# mounts them (fuse_mount) and for everything that reads them (register_bronze,
+# pipeline, nvidia_runner): with two different defaults, registration looked where
+# nothing was mounted, registered no sensor data and still reported success.
+DEFAULT_FUSE_ROOT = _env("NVIDIA_FUSE_ROOT", "/mnt/nvidia-fuse")
+
 # Original full dataset (kept as reference for pipelines that need it)
 SNAP_FULL = (
     "/mnt/datax/hub/datasets--nvidia--PhysicalAI-Autonomous-Vehicles"
@@ -75,6 +81,14 @@ class NvidiaConfig:
     # Gold layer mode: "materialized" (default) or "view" (zero storage)
     gold_mode: str = field(
         default_factory=lambda: _env("NVIDIA_GOLD_MODE", "materialized")
+    )
+
+    # Gold is selected from Silver. Set NVIDIA_GOLD_ALLOW_BRONZE=1 to let Gold
+    # scoring read Bronze when no Silver layer exists (unfiltered clips; for
+    # experiments only). A Silver layer that exists but cannot be read is an error.
+    gold_allow_bronze: bool = field(
+        default_factory=lambda: _env("NVIDIA_GOLD_ALLOW_BRONZE", "0").strip().lower()
+        in ("1", "true", "yes")
     )
 
     # AD-Specific Iceberg optimisation defaults

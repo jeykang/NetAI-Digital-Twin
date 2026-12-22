@@ -1,4 +1,7 @@
-FROM apache/superset:latest
+# A fixed release: `latest` made every rebuild a possible upgrade of the metadata
+# database. Change it here, or with SUPERSET_VERSION in .env (docker compose build).
+ARG SUPERSET_VERSION=6.1.0
+FROM apache/superset:${SUPERSET_VERSION}
 
 USER root
 

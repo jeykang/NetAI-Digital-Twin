@@ -244,6 +244,165 @@ def test_failed_import_never_publishes_a_partial_table(iceberg, tmp_path, existi
         assert not spark.catalog.tableExists(target)
 
 
+def egomotion_archive(root, index, clips, columns=None):
+    """One chunk archive of per-clip Parquets (two rows each), as the dataset ships them."""
+    folder = root / "labels/egomotion"
+    folder.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(folder / f"egomotion.chunk_{index:04d}.zip", "w") as archive:
+        for clip in clips:
+            buf = io.BytesIO()
+            pq.write_table(pa.table(columns or {"timestamp": [0, 1], "x": [1, 2]}), buf)
+            archive.writestr(f"{clip}.egomotion.parquet", buf.getvalue())
+
+
+@pytest.fixture
+def materializing(iceberg, tmp_path, monkeypatch):
+    """The copying Bronze ingest over a small dataset, one archive per batch, with what a
+    reader of the table sees after each batch recorded in `seen`."""
+    pytest.importorskip("pyspark")
+    from nvidia_ingestion import table_updates
+    from nvidia_ingestion.ingest_bronze import NvidiaBronzeIngester
+
+    spark, cfg = iceberg
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    ingester = NvidiaBronzeIngester(spark, cfg)
+    target = ingester._full("egomotion")
+    seen = []
+    write = table_updates.StagedLoad.write
+
+    def watched(self, df):
+        write(self, df)
+        seen.append(spark.table(target).count())
+
+    monkeypatch.setattr(table_updates.StagedLoad, "write", watched)
+
+    def load(**options):
+        seen.clear()
+        return ingester._ingest_zipped_parquets(
+            "egomotion", "labels/egomotion", batch_size=1, **options)
+
+    def clips():
+        return sorted(r.clip_id for r in spark.table(target).select("clip_id").distinct().collect())
+
+    def branches():
+        return {r.name for r in spark.table(target + ".refs").collect()}
+
+    return spark, target, load, seen, clips, branches
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["new-table", "existing-table"])
+# Review finding: the first batch replaced the table and the others were appended to it,
+# so a run that failed part-way left the first batches where the complete table had been
+def test_failed_materialized_load_never_publishes_a_partial_table(materializing, tmp_path, existing):
+    spark, target, load, seen, clips, branches = materializing
+    egomotion_archive(tmp_path, 0, ["clip-a", "clip-b"])
+    if existing:
+        assert load() == 4
+    egomotion_archive(tmp_path, 1, ["clip-c"])
+    broken = tmp_path / "labels/egomotion/egomotion.chunk_0002.zip"
+    broken.write_bytes(b"not a zip archive")
+    egomotion_archive(tmp_path, 3, ["clip-d"])
+
+    with pytest.raises(zipfile.BadZipFile):
+        load()
+    if existing:
+        expect(seen == [4, 4] and spark.table(target).count() == 4
+               and clips() == ["clip-a", "clip-b"] and branches() == {"main"},
+               f"the complete table must survive a failed reload: readers saw {seen} rows while "
+               f"it ran, then clips {clips()} on branches {branches()}")
+    else:
+        expect(seen == [0, 0] and not spark.catalog.tableExists(target),
+               f"a failed first load must not leave a table: readers saw {seen}")
+    expect(not list((tmp_path / "scratch").iterdir()), "the batch scratch directory was left behind")
+
+    egomotion_archive(tmp_path, 2, ["clip-e"])
+    rows = load()
+    before = 4 if existing else 0
+    expect(seen == [before] * 4 and rows == 10 and spark.table(target).count() == 10
+           and clips() == ["clip-a", "clip-b", "clip-c", "clip-d", "clip-e"]
+           and branches() == {"main"},
+           f"the repaired load must appear in one step: readers saw {seen} rows while it ran, "
+           f"then {spark.table(target).count()} rows of {clips()} on branches {branches()}")
+
+
+def test_materialized_reload_replaces_a_changed_layout_without_partial_rows(materializing, tmp_path):
+    spark, target, load, seen, clips, branches = materializing
+    narrow = {"timestamp": [0, 1], "gear": pa.array([1, 2], pa.int16()), "x": [1, 2]}
+    egomotion_archive(tmp_path, 0, ["clip-a"], narrow)
+    egomotion_archive(tmp_path, 1, ["clip-b"], narrow)
+    assert load() == 4
+    assert load() == 4
+    expect(seen == [4, 4],
+           f"a 16-bit column, which Iceberg holds as int, is not a new layout: the previous "
+           f"rows must stay readable during the reload, readers saw {seen}")
+
+    wide = {"timestamp": [0, 1], "x": [0.5, 1.5], "y": [3.0, 4.0]}
+    egomotion_archive(tmp_path, 0, ["clip-a"], wide)
+    egomotion_archive(tmp_path, 1, ["clip-b"], wide)
+    rows = load()
+    layout = {f.name: f.dataType.simpleString() for f in spark.table(target).schema}
+    values = sorted(r.x for r in spark.table(target).collect())
+    expect(seen == [0, 0] and rows == 4 and values == [0.5, 0.5, 1.5, 1.5]
+           and layout == {"timestamp": "bigint", "x": "double", "y": "double", "clip_id": "string"}
+           and branches() == {"main"},
+           f"a changed layout must be taken as it is and never half-loaded: readers saw {seen} "
+           f"rows while it ran, then x={values} in {layout}")
+
+
+def test_materialized_load_writes_the_codec_it_was_asked_for(materializing, tmp_path):
+    # The lidar load asks for snappy; that used to be set on a Spark option that Iceberg
+    # does not read, so the files were written with the table default (zstd) all the same.
+    spark, target, load, seen, clips, branches = materializing
+    egomotion_archive(tmp_path, 0, ["clip-a"])
+
+    def codecs():
+        files = [r.file_path for r in spark.table(target + ".files").collect()]
+        return {pq.ParquetFile(f.removeprefix("file:")).metadata.row_group(0).column(0).compression
+                for f in files}
+
+    assert load() == 2
+    default = codecs()
+    assert load(compression_override="snappy") == 2
+    expect(codecs() == {"SNAPPY"} and default != {"SNAPPY"}
+           and spark.conf.get("spark.sql.iceberg.compression-codec", None) is None,
+           f"requested snappy, the data files use {codecs()} (table default {default}); session "
+           f"setting afterwards: {spark.conf.get('spark.sql.iceberg.compression-codec', None)}")
+
+
+def test_staged_load_publishes_only_what_was_written(iceberg):
+    pytest.importorskip("pyspark")
+    from nvidia_ingestion.table_updates import LOAD_BRANCH, StagedLoad
+
+    spark, cfg = iceberg
+    target = f"{cfg.spark_catalog_name}.{cfg.nvidia.namespace_bronze}.staged"
+    batch = spark.createDataFrame([("a", 1), ("b", 2)], "clip_id string, v long")
+
+    short = StagedLoad(spark, target)
+    short.write(batch)
+    with pytest.raises(RuntimeError, match="not published"):
+        short.publish(expected_rows=3)
+    short.abort()
+    expect(not spark.catalog.tableExists(target), "a load that lost rows was published")
+
+    done = StagedLoad(spark, target)
+    done.write(batch)
+    assert done.publish(expected_rows=2) == 2
+    killed = StagedLoad(spark, target)        # a run that died without cleaning up
+    killed.write(batch.limit(1))
+    again = StagedLoad(spark, target)
+    again.write(batch)
+    again.write(batch)
+    during = spark.table(target).count()
+    published = again.publish(expected_rows=4)
+    refs = {r.name for r in spark.table(target + ".refs").collect()}
+    expect(during == 2 and published == 4 and spark.table(target).count() == 4
+           and LOAD_BRANCH not in refs,
+           f"the next load must take over an abandoned one: {during} rows during, "
+           f"{published} published, refs {refs}")
+
+
 def test_filtered_chunk_manifests_name_only_readable_original_files(iceberg, tmp_path):
     from nvidia_ingestion.register_bronze import BronzeRegistrar
 

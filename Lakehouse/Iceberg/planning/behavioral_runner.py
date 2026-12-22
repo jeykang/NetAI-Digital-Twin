@@ -24,8 +24,15 @@ consumed by edge_case_scorer as the behavioral leg of the difficulty union.
 Porting to another dataset = swap `read_boxes()` for that dataset's agent-label
 reader (return whatever fields it has); everything else adapts automatically.
 """
-import glob, io, math, os, statistics as st, time, zipfile
+import glob, io, math, os, statistics as st, sys, time, zipfile
 import pyarrow as pa, pyarrow.parquet as pq
+
+# Clips withdrawn upstream, or on disk without an index entry, are not read
+# (nvidia_ingestion/withdrawn.py: plain Python, no Spark).
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO not in sys.path:
+    sys.path.append(_REPO)
+from nvidia_ingestion.withdrawn import withdrawn_clip_ids  # noqa: E402
 
 _C = "/mnt/netai-e2e/nvidia-physicalai-av-subset"
 # NFS_ROOT overrides the dataset root (same knob as write_camera_gated.py), so the
@@ -149,9 +156,20 @@ def compute_axes(b, active):
 
 
 def _rank_norm(xs):
-    order = sorted(range(len(xs)), key=lambda i: xs[i]); r = [0.0] * len(xs)
-    for rank, i in enumerate(order):
-        r[i] = rank / max(1, len(xs) - 1)
+    """Rank-normalize to [0,1]; equal values share the mean of their ranks, so the
+    result does not depend on the order the clips were read in."""
+    n = len(xs); r = [0.0] * n
+    if n < 2:
+        return r
+    order = sorted(range(n), key=lambda i: xs[i])
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and xs[order[j + 1]] == xs[order[i]]:
+            j += 1
+        for k in range(i, j + 1):
+            r[order[k]] = (i + j) / 2.0 / (n - 1)
+        i = j + 1
     return r
 
 
@@ -163,12 +181,13 @@ def _box_from_parquet(d):
 def main():
     zips = sorted(glob.glob(f"{OO}/obstacle.offline.chunk_*.zip"))
     print(f"[behavioral] {len(zips)} chunks", flush=True)
+    blocked = withdrawn_clip_ids(ROOT)           # withdrawn upstream / not in the index
     # determine active axes from the first readable clip's schema (one read)
     probe = None
     for zp in zips:
         zf = zipfile.ZipFile(zp)
         for nm in zf.namelist():
-            if nm.endswith(".parquet"):
+            if nm.endswith(".parquet") and os.path.basename(nm).split(".", 1)[0] not in blocked:
                 probe = _box_from_parquet(pq.read_table(io.BytesIO(zf.read(nm))).to_pydict()); break
         if probe:
             break
@@ -188,6 +207,8 @@ def main():
             if not nm.endswith(".parquet"):
                 continue
             cid = os.path.basename(nm).split(".", 1)[0]
+            if cid in blocked:
+                continue
             try:
                 b = _box_from_parquet(pq.read_table(io.BytesIO(zf.read(nm))).to_pydict())
                 if not b["x"]:

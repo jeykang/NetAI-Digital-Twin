@@ -1,4 +1,5 @@
 import errno
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -17,14 +18,15 @@ def midnight_scorers(spark_tables):
     from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer
 
     spark, cfg = spark_tables
-    for name, fields in {
-        "Clip": "'session_chunk_0001' session_id",
-        "aux_sensor_presence": "true radar_front",
-        "aux_egomotion": "1234 timestamp",
-        "aux_data_collection": "0 hour_of_day",
-    }.items():
+    for layer, name, fields in (
+        ("silver", "Clip", "'session_chunk_0001' session_id"),
+        ("silver", "Camera", "'front' camera_name"),
+        ("bronze", "aux_sensor_presence", "true radar_front"),
+        ("bronze", "aux_egomotion", "1234 timestamp"),
+        ("bronze", "aux_data_collection", "0 hour_of_day"),
+    ):
         spark.sql(
-            f"CREATE TABLE {table_name(cfg, 'bronze', name)} USING parquet AS "
+            f"CREATE TABLE {table_name(cfg, layer, name)} USING parquet AS "
             f"SELECT 'midnight-clip' clip_id, {fields}"
         )
     return lambda backend: EdgeCaseScorer(spark, cfg, backend)
@@ -60,6 +62,200 @@ def test_dummy_backend_returns_score_for_the_input_clip(midnight_scorers):
     expect([r.clip_id for r in rows] == ["midnight-clip"], "input clip has no score")
 
 
+def _scoring_inputs(spark, cfg, clips, order="ASC", conflict=True, silver=True):
+    """Silver Clip + Bronze aux tables for `clips` = [(clip_id, hour, month, country)],
+    written in the given row order, plus a conflict shard so the clips are covered."""
+    values = ", ".join(
+        f"('{c}', {'NULL' if h is None else h}, {'NULL' if m is None else m}, '{co}')"
+        for c, h, m, co in clips
+    )
+    src = f"(SELECT * FROM VALUES {values} AS t(clip_id, hour_of_day, month, country) ORDER BY clip_id {order})"
+    for layer, name, select in (
+        ("silver" if silver else "bronze", "Clip", "clip_id, 'session_chunk_0001' session_id"),
+        ("bronze", "aux_data_collection", "clip_id, hour_of_day, month, country"),
+        ("bronze", "aux_sensor_presence", "clip_id, true radar_front"),
+        ("bronze", "aux_egomotion", "clip_id, 1234 timestamp"),
+    ):
+        table = table_name(cfg, layer, name)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+        spark.sql(f"CREATE TABLE {table} USING parquet AS SELECT {select} FROM {src}")
+    if conflict:
+        rows = [(c, (i + 1) / (len(clips) + 1)) for i, (c, *_rest) in enumerate(sorted(clips))]
+        spark.createDataFrame(rows, "clip_id string, conflict_score double").coalesce(1).write.mode(
+            "overwrite"
+        ).parquet(cfg.nvidia.source_path + "/.conflict")
+
+
+def _details(scores):
+    import json
+
+    return {r.clip_id: (r, json.loads(r.detail)) for r in scores.collect()}
+
+
+# Review finding: rank normalization broke ties by row order
+def test_tied_clips_share_a_rank_whatever_the_row_order(spark_tables):
+    from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, MetadataBackend, rank_normalize
+
+    expect(
+        rank_normalize([1.0, 0.2, 1.0, 0.2, 0.5]) == [0.875, 0.125, 0.875, 0.125, 0.5],
+        f"tied values got {rank_normalize([1.0, 0.2, 1.0, 0.2, 0.5])}",
+    )
+    spark, cfg = spark_tables
+    clips = [(f"night-{i}", 2, 11, "Germany") for i in range(4)] + [
+        (f"noon-{i}", 12, 6, "Germany") for i in range(4)
+    ]
+    runs = []
+    for order in ("ASC", "DESC"):
+        _scoring_inputs(spark, cfg, clips, order=order)
+        scored = _details(EdgeCaseScorer(spark, cfg, MetadataBackend()).score_all_clips())
+        runs.append(
+            {c: (row.difficulty_camera, d["sub_scores"]["perceptual_camera_axis"]) for c, (row, d) in scored.items()}
+        )
+    expect(runs[0] == runs[1], f"scores changed with the row order: {runs}")
+    night_ranks = {v[1] for c, v in runs[0].items() if c.startswith("night")}
+    expect(len(night_ranks) == 1, f"equally dark clips got different ranks: {sorted(night_ranks)}")
+
+
+# Review findings: hour_of_day taken at face value; hour table ignores month and latitude
+def test_darkness_follows_the_sun_and_the_footage_not_the_hour_label(spark_tables):
+    from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, MetadataBackend
+
+    spark, cfg = spark_tables
+    clips = [
+        ("june-dawn", 5, 6, "Germany"),          # 05:30 in June: the sun is up
+        ("december-dusk", 17, 12, "Germany"),    # 17:30 in December: night
+        ("no-time", 0, 1, "United States"),      # placeholder: time not recorded
+        ("no-time-bright", 0, 1, "United States"),
+        ("midnight-bright", 0, 8, "United States"),
+        ("noon-tunnel", 12, 6, "Germany"),
+        ("no-hour", None, None, "Germany"),
+    ]
+    _scoring_inputs(spark, cfg, clips)
+    sky = [("no-time-bright", 160.0), ("midnight-bright", 150.0), ("noon-tunnel", 12.0), ("june-dawn", None)]
+    spark.createDataFrame(sky, "clip_id string, sky_value double").coalesce(1).write.parquet(
+        cfg.nvidia.source_path + "/.sky"
+    )
+    scored = _details(EdgeCaseScorer(spark, cfg, MetadataBackend()).score_all_clips())
+    seen = {c: (d["darkness_source"], d["sub_scores"]["time_of_day"]) for c, (_, d) in scored.items()}
+    expect(seen["june-dawn"][0] == "sun" and seen["june-dawn"][1] < 0.3, f"June dawn: {seen['june-dawn']}")
+    expect(seen["december-dusk"] == ("sun", 1.0), f"December dusk: {seen['december-dusk']}")
+    expect(seen["no-time"] == ("unknown", 0.2), f"placeholder time: {seen['no-time']}")
+    expect(seen["no-time-bright"] == ("footage", 0.2), f"placeholder, bright sky: {seen['no-time-bright']}")
+    expect(seen["midnight-bright"] == ("footage", 0.2), f"bright sky at hour 0: {seen['midnight-bright']}")
+    expect(seen["noon-tunnel"] == ("footage", 1.0), f"dark footage at noon: {seen['noon-tunnel']}")
+    expect(seen["no-hour"] == ("unknown", 0.2), f"missing hour: {seen['no-hour']}")
+    expect(scored["no-hour"][1]["hour"] is None, "a missing hour was stored as a clock hour")
+
+
+# Review finding: Gold scoring swallowed missing or unreadable inputs
+def test_unreadable_score_shard_stops_scoring(spark_tables):
+    from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, MetadataBackend, ScoreInputError
+
+    spark, cfg = spark_tables
+    _scoring_inputs(spark, cfg, [("clip-a", 12, 6, "Germany")])
+    shard = Path(cfg.nvidia.source_path) / ".conflict" / "truncated.parquet"
+    shard.write_bytes(b"PAR1 this file was cut off")
+    with pytest.raises(ScoreInputError, match="conflict scores"):
+        EdgeCaseScorer(spark, cfg, MetadataBackend()).score_all_clips()
+    shard.unlink()
+    # a signal that was never produced is still optional
+    for name in (".conflict", ".perception", ".planning", ".sky"):
+        expect(not (Path(cfg.nvidia.source_path) / name).exists() or name == ".conflict", name)
+    scores = EdgeCaseScorer(spark, cfg, MetadataBackend()).score_all_clips()
+    expect(scores.count() == 1, "scoring failed although only optional inputs were absent")
+
+
+def test_gold_scoring_reads_bronze_only_when_asked(spark_tables):
+    from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, MetadataBackend
+
+    spark, cfg = spark_tables
+    _scoring_inputs(spark, cfg, [("clip-a", 12, 6, "Germany")], silver=False)
+    with pytest.raises(RuntimeError, match="Gold is selected from Silver"):
+        EdgeCaseScorer(spark, cfg, MetadataBackend()).score_all_clips()
+    cfg.nvidia.gold_allow_bronze = True
+    scores = EdgeCaseScorer(spark, cfg, MetadataBackend()).score_all_clips()
+    expect(scores.count() == 1, "the explicit Bronze opt-in scored nothing")
+
+
+def test_other_catalog_errors_do_not_fall_back_to_bronze(spark_tables, monkeypatch):
+    from pyspark.errors import AnalysisException
+    from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, MetadataBackend
+
+    spark, cfg = spark_tables
+    _scoring_inputs(spark, cfg, [("clip-a", 12, 6, "Germany")], silver=False)
+    cfg.nvidia.gold_allow_bronze = True
+    silver_clip = table_name(cfg, "silver", "Clip")
+    real_table = spark.table
+
+    def flaky(name):
+        if name == silver_clip:
+            raise AnalysisException("catalog request timed out")
+        return real_table(name)
+
+    monkeypatch.setattr(spark, "table", flaky)
+    with pytest.raises(AnalysisException, match="timed out"):
+        EdgeCaseScorer(spark, cfg, MetadataBackend()).score_all_clips()
+
+
+# Review finding: per-clip backends scored the whole index as sensor-covered
+def test_per_clip_backend_scores_only_clips_with_sensor_rows(spark_tables):
+    from nvidia_ingestion.edge_case_scorer import DummyBackend, EdgeCaseScorer
+
+    spark, cfg = spark_tables
+    _scoring_inputs(
+        spark, cfg, [(c, 12, 6, "Germany") for c in ("on-disk", "catalog-only-1", "catalog-only-2")]
+    )
+    spark.sql(
+        f"CREATE TABLE {table_name(cfg, 'silver', 'Camera')} USING parquet AS "
+        "SELECT 'on-disk' clip_id, 'front' camera_name"
+    )
+    rows = EdgeCaseScorer(spark, cfg, DummyBackend()).score_all_clips().collect()
+    expect(
+        [(r.clip_id, r.sensor_covered) for r in rows] == [("on-disk", True)],
+        f"scored {[r.clip_id for r in rows]}",
+    )
+
+
+# Review finding: a Gold view that failed to rebuild was reported as success
+def test_failed_gold_view_is_an_error(iceberg, monkeypatch):
+    from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, GoldViewError, MetadataBackend
+
+    spark, cfg = iceberg
+    views_ns = "spark_catalog." + cfg.nvidia.namespace_gold
+    spark.sql(f"CREATE NAMESPACE {views_ns}")
+    for name in ("Clip", "Camera"):
+        spark.createDataFrame(
+            [(f"clip-{i}",) for i in range(10)], "clip_id string"
+        ).writeTo(table_name(cfg, "silver", name)).using("iceberg").create()
+    scorer = EdgeCaseScorer(spark, cfg, MetadataBackend())
+    # the local Iceberg catalog has no views: keep clip_scores there, views in the session catalog
+    scores_table = table_name(cfg, "gold", "clip_scores")
+    monkeypatch.setattr(
+        scorer, "_gold", lambda t: scores_table if t == "clip_scores" else f"{views_ns}.{t}"
+    )
+    scores = spark.createDataFrame(
+        [(f"clip-{i}", i / 10, i / 10, i / 10, 0.0, None, "metadata", "{}", "t", True) for i in range(10)],
+        "clip_id string, difficulty_score double, difficulty_camera double, difficulty_lidar double, "
+        "scene_score double, perception_score double, backend string, detail string, scored_at string, "
+        "sensor_covered boolean",
+    )
+    # percentile_approx(0.8) over 0.0..0.9 is 0.7, and the cut keeps scores >= it
+    results = scorer.build_gold_subset(scores, top_pct=20.0)
+    expect(results == {"Camera": 3, "Clip": 3}, f"Gold views: {results}")
+
+    real_sql = spark.sql
+
+    def failing(statement, *args, **kwargs):
+        if statement.startswith("CREATE OR REPLACE VIEW") and ".Camera " in statement:
+            raise RuntimeError("catalog request timed out")
+        return real_sql(statement, *args, **kwargs)
+
+    monkeypatch.setattr(spark, "sql", failing)
+    with pytest.raises(GoldViewError, match="Camera") as failure:
+        scorer.build_gold_subset(scores, top_pct=50.0)
+    expect(failure.value.results == {"Camera": -1, "Clip": 6}, f"reported {failure.value.results}")
+
+
 # Audit regression M08
 def test_silver_excludes_all_failed_clips(spark_tables):
     from nvidia_ingestion.quality_checks import QualityChecker, SilverQualityBuilder
@@ -84,6 +280,161 @@ def test_silver_excludes_all_failed_clips(spark_tables):
         spark.table(table_name(cfg, "silver", "Clip")).select("clip_id").collect()
     )
     expect(not retained, f"{len(retained)} invalid clips remained in Silver")
+
+
+WITHDRAWN_CLIP = "a87729de-9b43-4e2c-834c-4695ae82c8e4"
+
+
+def _bronze_tables(spark, cfg, tables):
+    for name, query in tables.items():
+        spark.sql(f"CREATE TABLE {table_name(cfg, 'bronze', name)} USING parquet AS {query}")
+
+
+def _ids(*clip_ids, extra=""):
+    values = ", ".join(f"('{c}')" for c in clip_ids)
+    return f"SELECT clip_id{extra} FROM VALUES {values} AS t(clip_id)"
+
+
+# Review finding: clips removed from the index stayed in the Silver sensor views
+def test_clips_outside_the_index_fail_and_leave_silver(spark_tables):
+    from nvidia_ingestion.quality_checks import QualityChecker, SilverQualityBuilder
+
+    spark, cfg = spark_tables
+    _bronze_tables(spark, cfg, {
+        "Clip": _ids("kept", "no-presence", WITHDRAWN_CLIP, "never-downloaded"),
+        "Camera": _ids("kept", "no-presence", WITHDRAWN_CLIP, "orphan-camera"),
+        "Lidar": _ids("kept", "orphan-lidar", "orphan-camera"),
+        "Radar": _ids("kept", extra=", 'front' radar_name"),
+        "EgoMotion": _ids("kept"),
+        "Calibration": _ids("kept", "orphan-calibration"),
+        "aux_sensor_presence": _ids("kept", WITHDRAWN_CLIP, "never-downloaded"),
+    })
+    report = QualityChecker(spark, cfg).run_all_checks(checks=["index"])
+    found = {r.clip_id: (r.check_name, r.status, r.detail) for r in report.collect()}
+    expect(
+        {c: v[:2] for c, v in found.items()} == {
+            WITHDRAWN_CLIP: ("withdrawn", "FAIL"),
+            "orphan-camera": ("not_in_index", "FAIL"),
+            "orphan-lidar": ("not_in_index", "FAIL"),
+            "orphan-calibration": ("not_in_index", "FAIL"),
+            "no-presence": ("not_in_index", "FAIL"),
+        },
+        f"index check reported {found}",
+    )
+    expect("Camera, Lidar" in found["orphan-camera"][2], found["orphan-camera"][2])
+    expect("26.12" in found[WITHDRAWN_CLIP][2], found[WITHDRAWN_CLIP][2])
+
+    report.write.saveAsTable(table_name(cfg, "silver", "quality_report"))
+    SilverQualityBuilder(spark, cfg).build_silver_views()
+    silver = {
+        name: sorted(r.clip_id for r in spark.table(table_name(cfg, "silver", name)).collect())
+        for name in ("Clip", "Camera", "Lidar", "Calibration")
+    }
+    expect(
+        silver == {"Clip": ["kept", "never-downloaded"], "Camera": ["kept"],
+                   "Lidar": ["kept"], "Calibration": ["kept"]},
+        f"Silver still holds clips outside the index: {silver}",
+    )
+
+
+# Review finding: a crashed quality check excluded no clips and nobody noticed
+def test_crashed_check_is_an_error_for_direct_callers(spark_tables):
+    from nvidia_ingestion.quality_checks import QualityCheckError, QualityChecker
+
+    spark, cfg = spark_tables          # no Bronze tables at all: the check cannot run
+    checker = QualityChecker(spark, cfg)
+    with pytest.raises(QualityCheckError, match="missing_sensors"):
+        checker.run_all_checks(checks=["missing_sensors"])
+    expect(list(checker.crashed) == ["missing_sensors"], f"crashed: {checker.crashed}")
+
+
+def test_crashed_check_stops_silver_and_keeps_its_earlier_findings(iceberg, monkeypatch):
+    from nvidia_ingestion import quality_checks as quality
+
+    spark, cfg = iceberg
+    table = table_name(cfg, "silver", "quality_report")
+    earlier = [
+        ("clip-A", "missing_sensor", "FAIL", "No Lidar rows", "lidar", "2026-01-01"),
+        ("clip-B", "timestamps", "FAIL", "gap", "egomotion", "2026-01-01"),
+    ]
+    spark.createDataFrame(earlier, quality.QUALITY_SCHEMA).writeTo(table).using("iceberg").create()
+
+    def crash(self):
+        raise RuntimeError("aux_sensor_presence has no lidar column")
+
+    finding = quality.QualityResult("clip-C", "not_in_index", "FAIL", "orphan", "index")
+    monkeypatch.setattr(quality.QualityChecker, "check_missing_sensors", crash)
+    monkeypatch.setattr(quality.QualityChecker, "check_index_membership", lambda self: [finding])
+    for name in ("check_timestamps", "check_camera_integrity", "check_schema"):
+        monkeypatch.setattr(quality.QualityChecker, name, lambda self: [])
+    built = []
+    monkeypatch.setattr(
+        quality.SilverQualityBuilder, "build_silver_views", lambda self: built.append(1) or {}
+    )
+    session = spark.newSession()
+    monkeypatch.setattr(quality, "build_spark_session", lambda *a, **kw: session)
+    monkeypatch.setattr(session, "stop", lambda: None)
+
+    with pytest.raises(quality.QualityCheckError, match="missing_sensors") as failure:
+        quality.run_quality_pipeline(config=cfg)
+    expect(list(failure.value.crashed) == ["missing_sensors"], f"{failure.value.crashed}")
+    rows = sorted((r.clip_id, r.check_name) for r in spark.table(table).collect())
+    expect(
+        rows == [("clip-A", "missing_sensor"), ("clip-C", "not_in_index")],
+        f"after the crash the report holds {rows}",
+    )
+    expect(not built, "Silver views were rebuilt on a partial report")
+
+
+# Review finding: the camera check crashed on a Camera row without a file path
+def test_camera_check_reports_rows_without_a_path(spark_tables, tmp_path):
+    from nvidia_ingestion.quality_checks import QualityChecker
+
+    spark, cfg = spark_tables
+    movie = tmp_path / "good.mp4"
+    movie.write_bytes(bytes([0, 0, 0, 12]) + b"ftypisom")
+    spark.createDataFrame(
+        [("orphan", "front", None), ("good", "front", f"file:{movie}"),
+         ("gone", "front", f"file:{tmp_path}/gone.mp4")],
+        "clip_id string, camera_name string, filename string",
+    ).write.saveAsTable(table_name(cfg, "bronze", "Camera"))
+    found = {
+        r.clip_id: (r.status, r.detail) for r in QualityChecker(spark, cfg).check_camera_integrity()
+    }
+    expect(
+        found == {"orphan": ("WARN", "no mp4 path recorded for this clip"),
+                  "gone": ("WARN", "mp4 missing: gone.mp4")},
+        f"camera check reported {found}",
+    )
+
+
+def test_camera_path_of_a_clip_outside_the_index_comes_from_its_chunk_directory(iceberg, tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    from nvidia_ingestion.canonical_bronze import CanonicalBronzeBuilder
+    from nvidia_ingestion.register_bronze import BronzeRegistrar
+
+    spark, cfg = iceberg
+    sensor = "camera_front_wide_120fov"
+    indexed, orphan = "1" * 8 + "-1111-1111-1111-" + "1" * 12, "2" * 8 + "-2222-2222-2222-" + "2" * 12
+    chunk_dir = tmp_path / "camera" / sensor / f"{sensor}.chunk_0007"
+    chunk_dir.mkdir(parents=True)
+    for clip in (indexed, orphan):
+        pq.write_table(pa.table({"timestamp": [0, 33_333]}),
+                       chunk_dir / f"{clip}.{sensor}.timestamps.parquet")
+    BronzeRegistrar(spark, cfg).register_nfs_sensor(
+        f"cam_{sensor}_ts", f"camera/{sensor}", suffix_filter=".timestamps.parquet")
+    spark.createDataFrame([(indexed, 7)], "clip_id string, chunk long").writeTo(
+        table_name(cfg, "bronze", "clip_index")).using("iceberg").create()
+
+    CanonicalBronzeBuilder(spark, cfg).build_camera()
+    paths = {
+        r.clip_id: r.filename
+        for r in spark.table(table_name(cfg, "bronze", "Camera")).select("clip_id", "filename").distinct().collect()
+    }
+    expected = {clip: f"file:{tmp_path}/camera/{sensor}/{sensor}.chunk_0007/{clip}.{sensor}.mp4"
+                for clip in (indexed, orphan)}
+    expect(paths == expected, f"Camera.filename: {paths}")
 
 
 @pytest.mark.parametrize("consumer", ["fusion", "lineage-input"])
@@ -123,9 +474,30 @@ def test_uuid_survives_independently_ordered_inputs(iceberg, consumer):
             f"country no longer follows source UUID: {mapping}",
         )
     else:
+        # Review finding: the runner read the legacy sensor_fusion_clip table, which the
+        # current pipeline never builds. It now takes the Gold selection (the `Clip`
+        # view) and joins the Bronze metadata, each stored in its own order, by UUID.
+        c = "c" * 8 + "-cccc-cccc-cccc-" + "c" * 12
+        spark.sql(f"CREATE NAMESPACE audit.{cfg.nvidia.namespace_bronze}_raw")
+        for fqn, rows, schema in (
+            (table_name(cfg, "gold", "Clip"), [(b,), (a,), (c,)], "clip_id string"),
+            (f"audit.{cfg.nvidia.namespace_bronze}_raw.clip_index",
+             [(a, "train", True), (c, "val", False), (b, "test", True)],
+             "clip_id string, split string, clip_is_valid boolean"),
+            (table_name(cfg, "bronze", "aux_data_collection"),
+             [(b, "B", 7, 21), (a, "A", 1, 0)],
+             "clip_id string, country string, month int, hour_of_day int"),
+        ):
+            spark.createDataFrame(rows, schema).coalesce(1).writeTo(fqn).using("iceberg").create()
         cfg.cosmos = SimpleNamespace(max_clips=0)
-        ids = {rec.clip_id for rec in extract_clips(spark, cfg)}
-        expect(ids == {a, b}, "augmentation replaced source UUIDs")
+        records = extract_clips(spark, cfg)
+        found = {r.clip_id: (r.split, r.country, r.month, r.hour_of_day) for r in records}
+        expect(found == {a: ("train", "A", 1, 0), b: ("test", "B", 7, 21)},
+               f"augmentation input no longer follows the source UUID: {found}")
+        expect({r.source_table for r in records} == {table_name(cfg, "gold", "Clip")},
+               "lineage does not name the Gold selection")
+        cfg.cosmos.max_clips = 1
+        expect([r.clip_id for r in extract_clips(spark, cfg)] == [a], "the limit is not reproducible")
 
 
 @pytest.mark.parametrize(
@@ -235,3 +607,38 @@ def test_updates_preserve_authoritative_records(
             all(set(v) == {"clip-A", "clip-B"} for v in ids.values()),
             f"generation history: {ids}",
         )
+
+
+@pytest.mark.parametrize("gold_mode", ["view", "materialized"])
+# Review finding: with Silver built as views (the default) the legacy Gold builder
+# looked for radar inputs with SHOW TABLES, found none and skipped the fusion table
+def test_legacy_gold_fusion_finds_silver_views(view_catalog, gold_mode):
+    from nvidia_ingestion.build_gold import NvidiaGoldBuilder
+
+    spark, cfg = view_catalog
+    cfg.nvidia.gold_mode = gold_mode
+    radar = {"radar_front": [("clip-a", 10, 1.0), ("clip-b", 20, 2.0)], "radar_rear": [("clip-a", 30, 3.0)]}
+    for name, rows in radar.items():
+        spark.createDataFrame(rows, "clip_id string, timestamp long, range double").writeTo(
+            table_name(cfg, "bronze", name)).using("iceberg").create()
+        spark.sql(f"CREATE VIEW {table_name(cfg, 'silver', name)} AS "
+                  f"SELECT * FROM {table_name(cfg, 'bronze', name)}")
+    spark.createDataFrame([("clip-a", 0.0), ("clip-a", 1.0), ("clip-b", 0.0)],
+                          "clip_id string, x double").writeTo(
+        table_name(cfg, "silver", "egomotion")).using("iceberg").create()
+    listed = {r[1] for r in spark.sql(
+        f"SHOW TABLES IN {cfg.spark_catalog_name}.{cfg.nvidia.namespace_silver}").collect()}
+    assert listed == {"egomotion"}, "the fixture must reproduce a catalog whose SHOW TABLES omits views"
+
+    spark.createDataFrame([(1,)], "a int").createOrReplaceTempView("radar_session_scratch")
+    try:
+        builder = NvidiaGoldBuilder(spark, cfg)
+        expect(builder._silver_objects() == ["egomotion", "radar_front", "radar_rear"],
+               f"Silver objects found: {builder._silver_objects()}")
+        rows = builder.build_radar_ego_fusion()
+    finally:
+        spark.catalog.dropTempView("radar_session_scratch")
+    fused = {(r.sensor_name, r.clip_id): r.ego_sample_count
+             for r in spark.table(table_name(cfg, "gold", "radar_ego_fusion")).collect()}
+    expect(rows == 3 and fused == {("front", "clip-a"): 2, ("front", "clip-b"): 1, ("rear", "clip-a"): 2},
+           f"radar fusion over Silver views: {rows} rows, {fused}")

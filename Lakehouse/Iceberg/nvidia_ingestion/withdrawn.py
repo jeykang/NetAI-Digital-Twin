@@ -1,0 +1,73 @@
+"""Clips that must not be read any more.
+
+Two lists, both CSV files with a ``clip_id`` column:
+
+* ``withdrawn_clips.csv`` next to this module: clips the dataset's publisher removed
+  after release. Each row names the release note that announced the removal
+  ("Version History" of the nvidia/PhysicalAI-Autonomous-Vehicles dataset card,
+  read 2026-12-22). The file is tracked, so the exclusion holds even while the
+  local copy of the metadata is older than the removal.
+* ``<dataset root>/.withdrawn/*.csv``: written by ``audit_local_copy``. The clips
+  that have files in the local copy but no entry in its ``clip_index.parquet``.
+
+Silver applies the tracked list through the quality report (check ``index``). The
+runners that read files directly (planning, BEVFusion, sky brightness, camera
+perception) never see the catalog, so they call :func:`drop_withdrawn` instead.
+
+Plain Python on purpose: no pyspark and no pyarrow, so any host-side script can
+import it.
+"""
+from __future__ import annotations
+
+import csv
+import glob
+import os
+from typing import Dict, Iterable, List, Optional, Set
+
+TRACKED_LIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "withdrawn_clips.csv")
+LOCAL_DIR = ".withdrawn"
+
+
+def read_clip_list(path: str) -> Dict[str, Dict[str, str]]:
+    """clip_id -> row of one list file. The file must have a ``clip_id`` column."""
+    with open(path, newline="") as handle:
+        reader = csv.DictReader(handle)
+        if "clip_id" not in (reader.fieldnames or []):
+            raise ValueError(f"{path}: no clip_id column")
+        return {row["clip_id"].strip(): row for row in reader if (row["clip_id"] or "").strip()}
+
+
+def tracked_withdrawn() -> Dict[str, Dict[str, str]]:
+    """The clips withdrawn upstream, with the release and the stated reason."""
+    return read_clip_list(TRACKED_LIST)
+
+
+def local_withdrawn(root: Optional[str]) -> Set[str]:
+    """Clip ids listed under ``<root>/.withdrawn``; empty when there is no such list."""
+    ids: Set[str] = set()
+    if not root:
+        return ids
+    for path in sorted(glob.glob(os.path.join(root, LOCAL_DIR, "*.csv"))):
+        ids.update(read_clip_list(path))
+    return ids
+
+
+def withdrawn_clip_ids(root: Optional[str] = None, extra_lists: Iterable[str] = ()) -> Set[str]:
+    """Every clip id that must be skipped: the tracked list, the lists under
+    ``<root>/.withdrawn``, and any further list files given explicitly."""
+    ids = set(tracked_withdrawn()) | local_withdrawn(root)
+    for path in extra_lists:
+        ids.update(read_clip_list(path))
+    return ids
+
+
+def drop_withdrawn(clip_ids: Iterable[str], root: Optional[str] = None, label: str = "",
+                   extra_lists: Iterable[str] = ()) -> List[str]:
+    """`clip_ids` without the withdrawn ones, in the same order. Says how many it dropped."""
+    blocked = withdrawn_clip_ids(root, extra_lists)
+    clip_ids = list(clip_ids)
+    kept = [c for c in clip_ids if c not in blocked]
+    if len(kept) != len(clip_ids):
+        print(f"[{label or 'withdrawn'}] skipping {len(clip_ids) - len(kept)} clip(s) that were "
+              "withdrawn upstream or are not in the local clip index", flush=True)
+    return kept

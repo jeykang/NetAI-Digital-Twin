@@ -29,7 +29,7 @@ import time
 from dataclasses import replace
 from typing import Any, Dict
 
-from .config import NvidiaPipelineConfig
+from .config import DEFAULT_FUSE_ROOT, NvidiaPipelineConfig
 
 
 def run_pipeline(
@@ -40,7 +40,7 @@ def run_pipeline(
     top_pct: float = 10.0,
     score_limit: int = 0,
     bronze_mode: str = "nfs",
-    fuse_root: str = "/mnt/nvidia-fuse",
+    fuse_root: str = DEFAULT_FUSE_ROOT,
     backend_kwargs: Dict[str, Any] = None,
 ) -> Dict[str, Any]:
     """Run the specified pipeline stages.
@@ -195,7 +195,7 @@ def main():
     # Bronze options
     parser.add_argument("--bronze-mode", default="nfs", choices=["nfs", "fuse"],
                         help="Bronze registration source (default: nfs)")
-    parser.add_argument("--fuse-root", default="/mnt/nvidia-fuse",
+    parser.add_argument("--fuse-root", default=DEFAULT_FUSE_ROOT,
                         help="FUSE mount root for Bronze registration (fuse mode only)")
 
     # BEVFusion options

@@ -87,7 +87,13 @@ class VaVAMPolicy:
 
         want = [obs.t0_us - (N_FRAMES - 1 - i) * FRAME_DT_US for i in range(N_FRAMES)]
         want = [t for t in want if t <= obs.t0_us]
-        fr = obs.sensors.frames(CAMERA, want)
+        # The sequence reaches 3.5 s back, but the evaluator only guarantees 2 s of
+        # history before a decision. The reader raises when a request falls before the
+        # recording starts; that is this decision lacking context, not a broken run.
+        try:
+            fr = obs.sensors.frames(CAMERA, want)
+        except ValueError:
+            return None
         if len(fr) != N_FRAMES:
             return None
         x = torch.from_numpy(np.stack(fr)).permute(0, 3, 1, 2)          # (T,3,H,W) uint8

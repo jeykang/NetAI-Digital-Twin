@@ -35,11 +35,19 @@ import glob
 import math
 import os
 import statistics as st
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+# Clips withdrawn upstream, or on disk without an index entry, are not read
+# (nvidia_ingestion/withdrawn.py: plain Python, no Spark).
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO not in sys.path:
+    sys.path.append(_REPO)
+from nvidia_ingestion.withdrawn import withdrawn_clip_ids  # noqa: E402
 
 DEFAULT_EGO = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
@@ -108,6 +116,14 @@ def main():
 
     files = sorted(glob.glob(os.path.join(
         os.path.normpath(args.egomotion_root), "*", "*.parquet")))
+    # <root>/labels/egomotion -> <root>: where audit_local_copy leaves its list
+    dataset_root = os.path.dirname(os.path.dirname(os.path.normpath(args.egomotion_root)))
+    blocked = withdrawn_clip_ids(dataset_root)
+    kept = [f for f in files if clip_id_of(f) not in blocked]
+    if len(kept) != len(files):
+        print(f"[planning] skipping {len(files) - len(kept)} clip(s) withdrawn upstream or "
+              "not in the local clip index", flush=True)
+    files = kept
     if args.max_clips:
         files = files[:args.max_clips]
     print(f"[planning] {len(files):,} egomotion clips; horizon={args.horizon}s "

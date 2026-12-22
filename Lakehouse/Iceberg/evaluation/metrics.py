@@ -40,6 +40,11 @@ TTC_HORIZON_S = 1.0     # constant-velocity projection used for the TTC check
 TTC_DT = 0.2
 COLLISION_BUFFER = 0.0  # metres added to both footprints; 0 = geometric contact
 
+# A heading taken from two positions is only as good as the distance between them.
+# Below this baseline it is pose noise, and for a vehicle that has stopped it is
+# atan2(0, 0) = "due east" whatever the road's direction. See segment_headings().
+MIN_HEADING_BASELINE_M = 0.05
+
 
 @dataclass
 class Pose:
@@ -219,6 +224,32 @@ def _polyfit(ts: List[float], ys: List[float], deg: int) -> List[float]:
     return [A[i][n] for i in range(n)]
 
 
+def segment_headings(points: Sequence[Sequence[float]],
+                     start_heading: Optional[float] = None) -> List[float]:
+    """Direction of travel on each segment points[i] -> points[i+1] of an (x, y) path.
+
+    A heading is measured once the path has moved MIN_HEADING_BASELINE_M away from
+    the point where the last one was measured; until then the previous heading
+    stands, so a vehicle that stops keeps facing the way it was driving and one
+    that creeps gets its heading over a baseline long enough to mean something.
+    Segments before the first measurable movement take `start_heading`, or the
+    first heading measured afterwards when none is given (0.0 for a path that
+    never moves: every derivative of a constant is zero, whichever constant).
+
+    At normal speed every segment is longer than the baseline, and this is plain
+    atan2 of each segment's displacement.
+    """
+    out: List[Optional[float]] = []
+    anchor, heading = points[0], start_heading
+    for nxt in points[1:]:
+        dx, dy = nxt[0] - anchor[0], nxt[1] - anchor[1]
+        if math.hypot(dx, dy) >= MIN_HEADING_BASELINE_M:
+            heading, anchor = math.atan2(dy, dx), nxt
+        out.append(heading)
+    first = next((h for h in out if h is not None), 0.0)
+    return [first if h is None else h for h in out]
+
+
 def _kinematics(poses: List[Pose]) -> dict:
     """Peak |lon accel|, |lat accel|, |jerk| and |yaw rate| over a pose list.
 
@@ -233,11 +264,14 @@ def _kinematics(poses: List[Pose]) -> dict:
         return {"lon_accel": 0.0, "lat_accel": 0.0, "jerk": 0.0, "yaw_rate": 0.0}
     t0 = poses[0].t_us
     ts, sp, yaw = [], [], []
+    # Not atan2 per segment: a stopped vehicle would "turn" to heading 0 and score
+    # a yaw rate that depends on which way the road happens to point.
+    headings = segment_headings([(p.x, p.y) for p in poses])
     for i in range(len(poses) - 1):
         dt = max(1e-3, (poses[i + 1].t_us - poses[i].t_us) / 1e6)
         ts.append((poses[i].t_us - t0) / 1e6 + dt / 2.0)
         sp.append(math.hypot(poses[i + 1].x - poses[i].x, poses[i + 1].y - poses[i].y) / dt)
-        h = math.atan2(poses[i + 1].y - poses[i].y, poses[i + 1].x - poses[i].x)
+        h = headings[i]
         if yaw:                                        # unwrap
             h = yaw[-1] + ((h - yaw[-1] + math.pi) % (2 * math.pi) - math.pi)
         yaw.append(h)

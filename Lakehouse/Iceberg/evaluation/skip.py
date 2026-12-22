@@ -60,6 +60,22 @@ def _read(path: str) -> pd.DataFrame:
     return pq.read_table(path).to_pandas()
 
 
+def one_rollout_per_clip(t: pd.DataFrame) -> pd.DataFrame:
+    """One closed-loop row per clip, plus how many rollouts the clip had.
+
+    alpasim/per_clip.py writes a row per (clip, rollout). The feature table is one row
+    per clip, so a clip rolled out three times would otherwise appear three times with
+    identical features: leave-one-out would then train on the clip it is testing. The
+    row kept is the lowest rollout_id, the same single draw that `prospective` scores
+    as its `single` label and that every single-rollout batch is.
+    """
+    order = ["clip_id"] + (["rollout_id"] if "rollout_id" in t.columns else [])
+    t = t.reset_index(drop=True).sort_values(order, kind="stable")
+    first = t.drop_duplicates("clip_id", keep="first").copy()
+    first["n_rollouts"] = t.groupby("clip_id", sort=False)["clip_id"].transform("size")[first.index]
+    return first.reset_index(drop=True)
+
+
 # ----------------------------------------------------------------------------- features
 def build_features(axes_root: str, open_loop: list[str], closed: list[tuple[str, str]],
                    prod_conflict: str | None, per_decision: list[str] | None = None) -> pd.DataFrame:
@@ -110,14 +126,23 @@ def build_features(axes_root: str, open_loop: list[str], closed: list[tuple[str,
         frames.append(agg.add_prefix(f"od_{pol}_").reset_index())
 
     for name, f in closed:
-        t = _read(f)
-        keep = ["clip_id"] + [c for c in CL_COLS if c in t.columns]
+        t = one_rollout_per_clip(_read(f))
+        repeated = int((t["n_rollouts"] > 1).sum())
+        if repeated:
+            print(f"closed-loop {name}: {repeated} clip(s) have more than one rollout; "
+                  f"the lowest rollout_id is the label (n_rollouts keeps the count)")
+        keep = ["clip_id"] + [c for c in CL_COLS + ["n_rollouts"] if c in t.columns]
         cl = t[keep].add_prefix(f"cl_{name}_").rename(columns={f"cl_{name}_clip_id": "clip_id"})
         cl[f"has_cl_{name}"] = True
         frames.append(cl)
 
     if not frames:
         sys.exit("no inputs found")
+    for fr in frames:
+        # an outer merge multiplies rows on a repeated key, silently
+        if fr["clip_id"].duplicated().any():
+            sys.exit(f"an input has more than one row per clip (columns {list(fr.columns)[:4]}...); "
+                     "the feature table needs exactly one")
     df = frames[0]
     for fr in frames[1:]:
         df = df.merge(fr, on="clip_id", how="outer")

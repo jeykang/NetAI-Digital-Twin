@@ -163,6 +163,14 @@ scoring itself is 0.016 s/clip, so workers are near-linear). Alpamayo-1.5-10B is
 diffusion action expert, on one A10 at 23.2 GB peak. Budget ~7 h for a 1,000-clip
 model evaluation, or shard it.
 
+A long run keeps what it has scored: every `--checkpoint-s` seconds (default 60) the rows
+so far are saved to `<out>.partial` (and `<per-decision>.partial`), and once more if the
+run is interrupted. The partial files are ordinary Parquet, carry that suffix so a
+`*.parquet` glob does not pick them up, and are removed when the final files exist. A
+decision on which the policy or a metric raises is skipped rather than ending the run;
+the run metadata counts these in `decisions_failed` and keeps the first 50 in `failures`.
+There is no resume: a restarted run scores every clip again.
+
 ## Adding a dataset
 
 The pipeline is multi-dataset by construction: metrics and evaluator see only

@@ -3,15 +3,21 @@
 Operates on the 16 canonical tables (Session, Clip, Camera, Lidar, Radar,
 Frame, EgoMotion, Calibration, …) — see kaist_schema_v2.dbml.
 
-Four checks:
-  1. missing_sensors  — clips in Clip without rows in Camera/Lidar/Radar/EgoMotion
-  2. timestamps       — non-monotonic / out-of-range timestamps in EgoMotion
-  3. camera_corrupt   — Camera.filename samples that don't exist on disk or
+Five checks:
+  1. index            — clips that have sensor rows but are not part of the current
+                        dataset: withdrawn upstream, or absent from the clip index
+  2. missing_sensors  — clips in Clip without rows in Camera/Lidar/Radar/EgoMotion
+  3. timestamps       — non-monotonic / out-of-range timestamps in EgoMotion
+  4. camera_corrupt   — Camera.filename samples that don't exist on disk or
                         whose mp4 box header is invalid (WARN, not FAIL)
-  4. schema           — null-column check via row sampling
+  5. schema           — null-column check via row sampling
 
 Outputs `iceberg.nvidia_silver.quality_report` (one row per (clip_id, check)).
 Silver views then filter Bronze to clips without FAIL findings.
+
+A check that cannot finish says nothing about any clip, so it fails the run
+(QualityCheckError): the findings of the checks that did finish are saved, the
+earlier findings of the failed check are kept, and the Silver views are not rebuilt.
 """
 from __future__ import annotations
 
@@ -31,6 +37,7 @@ from pyspark.sql.window import Window
 
 from .table_updates import replace_groups
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
+from .withdrawn import tracked_withdrawn
 
 log = logging.getLogger("nvidia.quality")
 
@@ -48,6 +55,28 @@ QUALITY_SCHEMA = StructType([
 SILVER_VIEW_TABLES = [
     "Clip", "Calibration", "Camera", "Lidar", "Radar", "EgoMotion",
 ]
+
+# check -> the check_name values it writes to the report. A rerun of one check
+# replaces exactly these rows.
+CHECK_NAMES = {
+    "index": ["not_in_index", "withdrawn"],
+    "missing_sensors": ["missing_sensor", "missing_sensor_summary", "missing_sensors"],
+    "timestamps": ["timestamps"],
+    "camera": ["camera_corrupt", "camera"],
+    "schema": ["schema_null_column", "schema_unreadable", "schema"],
+}
+
+
+class QualityCheckError(RuntimeError):
+    """One or more quality checks did not finish; `crashed` maps check -> error."""
+
+    def __init__(self, crashed: Dict[str, str]):
+        self.crashed = dict(crashed)
+        details = "; ".join(f"{name}: {error}" for name, error in self.crashed.items())
+        super().__init__(
+            f"quality check(s) did not finish ({details}). Their earlier findings were kept "
+            "and the Silver views were not rebuilt; fix the cause and run Silver again."
+        )
 
 
 @dataclass
@@ -67,11 +96,81 @@ class QualityChecker:
         self.ns_b = config.nvidia.namespace_bronze
         self.source_path = config.nvidia.source_path
         self._ts = time.strftime("%Y-%m-%dT%H:%M:%S")
+        self.crashed: Dict[str, str] = {}     # check -> error, filled by run_all_checks
+        self.completed: List[str] = []        # checks that finished in run_all_checks
 
     def _bronze(self, t: str) -> str:
         return f"{self.cat}.{self.ns_b}.{t}"
 
-    # -- Check 1: missing_sensors ---------------------------------------------
+    # -- Check 1: index membership ---------------------------------------------
+
+    def check_index_membership(self) -> List[QualityResult]:
+        """Fail clips that have sensor rows but are not part of the current dataset.
+
+        Every other check starts from the clips the index lists, so a clip whose
+        files are still on disk after its publisher removed it got no finding at
+        all and stayed in every Silver sensor view. Three cases FAIL here:
+
+          - withdrawn: the clip is on the tracked list of clips removed upstream
+            (withdrawn_clips.csv), whether or not the local index still lists it;
+          - not_in_index: rows in a sensor table but no row in Clip (= clip_index);
+          - not_in_index: in Clip and with sensor rows, but without a
+            feature_presence row. The metadata files then come from different
+            releases, and which sensors the clip should have is unknown.
+        """
+        print("[QUALITY] Check: clips outside the current index")
+        results: List[QualityResult] = []
+        clips = self.spark.table(self._bronze("Clip")).select("clip_id").distinct()
+        presence = (self.spark.table(self._bronze("aux_sensor_presence"))
+                    .select("clip_id").distinct())
+        tagged = [
+            self.spark.table(self._bronze(tbl)).select("clip_id").distinct()
+            .withColumn("tbl", F.lit(tbl))
+            for tbl in SILVER_VIEW_TABLES if tbl != "Clip"
+        ]
+        seen = (
+            reduce(DataFrame.unionByName, tagged)
+            .filter(F.col("clip_id").isNotNull() & (F.col("clip_id") != ""))
+            .groupBy("clip_id")
+            .agg(F.concat_ws(", ", F.sort_array(F.collect_set("tbl"))).alias("tables"))
+            .cache()
+        )
+        try:
+            withdrawn = tracked_withdrawn()
+            if withdrawn:
+                listed = self.spark.createDataFrame(
+                    [(c,) for c in sorted(withdrawn)], "clip_id string")
+                known = clips.unionByName(seen.select("clip_id")).distinct()
+                for r in listed.join(known, on="clip_id", how="left_semi").collect():
+                    row = withdrawn[r.clip_id]
+                    results.append(QualityResult(
+                        r.clip_id, "withdrawn", "FAIL",
+                        f"withdrawn upstream in release {row.get('release') or '?'}: "
+                        f"{row.get('reason') or 'no reason given'}", "index"))
+            n_withdrawn = len(results)
+
+            not_indexed = seen.join(clips, on="clip_id", how="left_anti")
+            for r in not_indexed.toLocalIterator():
+                results.append(QualityResult(
+                    r.clip_id, "not_in_index", "FAIL",
+                    f"rows in {r.tables} but no entry in the clip index", "index"))
+            n_not_indexed = len(results) - n_withdrawn
+
+            no_presence = (seen.join(clips, on="clip_id", how="left_semi")
+                           .join(presence, on="clip_id", how="left_anti"))
+            for r in no_presence.toLocalIterator():
+                results.append(QualityResult(
+                    r.clip_id, "not_in_index", "FAIL",
+                    f"rows in {r.tables} and in the clip index, but no feature_presence row "
+                    "(metadata files from different releases?)", "index"))
+            n_no_presence = len(results) - n_withdrawn - n_not_indexed
+        finally:
+            seen.unpersist()
+        print(f"  {n_withdrawn:,} withdrawn upstream, {n_not_indexed:,} with sensor rows but "
+              f"not in the clip index, {n_no_presence:,} without a feature_presence row")
+        return results
+
+    # -- Check 2: missing_sensors ---------------------------------------------
 
     def check_missing_sensors(self) -> List[QualityResult]:
         """Flag clips that are genuinely missing a sensor NVIDIA declares present.
@@ -91,8 +190,8 @@ class QualityChecker:
             Fixed: only check Lidar when `lidar_top_360fov` is true.
           - ORPHAN_not_in_nvidia_index (26): version-skew clips whose camera
             files survived on disk but are absent from the v26.03 index (Open
-            Issue #12). Fixed: restrict the universe via inner-join to
-            feature_presence (current-index membership).
+            Issue #12). They are not judged here (the universe is restricted via
+            inner-join to feature_presence); check_index_membership fails them.
           - OUT_OF_SCOPE_not_downloaded (~9): clips in chunks we never
             downloaded — they have no Camera rows, so the Camera-presence
             universe already excludes them.
@@ -219,7 +318,7 @@ class QualityChecker:
                 continue
         return False
 
-    # -- Check 2: timestamps ---------------------------------------------------
+    # -- Check 3: timestamps ---------------------------------------------------
 
     def check_timestamps(self) -> List[QualityResult]:
         """Per-clip timestamp sanity from aux_egomotion (dense per-clip ts).
@@ -280,7 +379,7 @@ class QualityChecker:
         print(f"  {len(results)} clips with timestamp anomalies")
         return results
 
-    # -- Check 3: camera_corrupt ----------------------------------------------
+    # -- Check 4: camera_corrupt ----------------------------------------------
 
     def check_camera_integrity(self, sample_per_camera: int = 100) -> List[QualityResult]:
         """Sample N Camera rows per camera; verify mp4 exists and has a valid
@@ -296,6 +395,12 @@ class QualityChecker:
                       .select("clip_id", "filename")
                       .distinct().limit(sample_per_camera).collect())
             for r in sample:
+                if not r["filename"]:
+                    # Bronze could not work out where the clip's video is (the clip
+                    # is in neither the clip index nor a chunk directory)
+                    results.append(QualityResult(r["clip_id"], "camera_corrupt", "WARN",
+                                                 "no mp4 path recorded for this clip", sensor))
+                    continue
                 path = r["filename"].replace("file:", "", 1)
                 if not os.path.exists(path):
                     results.append(QualityResult(r["clip_id"], "camera_corrupt", "WARN",
@@ -313,7 +418,7 @@ class QualityChecker:
         print(f"  {len(results)} sample mp4s flagged")
         return results
 
-    # -- Check 4: schema ------------------------------------------------------
+    # -- Check 5: schema ------------------------------------------------------
 
     def check_schema(self) -> List[QualityResult]:
         """For each canonical table, sample 1000 rows and check for all-null columns."""
@@ -340,8 +445,18 @@ class QualityChecker:
 
     # -- Run all --------------------------------------------------------------
 
-    def run_all_checks(self, checks: Optional[List[str]] = None) -> DataFrame:
+    def run_all_checks(self, checks: Optional[List[str]] = None,
+                       raise_on_crash: bool = True) -> DataFrame:
+        """Run the selected checks (all by default) and return their findings.
+
+        A check that raises has examined no clip, so its absence of findings must
+        not be read as "no clip failed": by default this raises QualityCheckError
+        once every check has had its turn. With raise_on_crash=False the caller
+        gets the findings of the checks that finished and must look at
+        `self.crashed` (check -> error) and `self.completed` itself.
+        """
         all_checks = {
+            "index": self.check_index_membership,
             "missing_sensors": self.check_missing_sensors,
             "timestamps": self.check_timestamps,
             "camera": self.check_camera_integrity,
@@ -350,16 +465,18 @@ class QualityChecker:
         if checks:
             all_checks = {k: v for k, v in all_checks.items() if k in checks}
         results: List[QualityResult] = []
+        self.crashed, self.completed = {}, []
         for name, fn in all_checks.items():
             t0 = time.perf_counter()
-            before = len(results)
             try:
-                results.extend(fn())
+                produced = fn()
             except Exception as e:
                 log.exception("Check %s crashed", name)
-                results.append(QualityResult("*", name, "FAIL",
-                                             f"check crashed: {e}"))
-            produced = results[before:]
+                self.crashed[name] = f"{type(e).__name__}: {str(e)[:300]}"
+                print(f"  → {name}: DID NOT FINISH ({self.crashed[name]})")
+                continue
+            results.extend(produced)
+            self.completed.append(name)
             print(f"  → {name}: {len(produced)} findings "
                   f"({sum(1 for r in produced if r.status == 'FAIL')} FAIL, "
                   f"{sum(1 for r in produced if r.status == 'WARN')} WARN) "
@@ -367,7 +484,10 @@ class QualityChecker:
 
         rows = [(r.clip_id, r.check_name, r.status, r.detail, r.sensor, self._ts)
                 for r in results]
-        return self.spark.createDataFrame(rows, schema=QUALITY_SCHEMA)
+        report = self.spark.createDataFrame(rows, schema=QUALITY_SCHEMA)
+        if self.crashed and raise_on_crash:
+            raise QualityCheckError(self.crashed)
+        return report
 
 
 # ---------------------------------------------------------------------------
@@ -427,26 +547,26 @@ def run_quality_pipeline(
     try:
         create_namespaces(spark, config)
         checker = QualityChecker(spark, config)
-        report_df = checker.run_all_checks(checks=checks)
+        report_df = checker.run_all_checks(checks=checks, raise_on_crash=False)
 
         qr_table = f"{config.spark_catalog_name}.{config.nvidia.namespace_silver}.quality_report"
-        if checks:
-            # One atomic row-level commit removes old results for the selected
-            # checks (including findings that have since resolved) and inserts the
-            # new ones. Findings from unselected checks stay in the same snapshot.
-            names = {
-                "missing_sensors": ["missing_sensor", "missing_sensor_summary", "missing_sensors"],
-                "timestamps": ["timestamps"],
-                "camera": ["camera_corrupt", "camera"],
-                "schema": ["schema_null_column", "schema_unreadable", "schema"],
-            }
-            replaced = sorted({name for check in checks for name in names[check]})
-            groups = spark.createDataFrame([(name,) for name in replaced], ["check_name"])
-            replace_groups(spark, qr_table, report_df, "check_name", groups)
+        if checks or checker.crashed:
+            # One atomic row-level commit removes old results for the checks that
+            # ran to the end (including findings that have since resolved) and
+            # inserts the new ones. Findings of unselected checks, and of a check
+            # that crashed this time, stay in the same snapshot.
+            replaced = sorted({name for check in checker.completed for name in CHECK_NAMES[check]})
+            if replaced:
+                groups = spark.createDataFrame([(name,) for name in replaced], ["check_name"])
+                replace_groups(spark, qr_table, report_df, "check_name", groups)
         else:
             report_df.writeTo(qr_table).using("iceberg").tableProperty(
                 "format-version", "2"
             ).createOrReplace()
+        if checker.crashed:
+            # No view is (re)built on a partial report, and the caller gets an error
+            # instead of an exit code 0 that would let Gold run on unchecked clips.
+            raise QualityCheckError(checker.crashed)
         qr_count = spark.table(qr_table).count()
         fail_count = report_df.filter(F.col("status") == "FAIL").count()
         warn_count = report_df.filter(F.col("status") == "WARN").count()
@@ -475,8 +595,7 @@ def run_quality_pipeline(
 if __name__ == "__main__":
     import argparse
     p = argparse.ArgumentParser(description="Silver data quality pipeline (canonical schema)")
-    p.add_argument("--checks", nargs="*",
-                   choices=["missing_sensors", "timestamps", "camera", "schema"])
+    p.add_argument("--checks", nargs="*", choices=sorted(CHECK_NAMES))
     p.add_argument("--no-views", action="store_true")
     args = p.parse_args()
     run_quality_pipeline(checks=args.checks, build_views=not args.no_views)

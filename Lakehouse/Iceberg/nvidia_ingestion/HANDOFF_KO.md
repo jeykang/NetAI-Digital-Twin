@@ -47,7 +47,7 @@ Cosmos 파이프라인은 medallion 파이프라인과 **완전히 격리**되�
 |------|------|
 | `config.py` | 설정: backend 선택, 변형 프롬프트, API endpoint, Spark 세션 |
 | `cosmos_runner.py` | CLI 진입점, 4개 명령어: `health`, `extract-only`, `generate`, `ingest-only` |
-| `extract.py` | Gold `sensor_fusion_clip` 테이블에서 클립 읽기, `ClipRecord` 객체 생성 |
+| `extract.py` | Gold `Clip` 뷰에서 클립 ID를 읽고 raw Bronze(`<bronze>_raw` 네임스페이스) `clip_index`의 `split`, Bronze `aux_data_collection`의 수집 메타데이터를 조인하여 `ClipRecord` 객체 생성. 2026년 12월 이전에는 레거시 `build_gold.py`만 만드는 Gold `sensor_fusion_clip` 테이블을 읽었음 |
 | `generate.py` | `CosmosClient` — NIM 및 API Catalog backend 통합 HTTP 클라이언트 |
 | `ingest_results.py` | MP4를 MinIO에 업로드, `generated_scenes` + `generation_lineage` Iceberg 테이블 기록 |
 | `mock_cosmos_server.py` | `/v1/infer` 및 `/v1/health/ready` endpoint를 모방하는 독립 Mock HTTP 서버 |
@@ -229,7 +229,7 @@ python -m cosmos_augmentation.cosmos_runner generate \
 2. base64로 인코딩
 3. `transfer` 또는 `video2world` 모델에 전달
 
-카메라 MP4 경로는 Gold `sensor_fusion_clip` 테이블을 통해 확인할 수 있습니다. `extract.py` 모듈을 다음과 같이 확장해야 합니다:
+카메라 MP4 경로는 canonical `Camera` 테이블의 `filename` 컬럼에 있습니다. 이 테이블은 Bronze에 있고 Silver와 Gold에 같은 이름의 뷰가 있으며, 프레임마다 한 행을 가집니다. `extract.py` 모듈을 다음과 같이 확장해야 합니다:
 - 클립 메타데이터에서 MP4 파일 경로 확인
 - 비디오 읽기 + 인코딩
 - `generate_variations()`에 전달

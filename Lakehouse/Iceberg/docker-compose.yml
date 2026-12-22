@@ -1,16 +1,46 @@
+# Published ports listen on LAKEHOUSE_BIND_ADDR, by default 127.0.0.1: the stack is
+# reachable from this machine only (from elsewhere: an SSH tunnel). See .env.example.
+# Image versions are fixed here; a floating tag made a restart depend on whichever
+# image a host happened to have cached.
 services:
+  # 0. Start-up check (one-shot). Refuses to bring the stack up when its ports are
+  # published beyond this machine while it still uses the development credentials
+  # that an empty .env gives it. See deploy/compose-preflight.sh.
+  preflight:
+    image: alpine/curl:8.24.0
+    container_name: lakehouse_preflight
+    network_mode: none
+    volumes:
+      - ./deploy/compose-preflight.sh:/preflight.sh:ro
+    entrypoint: ["/bin/sh", "/preflight.sh"]
+    environment:
+      - LAKEHOUSE_BIND_ADDR=${LAKEHOUSE_BIND_ADDR:-127.0.0.1}
+      - TRINO_BIND_ADDR=${TRINO_BIND_ADDR:-127.0.0.1}
+      - SPARK_UI_BIND_ADDR=${SPARK_UI_BIND_ADDR:-127.0.0.1}
+      - MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD:-minioadmin}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-minioadmin}
+      - POLARIS_ROOT_CLIENT_SECRET=${POLARIS_ROOT_CLIENT_SECRET:-s3cr3t}
+      - SUPERSET_SECRET_KEY=${SUPERSET_SECRET_KEY:-this_is_a_very_secret_key}
+      - SUPERSET_ADMIN_PASSWORD=${SUPERSET_ADMIN_PASSWORD:-admin}
+    restart: "no"
+
   # 1. Polaris (Iceberg REST Catalog)
   polaris:
-    image: apache/polaris:latest
+    # Server and admin tool share POLARIS_VERSION. A catalog that an older Polaris
+    # bootstrapped keeps its Postgres schema: set POLARIS_VERSION to that release in
+    # .env before the first start with it.
+    image: apache/polaris:${POLARIS_VERSION:-1.9.1}
     container_name: polaris
     ports:
-      - 8181:8181 # Polaris API
-      - 8182:8182 # Health/Metrics
+      - "${LAKEHOUSE_BIND_ADDR:-127.0.0.1}:8181:8181" # Polaris API
+      - "${LAKEHOUSE_BIND_ADDR:-127.0.0.1}:8182:8182" # Health/Metrics
     networks:
       lakehouse_net:
         aliases:
           - rest
     depends_on:
+      preflight:
+        condition: service_completed_successfully
       minio:
         condition: service_healthy
       postgres:
@@ -64,10 +94,13 @@ services:
       start_period: 5s
 
   # 1c. Polaris schema/realm bootstrap (one-shot). Creates the Polaris schema
-  # and root principal in Postgres via the admin tool. Idempotent: skips realms
-  # that already exist, so it is safe to re-run on `compose up`.
+  # and root principal in Postgres via the admin tool. Safe to re-run on `compose up`
+  # from Polaris 1.7.0 on, where the tool skips a realm that already exists and exits 0;
+  # up to 1.6.0 it exits with an error instead, and `polaris` then never starts. The
+  # root secret is stored at the first bootstrap: changing POLARIS_ROOT_CLIENT_SECRET
+  # afterwards does not change it in an existing realm.
   polaris-bootstrap:
-    image: apache/polaris-admin-tool:latest
+    image: apache/polaris-admin-tool:${POLARIS_VERSION:-1.9.1}
     container_name: polaris_bootstrap
     depends_on:
       postgres:
@@ -91,9 +124,12 @@ services:
   minio:
     image: quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z #quay.io/minio/minio:latest
     container_name: minio
+    depends_on:
+      preflight:
+        condition: service_completed_successfully
     ports:
-      - 9000:9000 # API Port
-      - 9001:9001 # Console Port
+      - "${LAKEHOUSE_BIND_ADDR:-127.0.0.1}:9000:9000" # API Port
+      - "${LAKEHOUSE_BIND_ADDR:-127.0.0.1}:9001:9001" # Console Port
     environment:
       - MINIO_ROOT_USER=${MINIO_ROOT_USER:-minioadmin}
       - MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD:-minioadmin}
@@ -108,7 +144,10 @@ services:
       timeout: 10s
 
   setup_bucket:
-    image: quay.io/minio/mc:latest
+    # Still a floating tag by default: quay.io could not be queried when the other
+    # images were pinned, so no release tag was confirmed. Set MINIO_MC_TAG in .env to
+    # the release the host has (docker image inspect quay.io/minio/mc:latest).
+    image: quay.io/minio/mc:${MINIO_MC_TAG:-latest}
     container_name: setup_bucket
     depends_on:
       minio:
@@ -131,7 +170,7 @@ services:
       - S3_BUCKET=${S3_BUCKET:-spark1}
 
   polaris-setup:
-    image: alpine/curl
+    image: alpine/curl:8.24.0
     container_name: polaris_setup
     depends_on:
       polaris:
@@ -235,8 +274,12 @@ services:
       - NVIDIA_LIDAR_MODE
       - SPARK_DRIVER_MEMORY
       - PYTHONPATH=/opt/spark
+    depends_on:
+      preflight:
+        condition: service_completed_successfully
     ports:
-      - "4040-4045:4040-4045" # Spark Web UI
+      # No login, and the UI lists job settings: kept on loopback separately.
+      - "${SPARK_UI_BIND_ADDR:-127.0.0.1}:4040-4045:4040-4045" # Spark Web UI
     tty: true # Required for interactive shell
     volumes:
       # Mount scripts
@@ -300,10 +343,17 @@ services:
     networks:
       - lakehouse_net
     depends_on:
+      preflight:
+        condition: service_completed_successfully
       polaris-setup:
         condition: service_completed_successfully
     ports:
-      - "8080:8080"
+      # Trino has no authentication (trino/etc/config.properties) and its catalog holds
+      # the Polaris root credential and the S3 keys: whoever reaches this port can read,
+      # alter and drop every table. It has its own bind address so that opening the rest
+      # of the stack to a network does not open Trino with it. Superset reaches Trino
+      # over the compose network either way.
+      - "${TRINO_BIND_ADDR:-127.0.0.1}:8080:8080"
     environment:
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-minioadmin}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-minioadmin}
@@ -346,7 +396,10 @@ services:
       retries: 30
 
   superset-init:
-    build: ./superset
+    build:
+      context: ./superset
+      args:
+        SUPERSET_VERSION: ${SUPERSET_VERSION:-6.1.0}
     container_name: superset-init
     networks:
       - lakehouse_net
@@ -371,15 +424,20 @@ services:
     restart: "no"
 
   superset:
-    build: ./superset
+    build:
+      context: ./superset
+      args:
+        SUPERSET_VERSION: ${SUPERSET_VERSION:-6.1.0}
     container_name: superset
     networks:
       - lakehouse_net
     depends_on:
+      preflight:
+        condition: service_completed_successfully
       superset-init:
         condition: service_completed_successfully
     ports:
-      - "8088:8088"
+      - "${LAKEHOUSE_BIND_ADDR:-127.0.0.1}:8088:8088"
     environment:
       - SUPERSET_SECRET_KEY=${SUPERSET_SECRET_KEY:-this_is_a_very_secret_key}
       - SUPERSET_CONFIG_PATH=/app/superset_config.py

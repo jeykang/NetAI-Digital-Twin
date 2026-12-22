@@ -195,3 +195,196 @@ def test_serving_replaces_directory_membership(tmp_path, evaluation, monkeypatch
         assert [r["clip_id"] for r in manifest["served"]] == [name]
     actual = sorted(p.stem for p in served.rglob("*.usdz"))
     expect(actual == ["uB"], f"recursive simulator input contains {actual}")
+
+
+def _braking_scene(heading, speed=3.5):
+    """An ego driving straight at `heading` for 2 s before the decision at t0."""
+    import math
+    from scenario import AgentBox, EgoState, Scenario
+
+    t0 = 2_000_000
+    ego = [
+        EgoState(t, speed * (t - t0) / 1e6 * math.cos(heading),
+                 speed * (t - t0) / 1e6 * math.sin(heading), heading, speed, 0)
+        for t in range(0, 6_500_000, 100_000)
+    ]
+    agents = {"far": [AgentBox(e.t_us, "far", 500, 500, 0, 1, 1, "car") for e in ego]}
+    return Scenario("clip", "synthetic", ego, agents, ego_length=4, ego_width=2), t0
+
+
+# Review finding: a standstill was read as a sudden turn towards heading 0
+def test_comfort_does_not_depend_on_the_compass_direction(evaluation):
+    import math
+    import random
+
+    import evaluator
+    import metrics
+
+    # 3.5 m/s to a stop in 0.5 s steps, then standing still: a plain, comfortable stop
+    plan = [(1.75, 0.0), (3.0, 0.0), (3.75, 0.0), (4.0, 0.0)] + [(4.0, 0.0)] * 4
+    scores = {}
+    for name, heading in (("east", 0.0), ("north", math.pi / 2), ("west", math.pi),
+                          ("south", -math.pi / 2), ("oblique", 2.2)):
+        scene, t0 = _braking_scene(heading)
+        obs = evaluator._observation(scene, t0)
+        poses = evaluator._to_world(obs, plan)
+        kin = metrics._kinematics(poses)
+        expect(kin["yaw_rate"] < 1e-6, f"{name}: a straight stop has yaw rate {kin['yaw_rate']:.2f}")
+        expect(all(abs(p.yaw - poses[0].yaw) < 1e-9 for p in poses),
+               f"{name}: the stopped waypoints face {[round(p.yaw, 2) for p in poses]}")
+        scores[name] = (metrics.extended_comfort(poses),
+                        metrics.history_comfort(poses, evaluator.history_poses(obs)))
+    expect(len(set(scores.values())) == 1 and scores["east"] == (1.0, 1.0),
+           f"comfort by direction of travel: {scores}")
+
+    # a parked ego whose recorded position jitters by 2 mm is not spinning
+    rng = random.Random(0)
+    parked = [metrics.Pose(100_000 * i, 50 + rng.uniform(-0.002, 0.002),
+                           -20 + rng.uniform(-0.002, 0.002), 1.0) for i in range(21)]
+    expect(metrics._kinematics(parked)["yaw_rate"] < 1e-6,
+           f"parked ego yaw rate {metrics._kinematics(parked)['yaw_rate']:.1f} rad/s")
+
+    # real turns are still measured: 10 m/s on a 20 m radius, and a 0.3 m/s creep on a 2 m one
+    for speed, radius, dt in ((10.0, 20.0, 0.5), (0.3, 2.0, 0.1)):
+        arc = [metrics.Pose(int(k * dt * 1e6), radius * math.sin(speed * k * dt / radius),
+                            radius * (1 - math.cos(speed * k * dt / radius)), 0.0)
+               for k in range(21)]
+        measured = metrics._kinematics(arc)["yaw_rate"]
+        expect(abs(measured - speed / radius) < 0.2 * speed / radius,
+               f"{speed} m/s on a {radius} m radius: yaw rate {measured:.3f}, not {speed / radius:.3f}")
+
+    # a plan that turns and then stops keeps the heading it arrived with
+    scene, t0 = _braking_scene(0.0)
+    turned = evaluator._to_world(evaluator._observation(scene, t0),
+                                 [(2.0, 0.0), (4.0, 1.0), (5.0, 3.0)] + [(5.0, 3.0)] * 5)
+    expect(all(abs(p.yaw - math.atan2(2.0, 1.0)) < 1e-9 for p in turned[2:]),
+           f"headings after the stop: {[round(p.yaw, 2) for p in turned]}")
+
+
+def _long_scene(clip_id="clip"):
+    from scenario import AgentBox, EgoState, Scenario
+
+    times = range(0, 20_000_001, 100_000)
+    ego = [EgoState(t, 5.0 * t / 1e6, 0, 0, 5.0, 0) for t in times]
+    track = [AgentBox(t, "actor", 5.0 * t / 1e6 + 40, 6, 0, 4, 2, "car") for t in times]
+    return Scenario(clip_id, "synthetic", ego, {"actor": track}, ego_length=4, ego_width=2)
+
+
+# Review finding: one exception in policy.plan ended the whole run
+def test_policy_error_skips_the_decision_not_the_run(evaluation, monkeypatch):
+    import evaluator
+
+    sc = _long_scene()
+    first, second, third = evaluator.decision_times(sc)
+
+    def plan(obs):
+        if obs.t0_us == first:
+            raise ValueError("camera_front_wide_120fov: request outside recorded coverage")
+        if obs.t0_us == second:
+            return [(1.0,)] * obs.n_steps          # not a trajectory
+        return [(2.5 * (k + 1), 0.0) for k in range(obs.n_steps)]
+
+    policy = types.SimpleNamespace(name="flaky", plan=plan)
+    failures = []
+    row = evaluator.evaluate_scenario(policy, sc, failures)
+    expect(row is not None and row["n_decisions"] == 1, f"row: {row}")
+    expect([d["t0_us"] for d in row["_decisions"]] == [third], "the good decision was not scored")
+    expect([(f["stage"], f["t0_us"]) for f in failures] == [("plan", first), ("score", second)],
+           f"failures: {failures}")
+    expect("outside recorded coverage" in failures[0]["error"], failures[0]["error"])
+
+    # across clips: bad clips are skipped, good ones arrive through on_row as they finish
+    adapter = types.SimpleNamespace(load=_long_scene)
+    seen, failures = [], []
+    policy.plan = lambda obs: (_ for _ in ()).throw(RuntimeError("CUDA out of memory")) \
+        if obs.clip_id.startswith("bad") else [(2.5 * (k + 1), 0.0) for k in range(obs.n_steps)]
+    rows = evaluator.evaluate(policy, adapter, ["good-1", "bad-1", "good-2"],
+                              on_row=lambda r: seen.append(r["clip_id"]), failures=failures)
+    expect([r["clip_id"] for r in rows] == ["good-1", "good-2"] == seen, f"rows {rows}, seen {seen}")
+    expect(len(failures) == 3 and {f["clip_id"] for f in failures} == {"bad-1"}, f"{failures}")
+
+    # a policy that never works stops the run early, with its own error
+    monkeypatch.setattr(evaluator, "ABORT_AFTER_FAILURES", 6)
+    with pytest.raises(RuntimeError, match="6 decisions failed before any clip was scored.*CUDA"):
+        evaluator.evaluate(policy, adapter, [f"bad-{i}" for i in range(50)])
+
+
+# Review finding: results were written only at the end of the run
+def test_interrupted_run_keeps_the_clips_already_scored(tmp_path, evaluation, monkeypatch, capsys):
+    pq = pytest.importorskip("pyarrow.parquet")
+    import json
+
+    import adapters
+    import run_eval
+
+    clips = [f"clip-{i}" for i in range(5)]
+    adapter = types.SimpleNamespace(name="synthetic", list_clips=lambda: clips, load=_long_scene)
+    monkeypatch.setattr(adapters, "get_adapter", lambda name: adapter)
+
+    def plan(obs):
+        if obs.clip_id == "clip-3":
+            raise KeyboardInterrupt        # the job is killed while clip-3 is being scored
+        if obs.clip_id == "clip-1":
+            raise ValueError("no frames")
+        return [(2.5 * (k + 1), 0.0) for k in range(obs.n_steps)]
+
+    policy = types.SimpleNamespace(name="probe", plan=plan, is_oracle=False)
+    monkeypatch.setattr(run_eval, "load_policy", lambda spec, adapter: policy)
+    out, per_decision = tmp_path / "results.parquet", tmp_path / "decisions.parquet"
+    argv = ["run_eval", "--out", str(out), "--per-decision", str(per_decision), "--checkpoint-s", "0"]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(KeyboardInterrupt):
+        run_eval.main()
+    expect(not out.exists(), "an interrupted run left a file that looks complete")
+    saved = pq.read_table(str(out) + ".partial").to_pylist()
+    expect([r["clip_id"] for r in saved] == ["clip-0", "clip-2"], f"partial rows: {saved}")
+    expect(not any(k.startswith("_") for k in saved[0]), f"private fields were saved: {list(saved[0])}")
+    expect(pq.read_table(str(per_decision) + ".partial").num_rows == 6, "partial decisions missing")
+    expect("interrupted" in capsys.readouterr().out, "the run did not say where the rows went")
+
+    # the same run to the end: complete files, no leftovers, the failures on record
+    policy.plan = lambda obs: plan(obs) if obs.clip_id != "clip-3" else \
+        [(2.5 * (k + 1), 0.0) for k in range(obs.n_steps)]
+    monkeypatch.setattr(sys, "argv", argv[:-1] + ["0.0001"])
+    run_eval.main()
+    rows = pq.read_table(out).to_pylist()
+    expect([r["clip_id"] for r in rows] == ["clip-0", "clip-2", "clip-3", "clip-4"], f"rows: {rows}")
+    expect(pq.read_table(per_decision).num_rows == 12, "per-decision rows are incomplete")
+    expect(sorted(p.name for p in tmp_path.iterdir())
+           == ["decisions.parquet", "results.parquet", "results.runmeta.json"],
+           f"files left: {sorted(p.name for p in tmp_path.iterdir())}")
+    meta = json.loads((tmp_path / "results.runmeta.json").read_text())
+    expect(meta["decisions_failed"] == 3 and meta["failures"][0]["clip_id"] == "clip-1",
+           f"run metadata: {meta['decisions_failed']}, {meta['failures'][:1]}")
+    expect(meta["clips_scored"] == 4 and meta["decisions_scored"] == 12, "run metadata counts")
+
+
+# Review finding: every rollout of a clip became its own row of the feature table
+def test_feature_table_has_one_row_per_clip(tmp_path, evaluation):
+    pd = pytest.importorskip("pandas")
+    pytest.importorskip("pyarrow")
+    import skip
+
+    target = "offroad_or_collision_at_fault"
+    closed = pd.DataFrame({
+        "clip_id": ["A", "A", "A", "B"], "rollout_id": ["2", "0", "1", "0"],
+        target: [1.0, 0.0, 1.0, 1.0], "progress": [0.2, 0.9, 0.3, 0.1],
+    })
+    closed.to_parquet(tmp_path / "per_clip.parquet", index=False)
+    open_loop = pd.DataFrame({"clip_id": ["A", "B", "C"], "policy": ["vavam"] * 3,
+                              "mf_pdms": [0.9, 0.4, 0.7], "n_decisions": [3, 3, 3]})
+    open_loop.to_parquet(tmp_path / "results_vavam.parquet", index=False)
+    df = skip.build_features(str(tmp_path / "no-axes"), [str(tmp_path / "results_vavam.parquet")],
+                             [("vavam", str(tmp_path / "per_clip.parquet"))], None)
+    rows = {r["clip_id"]: r for r in df.to_dict("records")}
+    expect(len(df) == 3 and set(rows) == {"A", "B", "C"}, f"clips in the table: {list(df['clip_id'])}")
+    # rollout 0 is the label, as in the single-rollout batches and `prospective`'s `single`
+    expect(rows["A"][f"cl_vavam_{target}"] == 0.0 and rows["A"]["cl_vavam_progress"] == 0.9,
+           f"clip A: {rows['A']}")
+    expect(rows["A"]["cl_vavam_n_rollouts"] == 3 and rows["B"]["cl_vavam_n_rollouts"] == 1,
+           "the number of rollouts was not kept")
+    expect(int(df["has_cl_vavam"].sum()) == 2, "labelled clips miscounted")
+
+    pd.concat([open_loop, open_loop]).to_parquet(tmp_path / "doubled.parquet", index=False)
+    with pytest.raises(SystemExit, match="more than one row per clip"):
+        skip.build_features(str(tmp_path / "no-axes"), [str(tmp_path / "doubled.parquet")], [], None)

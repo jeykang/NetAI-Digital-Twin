@@ -16,8 +16,12 @@ closed-loop results are keyed to them.
   rendered from), a *NuRec scene* (NVIDIA's reconstruction of the whole clip), and a *twin scene*
   (our own reconstruction of the whole clip, NuRec or HUGS).
 - **Scenario class** (≈ ISO "logical scenario"): recording condition × augmentation × serving mode.
-  The condition comes from the dataset's `hour_of_day` in bands (night 21–05 h, dawn/dusk 06–07 and
-  18–20 h, day 08–17 h; `episodes.condition_of`).
+  The condition (`episodes.condition_of`: night, dawn/dusk, day or unknown) comes from the darkness
+  estimate the Gold scorer uses (`nvidia_ingestion/daylight.py`): the sky brightness measured on the
+  clip's footage where `nvidia_ingestion/sky_brightness_runner.py` has written one, else the sun's
+  elevation for the clip's country, month and `hour_of_day`. Until 2026-12 it was `hour_of_day` in
+  fixed bands (night 21–05 h, dawn/dusk 06–07 and 18–20 h, day 08–17 h). The counts and the figure
+  in this document were produced with those bands and change when the tables are rebuilt.
 - **Serving mode** (진열, `TERMINOLOGY.md`): the form a validator consumes an episode in.
 
 | serving mode | validator | episodes come from |
@@ -66,9 +70,11 @@ policy fails, not metric names.
 
 ## Caveats
 
-- The condition is the dataset's label, not the pictures: `ba91fe2c` is tagged 02:00 and was filmed
-  in daylight (`nurec/README.md`, fidelity table note). 718 NuRec scenes have no `hour_of_day` in the
-  on-disk metadata (`unknown`).
+- In the numbers above the condition is the dataset's hour label, not the pictures: `ba91fe2c` is
+  tagged 02:00 and was filmed in daylight (`nurec/README.md`, fidelity table note). After a rebuild
+  a clip follows its footage wherever `<root>/.sky/sky_brightness.parquet` has a sky value for it;
+  a clip without one still follows the label, now read together with country and month. 718 NuRec
+  scenes have no `hour_of_day` in the on-disk metadata; without a sky value they stay `unknown`.
 - `nvidia_gold.episode` includes the decision windows of the 143-clip NuRec slice
   (`episodes_nurec_slice.parquet`) beside the on-disk pass; de-duplication is on `episode_id`.
 - Twin rows are found on disk: rerun the twins step after a twin pipeline finishes.
@@ -76,6 +82,8 @@ policy fails, not metric names.
 ## Rebuild
 
 ```bash
+# 0. optional, once: sky brightness per clip, so the condition follows the footage
+python -m nvidia_ingestion.sky_brightness_runner        # from Lakehouse/Iceberg
 # 1. episodes (host); the full on-disk pass takes hours, the twins pass seconds
 .skip_venv/bin/python episodes.py --out ../user_data/episodes_ondisk.parquet --scenarios-out ../user_data/scenarios_ondisk.parquet
 .skip_venv/bin/python episodes.py --no-decision --no-aug --no-nurec --out ../user_data/episodes_twins.parquet --scenarios-out ../user_data/scenarios_twins.parquet

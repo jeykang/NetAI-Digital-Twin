@@ -4,6 +4,17 @@ Build a Superset import ZIP bundle for the Nvidia PhysicalAI dashboard,
 then import it via the /api/v1/dashboard/import/ endpoint.
 
 This is the reliable way to create dashboards with properly linked charts.
+
+LEGACY LAYOUT. Every dataset here queries the `nvidia_bronze_blob` /
+`nvidia_silver_blob` / `nvidia_gold_blob` schemas and their materialized tables
+(`sensor_fusion_clip`, `radar_ego_fusion`, `lidar_with_ego`, raw `egomotion`/`lidar`).
+Nothing in this repository creates schemas with those names: `pipeline.py` builds
+`nvidia_bronze` (+ `nvidia_bronze_raw`), Silver views and Gold views selected by
+`clip_scores`, and the legacy runner (`nvidia_runner.py`) writes to the namespaces
+set by NVIDIA_NS_BRONZE / _SILVER / _GOLD (default `nvidia_bronze` / `nvidia_silver` /
+`nvidia_gold`). Against a lakehouse built by the current pipeline the charts cannot
+find their schemas. The dashboards have not been ported to the current tables: their
+SQL cannot be checked without a running Trino and Superset.
 """
 
 import io
@@ -550,6 +561,9 @@ def main():
     print("=" * 60)
     print("Nvidia PhysicalAI — Superset Dashboard Import")
     print("=" * 60)
+    print("NOTE: these datasets read the legacy nvidia_*_blob schemas, which the current")
+    print("      pipeline does not build (see the top of this file). On a lakehouse built")
+    print("      by pipeline.py the charts will report missing schemas.")
 
     # Build ZIP
     print("\n[1/2] Building import bundle …")

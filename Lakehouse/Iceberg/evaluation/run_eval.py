@@ -14,6 +14,12 @@
         --rank-col conflict_score --top-frac 0.1
 
 Writes a parquet of per-clip rows; `publish.py` lands it in Iceberg.
+
+While the run is going, the rows scored so far are saved every --checkpoint-s seconds
+to `<out>.partial` (and again if the run is interrupted), so a job that dies after
+hours keeps its results. It is a parquet file like the final one, named so that a glob
+for result parquets does not pick it up, and it is removed once the final one exists.
+A decision on which the policy raises is skipped and counted in the run metadata.
 """
 from __future__ import annotations
 
@@ -45,6 +51,40 @@ def load_policy(spec: str, adapter):
 
 def select_clips(a, adapter):
     return choose_clips(a, adapter.list_clips if adapter is not None else None)
+
+
+def _strip(collected):
+    """Per-clip rows without the evaluator's private fields, and the per-decision rows."""
+    rows = [{k: v for k, v in r.items() if not k.startswith("_")} for r in collected]
+    decisions = [dict(d, clip_id=r["clip_id"], policy=r["policy"], dataset=r["dataset"],
+                      horizon_s=r["horizon_s"], dt_s=r["dt_s"])
+                 for r in collected for d in r.get("_decisions", [])]
+    return rows, decisions
+
+
+def _write_rows(rows, path: str) -> str:
+    """Write rows as parquet, or as JSON when pyarrow cannot. Returns the file written.
+
+    The file appears under its name only when complete: a run killed mid-write leaves
+    the previous version, not half of a new one.
+    """
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        pq.write_table(pa.Table.from_pylist(rows), path + ".tmp")
+    except Exception:
+        if os.path.exists(path + ".tmp"):
+            os.remove(path + ".tmp")
+        path = path.replace(".parquet", ".json")
+        with open(path + ".tmp", "w") as fh:
+            json.dump(rows, fh)
+    os.replace(path + ".tmp", path)
+    return path
+
+
+def _partial_name(path: str) -> str:
+    # the suffix goes last: `skip.py features` and others glob for *.parquet results
+    return path + ".partial"
 
 
 def _model_stats(policy) -> dict:
@@ -137,6 +177,9 @@ def main():
                     help="also write one row per scored decision point (episode_id = nvidia_gold.episode's)")
     ap.add_argument("--workers", type=int, default=1,
                     help="parallel clip loading; scoring is I/O-bound")
+    ap.add_argument("--checkpoint-s", type=float, default=60.0,
+                    help="save the rows scored so far to <out>.partial at most this "
+                         "often (seconds); 0 saves them only if the run is interrupted")
     ap.add_argument("--require-sensors", action="store_true",
                     help="restrict decision times to sensor coverage. Set this for "
                          "EVERY policy in a comparison that includes a sensor-based "
@@ -152,14 +195,49 @@ def main():
     print(f"[eval] dataset={adapter.name} policy={policy.name} clips={len(clips)} "
           f"horizon={evaluator.HORIZON_S}s dt={evaluator.DT_S}s", flush=True)
 
+    out = a.out or os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                f".results_{policy.name}.parquet")
+    partial = {"rows": _partial_name(out),
+               "decisions": _partial_name(a.per_decision) if a.per_decision else None}
+    collected, failures, written = [], [], set()
+    saved = {"at": time.time(), "n": 0}
+
+    def checkpoint(force: bool = False):
+        if len(collected) == saved["n"]:
+            return
+        if not force and time.time() - saved["at"] < a.checkpoint_s:
+            return
+        part_rows, part_decisions = _strip(collected)
+        written.add(_write_rows(part_rows, partial["rows"]))
+        if partial["decisions"]:
+            written.add(_write_rows(part_decisions, partial["decisions"]))
+        saved.update(at=time.time(), n=len(collected))
+
+    def on_row(row):
+        collected.append(row)
+        if a.checkpoint_s > 0:
+            checkpoint()
+
     t0 = time.time()
-    rows = evaluator.evaluate(policy, adapter, clips, workers=a.workers)
+    try:
+        evaluator.evaluate(policy, adapter, clips, workers=a.workers,
+                           on_row=on_row, failures=failures)
+    except BaseException:
+        # whatever ended the run, the clips already scored are not lost with it
+        if collected:
+            try:
+                checkpoint(force=True)
+                print(f"[eval] interrupted: the {len(collected)} clip(s) scored so far are in "
+                      f"{sorted(written)}", flush=True)
+            except Exception as save_error:
+                print(f"[eval] interrupted, and saving the partial results failed: {save_error}",
+                      flush=True)
+        raise
     el = time.time() - t0
-    if not rows:
-        raise SystemExit("[eval] no clips scored — check the adapter root / clip ids")
-    decisions = [dict(d, clip_id=r["clip_id"], policy=r["policy"], dataset=r["dataset"],
-                      horizon_s=r["horizon_s"], dt_s=r["dt_s"])
-                 for r in rows for d in r.pop("_decisions", [])]
+    if not collected:
+        why = f"; {len(failures)} decision(s) failed, e.g. {failures[0]['error']}" if failures else ""
+        raise SystemExit(f"[eval] no clips scored — check the adapter root / clip ids{why}")
+    rows, decisions = _strip(collected)
 
     print(f"\n===== MF-PDMS  policy={policy.name}  n={len(rows)} clips "
           f"({el/len(rows):.3f}s/clip) =====")
@@ -173,6 +251,9 @@ def main():
     print(f"  clips with an at-fault collision at some decision point: "
           f"{coll}/{len(rows)} ({coll/len(rows):.1%})")
     print("  NOTE: MF-PDMS omits DAC/DDC/TLC/LK (no map). Not comparable to EPDMS.")
+    if failures:
+        print(f"  {len(failures)} decision(s) raised an error and were skipped "
+              f"(first: {failures[0]['stage']}: {failures[0]['error'][:120]})")
 
     # ── resource + throughput record ────────────────────────────────────────
     walls = sorted(r["wall_s"] for r in rows if "wall_s" in r)
@@ -196,6 +277,8 @@ def main():
         "policy": policy.name, "dataset": adapter.name,
         "clips_requested": len(clips), "clips_scored": len(rows),
         "decisions_scored": n_dec,
+        # decisions the policy or the metrics raised on; the first 50 are kept as evidence
+        "decisions_failed": len(failures), "failures": failures[:50],
         "workers": a.workers, "require_sensors": bool(a.require_sensors),
         "horizon_s": evaluator.HORIZON_S, "dt_s": evaluator.DT_S,
         "decision_fracs": list(evaluator.DECISION_FRACS),
@@ -256,23 +339,16 @@ def main():
               f"{res.get('peak_vram_reserved_gb')} GB reserved")
     print(f"  workers          {a.workers}   require_sensors={bool(a.require_sensors)}")
 
-    out = a.out or os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                f".results_{policy.name}.parquet")
-    try:
-        import pyarrow as pa, pyarrow.parquet as pq
-        pq.write_table(pa.Table.from_pylist(rows), out)
-    except Exception:
-        out = out.replace(".parquet", ".json")
-        json.dump(rows, open(out, "w"))
-    mp = out.replace(".parquet", ".runmeta.json").replace(".json", ".runmeta.json") \
-        if not out.endswith(".runmeta.json") else out
+    out = _write_rows(rows, out)
     mp = os.path.splitext(out)[0] + ".runmeta.json"
-    json.dump(meta, open(mp, "w"), indent=1)
+    with open(mp, "w") as fh:
+        json.dump(meta, fh, indent=1)
     print(f"\nwrote {out}\nwrote {mp}")
     if a.per_decision:
-        import pyarrow as pa, pyarrow.parquet as pq
-        pq.write_table(pa.Table.from_pylist(decisions), a.per_decision)
-        print(f"wrote {a.per_decision} ({len(decisions)} decisions)")
+        print(f"wrote {_write_rows(decisions, a.per_decision)} ({len(decisions)} decisions)")
+    for stale in written:       # the complete files replace the partial ones
+        if os.path.exists(stale):
+            os.remove(stale)
 
 
 if __name__ == "__main__":

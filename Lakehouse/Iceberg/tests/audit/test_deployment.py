@@ -25,7 +25,7 @@ OVERRIDES = {
 }
 
 
-def compose():
+def compose(**settings):
     if (
         not shutil.which("docker")
         or subprocess.run(
@@ -45,7 +45,7 @@ def compose():
             "--format",
             "json",
         ],
-        env={**os.environ, **OVERRIDES},
+        env={**os.environ, **OVERRIDES, **settings},
         stderr=subprocess.DEVNULL,
     )
     return json.loads(data)["services"]
@@ -349,3 +349,175 @@ def test_chart_catalog_job_creates_the_requested_warehouse_once(chart, monkeypat
     result = resources["test catalog"]
     assert result["properties"]["default-base-location"] == "s3://unit-warehouse"
     assert result["storageConfigInfo"]["endpoint"] == env["AWS_S3_ENDPOINT"]
+
+
+DEVELOPMENT_SECRETS = {
+    "MINIO_ROOT_PASSWORD": "minioadmin",
+    "AWS_SECRET_ACCESS_KEY": "minioadmin",
+    "POLARIS_ROOT_CLIENT_SECRET": "s3cr3t",
+    "SUPERSET_SECRET_KEY": "this_is_a_very_secret_key",
+    "SUPERSET_ADMIN_PASSWORD": "admin",
+}
+
+
+def preflight(**env):
+    return subprocess.run(
+        ["/bin/sh", str(LAKEHOUSE / "deploy/compose-preflight.sh")],
+        env={"PATH": os.defpath, **env}, capture_output=True, text=True, timeout=20,
+    )
+
+
+# Review finding: default credentials and an unauthenticated Trino on every interface
+def test_stack_is_not_published_on_development_credentials():
+    changed = {name: "changed-" + name.lower() for name in DEVELOPMENT_SECRETS}
+    expect(preflight().returncode == 0, "the default (loopback) configuration is refused")
+    expect(preflight(LAKEHOUSE_BIND_ADDR="127.0.0.1", **DEVELOPMENT_SECRETS).returncode == 0,
+           "development credentials are refused on loopback")
+
+    for exposed in ("0.0.0.0", "192.168.1.20", "::"):
+        refused = preflight(LAKEHOUSE_BIND_ADDR=exposed, **DEVELOPMENT_SECRETS)
+        expect(refused.returncode != 0 and all(n in refused.stderr for n in DEVELOPMENT_SECRETS),
+               f"{exposed}: started on development credentials: {refused.stderr!r}")
+        expect(preflight(LAKEHOUSE_BIND_ADDR=exposed).returncode != 0, f"{exposed}: started with no credentials")
+    for name in DEVELOPMENT_SECRETS:
+        one_left = preflight(LAKEHOUSE_BIND_ADDR="0.0.0.0", **{**changed, name: DEVELOPMENT_SECRETS[name]})
+        expect(one_left.returncode != 0 and name in one_left.stderr
+               and not any(other in one_left.stderr for other in DEVELOPMENT_SECRETS if other != name),
+               f"{name} left at its default: {one_left.stderr!r}")
+
+    opened = preflight(LAKEHOUSE_BIND_ADDR="0.0.0.0", TRINO_BIND_ADDR="0.0.0.0", **changed)
+    expect(opened.returncode == 0 and "TRINO_BIND_ADDR" in opened.stderr and "no login" in opened.stderr,
+           f"publishing Trino without a login went unremarked: {opened.stderr!r}")
+    expect("WARNING" not in preflight(LAKEHOUSE_BIND_ADDR="0.0.0.0", **changed).stderr,
+           "warned although Trino and the Spark UI stay on loopback")
+
+
+def test_startup_check_sees_the_credentials_the_services_use():
+    for settings in ({name: "" for name in DEVELOPMENT_SECRETS},         # nothing set: the defaults
+                     {name: "changed-" + name.lower() for name in DEVELOPMENT_SECRETS}):
+        services = compose(**settings)
+        seen = services["preflight"]["environment"]
+        expected = {name: settings[name] or DEVELOPMENT_SECRETS[name] for name in DEVELOPMENT_SECRETS}
+        expect({name: seen.get(name) for name in DEVELOPMENT_SECRETS} == expected,
+               "the start-up check does not receive the credentials the services use")
+        expect(services["minio"]["environment"]["MINIO_ROOT_PASSWORD"] == expected["MINIO_ROOT_PASSWORD"]
+               and services["superset"]["environment"]["SUPERSET_SECRET_KEY"] == expected["SUPERSET_SECRET_KEY"]
+               and services["superset-init"]["environment"]["ADMIN_PASSWORD"] == expected["SUPERSET_ADMIN_PASSWORD"]
+               and services["trino"]["environment"]["POLARIS_ROOT_CLIENT_SECRET"]
+               == expected["POLARIS_ROOT_CLIENT_SECRET"],
+               "the check and the services read different settings")
+
+
+# Review findings: ports published on all interfaces; images floating on `latest`
+def test_compose_publishes_locally_and_pins_images():
+    def published(services):
+        return {(name, port["published"]): port.get("host_ip")
+                for name, spec in services.items() for port in spec.get("ports", [])}
+
+    services = compose()
+    ports = published(services)
+    expect(len(ports) >= 11 and set(ports.values()) == {"127.0.0.1"},
+           f"published beyond this machine by default: {ports}")
+    publishing = {name for name, _ in ports}
+    unguarded = [name for name in publishing
+                 if services[name].get("depends_on", {}).get("preflight", {}).get("condition")
+                 != "service_completed_successfully"]
+    expect(not unguarded, f"services publish ports without waiting for the start-up check: {unguarded}")
+
+    opened = published(compose(LAKEHOUSE_BIND_ADDR="0.0.0.0"))
+    still_local = {name for (name, _), host in opened.items() if host == "127.0.0.1"}
+    expect(still_local == {"trino", "spark-iceberg"},
+           f"services without a login follow LAKEHOUSE_BIND_ADDR: local only = {still_local}")
+    expect(opened[("superset", "8088")] == "0.0.0.0" and opened[("minio", "9000")] == "0.0.0.0",
+           "LAKEHOUSE_BIND_ADDR does not reach the port mappings")
+
+    images = {name: spec.get("image") for name, spec in services.items() if spec.get("image")}
+    floating = sorted(name for name, image in images.items()
+                      if ":" not in image.rsplit("/", 1)[-1] or image.endswith(":latest"))
+    # quay.io/minio/mc keeps `latest` until a release tag has been confirmed (MINIO_MC_TAG)
+    expect(floating == ["setup_bucket"], f"images without a fixed version: {floating}")
+    expect(images["polaris"].rsplit(":", 1)[1] == images["polaris-bootstrap"].rsplit(":", 1)[1],
+           "Polaris and its admin tool are on different releases")
+    version = compose(POLARIS_VERSION="1.8.0", SUPERSET_VERSION="6.0.0", MINIO_MC_TAG="RELEASE.x")
+    expect(version["polaris"]["image"].endswith(":1.8.0")
+           and version["polaris-bootstrap"]["image"].endswith(":1.8.0")
+           and version["setup_bucket"]["image"].endswith(":RELEASE.x")
+           and version["superset"]["build"]["args"]["SUPERSET_VERSION"] == "6.0.0"
+           and version["superset-init"]["build"]["args"]["SUPERSET_VERSION"] == "6.0.0",
+           "the version settings do not reach the images")
+    dockerfile = (LAKEHOUSE / "superset/Dockerfile").read_text()
+    expect("FROM apache/superset:${SUPERSET_VERSION}" in dockerfile and ":latest" not in dockerfile,
+           "the Superset image is built from a floating base")
+
+
+# Review finding: one metadata file that was never uploaded stopped the whole S3 registration
+def test_s3_registration_skips_tables_that_were_not_uploaded(config, monkeypatch):
+    from nvidia_ingestion.register_bronze import BronzeRegistrar
+
+    # release 26.03 ships feature_presence.parquet, so sensor_presence is never uploaded;
+    # one calibration table is missing as well
+    uploaded = {"clip_index", "data_collection", "camera_intrinsics", "sensor_extrinsics", "egomotion"}
+    fs = MagicMock()
+    fs.exists.side_effect = lambda uri: uri.rstrip("/").rsplit("/", 1)[1] in uploaded
+    sensor = MagicMock()
+    sensor.isDirectory.return_value = True
+    sensor.getPath.return_value.getName.return_value = "egomotion"
+    fs.listStatus.return_value = [sensor]
+    spark = MagicMock()
+    spark._jvm.java.net.URI = str
+    spark._jvm.org.apache.hadoop.fs.Path = str
+    spark._jvm.org.apache.hadoop.fs.FileSystem.get.return_value = fs
+    reg = BronzeRegistrar(spark, config)
+    registered = {}
+
+    def register(name, uri):
+        if name not in uploaded:
+            raise FileNotFoundError(uri)        # what the import does with a path that is not there
+        registered[name] = uri
+        return 1
+
+    monkeypatch.setattr(reg, "_register", register)
+    results = reg.register_all_s3("experiment")
+    expect(set(registered) == uploaded, f"registered {sorted(registered)}")
+    expect(results == {**{name: 1 for name in uploaded}, "sensor_presence": 0, "vehicle_dimensions": 0},
+           f"registration results: {results}")
+    bucket = config.storage.bucket
+    expect(all(uri.startswith(f"s3a://{bucket}/experiment/") for uri in registered.values()),
+           "tables were registered from another location than the upload")
+
+
+# Review finding: the mount tool wrote under /tmp/nvidia-fuse, registration read /mnt/nvidia-fuse,
+# found nothing, registered no sensor data and exited 0
+def test_fuse_registration_reads_where_the_mount_tool_mounts(config, tmp_path, monkeypatch):
+    probe = (
+        "import inspect, json\n"
+        "from nvidia_ingestion import fuse_mount, nvidia_runner, pipeline, register_bronze as rb\n"
+        "default = lambda f: inspect.signature(f).parameters['fuse_root'].default\n"
+        "print(json.dumps([fuse_mount.DEFAULT_FUSE_ROOT, default(fuse_mount.get_active_mounts),\n"
+        "    default(rb.BronzeRegistrar.register_all_fuse), default(rb.BronzeRegistrar.register_fuse_sensor),\n"
+        "    default(rb.run_fuse_registration), default(pipeline.run_pipeline),\n"
+        "    default(nvidia_runner.run_register_fuse), default(nvidia_runner.run_zerocopy_fuse)]))\n"
+    )
+    for setting, expected in (({}, "/mnt/nvidia-fuse"), ({"NVIDIA_FUSE_ROOT": "/srv/fuse"}, "/srv/fuse")):
+        env = {k: v for k, v in os.environ.items() if k != "NVIDIA_FUSE_ROOT"}
+        out = subprocess.check_output([sys.executable, "-c", probe], cwd=LAKEHOUSE, env={**env, **setting})
+        roots = json.loads(out)
+        expect(set(roots) == {expected}, f"mount tool and readers use different roots: {roots}")
+
+    from nvidia_ingestion.register_bronze import BronzeRegistrar
+
+    reg = BronzeRegistrar(MagicMock(), config)
+    registered = []
+    monkeypatch.setattr(reg, "_register", lambda table, *a: registered.append(table) or 1)
+    (tmp_path / "clip_index.parquet").write_bytes(b"metadata that must not be re-registered alone")
+    (tmp_path / "empty-root" / "radar").mkdir(parents=True)
+    for root in ("not-mounted", "empty-root"):
+        with pytest.raises(FileNotFoundError, match="no mounted sensor archives"):
+            reg.register_all_fuse(str(tmp_path / root))
+    expect(registered == [], f"tables were replaced although nothing is mounted: {registered}")
+
+    archive = tmp_path / "fuse" / "labels" / "egomotion" / "egomotion.chunk_0000.zip"
+    archive.mkdir(parents=True)
+    (archive / "clip.egomotion.parquet").write_bytes(b"parquet bytes")
+    results = reg.register_all_fuse(str(tmp_path / "fuse"))
+    expect(results["egomotion"] == 1 and "egomotion" in registered, f"mounted archives were not registered: {results}")

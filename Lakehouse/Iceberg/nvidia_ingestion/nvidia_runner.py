@@ -51,7 +51,7 @@ import time
 from typing import Dict
 
 from .benchmark import BenchmarkTracker
-from .config import NvidiaPipelineConfig, NvidiaConfig
+from .config import DEFAULT_FUSE_ROOT, NvidiaPipelineConfig, NvidiaConfig
 
 
 def _config_from_args(args) -> NvidiaPipelineConfig:
@@ -89,7 +89,7 @@ def run_gold(cfg: NvidiaPipelineConfig, tracker: BenchmarkTracker) -> Dict[str, 
 
 
 def run_register_fuse(cfg: NvidiaPipelineConfig, tracker: BenchmarkTracker,
-                      fuse_root: str = "/mnt/nvidia-fuse") -> Dict[str, int]:
+                      fuse_root: str = DEFAULT_FUSE_ROOT) -> Dict[str, int]:
     from .register_bronze import run_fuse_registration
     return run_fuse_registration(config=cfg, tracker=tracker, fuse_root=fuse_root)
 
@@ -167,7 +167,7 @@ def run_all(cfg: NvidiaPipelineConfig, tracker: BenchmarkTracker) -> bool:
 
 
 def run_zerocopy_fuse(cfg: NvidiaPipelineConfig, tracker: BenchmarkTracker,
-                      fuse_root: str = "/mnt/nvidia-fuse") -> bool:
+                      fuse_root: str = DEFAULT_FUSE_ROOT) -> bool:
     """Full zero-copy medallion pipeline: FUSE register → Silver → Gold."""
     print("\n" + "=" * 70)
     print("NVIDIA PHYSICALAI — ZERO-COPY MEDALLION PIPELINE (FUSE)")
@@ -311,7 +311,7 @@ def main():
     parser.add_argument("--gold-mode", choices=["materialized", "view"],
                         default=None,
                         help="Gold tier mode: materialized (tables) or view (zero storage)")
-    parser.add_argument("--fuse-root", default="/mnt/nvidia-fuse",
+    parser.add_argument("--fuse-root", default=DEFAULT_FUSE_ROOT,
                         help="FUSE mount root (for register-fuse / zerocopy-fuse)")
     parser.add_argument("--s3-prefix", default="nvidia_bronze",
                         help="S3 key prefix (for upload-s3 / register-s3)")

@@ -54,6 +54,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from .withdrawn import drop_withdrawn
+
 
 # COCO classes commonly relevant on-road. Indices from the standard 80-class
 # YOLOv8 COCO taxonomy.
@@ -254,6 +256,8 @@ def main() -> int:
     clip_index_path = os.path.join(args.source_path, "clip_index.parquet")
     target_clips = load_clip_ids(clip_index_path)
     print(f"  clip_index: {len(target_clips):,} valid clips", flush=True)
+    # a clip withdrawn upstream can still be in an index that was not refreshed
+    target_clips = drop_withdrawn(target_clips, args.source_path, label="camera-perception")
 
     # Shard + limit. Use a deterministic hash (md5 of utf-8 bytes) so every
     # process shards identically — Python's builtin hash() is randomized

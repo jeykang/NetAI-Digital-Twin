@@ -49,9 +49,11 @@ import json
 import logging
 import math
 import os
+import re
 import time
 from typing import Dict, List, Optional, Tuple
 
+from pyspark.errors import AnalysisException
 from pyspark.sql import DataFrame, Row, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import (
@@ -63,6 +65,7 @@ from pyspark.sql.types import (
 )
 
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
+from .daylight import clip_darkness, season_of
 
 log = logging.getLogger("nvidia.gold_scorer")
 
@@ -146,21 +149,12 @@ _SCENE_WEIGHTS = {
                                # the one validated facet (OOD AUC ~0.65) — primary
 }
 
-# Time-of-day difficulty (hour_of_day from data_collection)
-_HOUR_DIFFICULTY = {
-    # Night (0-5): hardest
-    **{h: 1.0 for h in range(0, 6)},
-    # Dawn/dusk (6-7, 18-20): hard
-    **{h: 0.7 for h in [6, 7, 18, 19, 20]},
-    # Morning rush (8-9): medium-high
-    **{h: 0.5 for h in [8, 9]},
-    # Evening rush (16-17): medium
-    **{h: 0.4 for h in [16, 17]},
-    # Midday (10-15): easiest
-    **{h: 0.2 for h in range(10, 16)},
-    # Late night (21-23): hard
-    **{h: 0.8 for h in [21, 22, 23]},
-}
+# Darkness (the perceptual axis' metadata half) is no longer a per-hour table: the
+# same clock hour is night in December and daylight in June, month 1 with hour 0 is
+# a placeholder for "time not recorded", and some hour labels disagree with the
+# footage. `daylight.clip_darkness` takes a measured sky value when the clip has one
+# (written by sky_brightness_runner.py) and otherwise the sun's elevation for the
+# clip's country, month and hour. Scale: 0.2 = daylight ... 1.0 = night.
 
 # Season difficulty multiplier per latitude band
 # Northern European countries in winter are hardest
@@ -176,9 +170,10 @@ _SEASON_DIFFICULTY = {
 }
 
 
-def _score_time_of_day(hour: int) -> float:
-    """Score 0-1 based on hour_of_day."""
-    return _HOUR_DIFFICULTY.get(hour, 0.3)
+def _score_time_of_day(hour, month=None, country: Optional[str] = None,
+                       sky_value: Optional[float] = None) -> float:
+    """Darkness score in [0.2, 1.0] for one clip (see daylight.clip_darkness)."""
+    return clip_darkness(hour, month, country, sky_value)[0]
 
 
 def _score_season_geography(season: str, country: str) -> float:
@@ -285,7 +280,7 @@ def _score_ego_dynamics(ego_data: List[dict]) -> float:
 
 
 def compute_scene_score(
-    hour: int,
+    hour: Optional[int],
     season: str,
     country: str,
     sensor_flags: dict,
@@ -297,6 +292,8 @@ def compute_scene_score(
     conflict_score: Optional[float] = None,
     low_conf_score: Optional[float] = None,
     camera_low_conf_score: Optional[float] = None,
+    month: Optional[int] = None,
+    sky_value: Optional[float] = None,
 ) -> Tuple[float, dict]:
     """Compute composite difficulty for edge-case mining.
 
@@ -310,12 +307,16 @@ def compute_scene_score(
                    reinforced by low detection confidence (`low_conf_score`).
       difficulty = 1 - (1 - behavioral) * (1 - perceptual)
 
+    Darkness comes from `sky_value` (measured on the clip's footage) when given,
+    otherwise from the sun's elevation for `country`, `month` and `hour`; a missing
+    or placeholder time without footage counts as daylight (daylight.clip_darkness).
+
     `ego_score`/`perception_score`/`planning_score` are kept in `sub` for
     diagnostics but no longer drive the composite (battery-refuted / superseded).
     `low_conf_score` ∈ [0,1] is 1 − mean_max_conf from the BEVFusion stats.
     """
     sub = {}
-    sub["time_of_day"] = _score_time_of_day(hour)
+    sub["time_of_day"] = _score_time_of_day(hour, month, country, sky_value)
     sub["season_geography"] = _score_season_geography(season, country)
     sub["sensor_coverage"] = _score_sensor_coverage(sensor_flags)
     if ego_score is not None:
@@ -428,16 +429,20 @@ class MetadataBackend(ModelBackend):
         sensor_flags: dict,
         ego_data: Optional[List[dict]] = None,
         obstacle_count: Optional[int] = None,
+        month: Optional[int] = None,
+        sky_value: Optional[float] = None,
     ) -> Tuple[float, float, str]:
         """Score using metadata. Returns (final_score, scene_score, detail_json)."""
         scene_score, sub_scores = compute_scene_score(
-            hour, season, country, sensor_flags, ego_data, obstacle_count
+            hour, season, country, sensor_flags, ego_data, obstacle_count,
+            month=month, sky_value=sky_value,
         )
         detail = json.dumps({
             "method": "metadata-scene-complexity",
             "sub_scores": {k: (round(v, 4) if v is not None else None)
                            for k, v in sub_scores.items()},
             "hour": hour,
+            "month": month,
             "season": season,
             "country": country,
             "n_ego_samples": len(ego_data) if ego_data else 0,
@@ -569,6 +574,81 @@ def _load_chunk_seasons(source_path: str) -> Dict[int, str]:
     return chunk_season
 
 
+class ScoreInputError(RuntimeError):
+    """A per-clip score input exists on disk but cannot be read."""
+
+
+class GoldViewError(RuntimeError):
+    """One or more Gold views could not be rebuilt; `results` holds the row count
+    of every view that was (failed ones are -1)."""
+
+    def __init__(self, message: str, results: Dict[str, int]):
+        super().__init__(message)
+        self.results = results
+
+
+def rank_normalize(values: List[float]) -> List[float]:
+    """Rank-normalise `values` to [0, 1]. Equal values share the mean of the ranks
+    they span, so the result does not depend on the order of the input."""
+    n = len(values)
+    out = [0.0] * n
+    if n < 2:
+        return out
+    order = sorted(range(n), key=values.__getitem__)
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and values[order[j + 1]] == values[order[i]]:
+            j += 1
+        shared = (i + j) / 2.0 / (n - 1)
+        for k in range(i, j + 1):
+            out[order[k]] = shared
+        i = j + 1
+    return out
+
+
+def _shard_paths(directory: str) -> List[str]:
+    """file:// URIs of the parquet files in `directory`; empty when it is absent."""
+    if not os.path.isdir(directory):
+        return []
+    return [f"file://{os.path.join(directory, f)}"
+            for f in sorted(os.listdir(directory)) if f.endswith(".parquet")]
+
+
+def _read_score_column(spark, paths: List[str], column: str, what: str,
+                       optional_column: bool = False) -> Dict[str, float]:
+    """{clip_id: value} of `column` over per-clip score files, NULLs left out.
+
+    No files means the signal was never produced: the result is empty and the
+    axis is skipped. A file that exists but cannot be read, or lacks `column`,
+    raises ScoreInputError, because scoring on without it would silently build
+    Gold from a different clip population. With `optional_column`, a file
+    without the column is skipped instead (shards from an older runner).
+    Files are read one at a time so shards with different schemas can coexist.
+    """
+    out: Dict[str, float] = {}
+    for path in paths:
+        try:
+            df = spark.read.parquet(path)
+            if column not in df.columns:
+                if optional_column:
+                    print(f"  [WARN] {what}: {path} has no `{column}` column; skipped")
+                    continue
+                raise ScoreInputError(f"{what}: {path} has no `{column}` column")
+            rows = df.select("clip_id", column).collect()
+        except ScoreInputError:
+            raise
+        except Exception as e:
+            raise ScoreInputError(
+                f"{what}: cannot read {path} ({type(e).__name__}: {e}). "
+                f"Repair or remove the file and score again."
+            ) from e
+        for r in rows:
+            if r["clip_id"] is not None and r[column] is not None:
+                out[r["clip_id"]] = float(r[column])
+    return out
+
+
 def _load_perception_scores(spark, source_path: str) -> Dict[str, float]:
     """Load per-clip perception scores written by the perception scorer
     (BEVFusion runner, or the legacy camera_perception_scorer).
@@ -576,28 +656,16 @@ def _load_perception_scores(spark, source_path: str) -> Dict[str, float]:
     Each shard writes `<source>/.perception/*.parquet` with columns
     (clip_id, perception_score, ...). Reads them via Spark and merges into a
     `{clip_id: perception_score}` dict. Returns empty dict if none exist
-    (perception dimension is then dropped by compute_scene_score).
+    (perception dimension is then dropped by compute_scene_score); raises
+    ScoreInputError if a shard exists but cannot be read.
 
     Uses Spark rather than pyarrow on purpose: the spark-submit driver Python
     does not bundle pyarrow, so a pyarrow import here silently failed and the
     perception dimension was never applied.
     """
-    perc_dir = os.path.join(source_path, ".perception")
-    out: Dict[str, float] = {}
-    if not os.path.isdir(perc_dir):
-        return out
-    paths = [f"file://{os.path.join(perc_dir, f)}"
-             for f in sorted(os.listdir(perc_dir)) if f.endswith(".parquet")]
-    if not paths:
-        return out
-    try:
-        df = spark.read.parquet(*paths).select("clip_id", "perception_score")
-        for r in df.collect():
-            if r["perception_score"] is not None:
-                out[r["clip_id"]] = float(r["perception_score"])
-    except Exception as e:
-        log.warning("Failed to load perception scores: %s", e)
-    return out
+    return _read_score_column(
+        spark, _shard_paths(os.path.join(source_path, ".perception")),
+        "perception_score", "perception scores")
 
 
 def _load_low_conf_scores(spark, source_path: str) -> Dict[str, float]:
@@ -608,23 +676,13 @@ def _load_low_conf_scores(spark, source_path: str) -> Dict[str, float]:
     Pairs with `_load_camera_low_conf_scores` (the camera-only axis) — the scorer
     emits BOTH difficulties so Gold serves both lidar-fused and camera-only
     consumers (see cosmos_augmentation/FINDINGS.md).
+
+    Shards of the legacy camera scorer have no `mean_max_conf` and are skipped.
     """
-    out: Dict[str, float] = {}
-    perc_dir = os.path.join(source_path, ".perception")
-    if not os.path.isdir(perc_dir):
-        return out
-    paths = [f"file://{os.path.join(perc_dir, f)}"
-             for f in sorted(os.listdir(perc_dir)) if f.endswith(".parquet")]
-    if not paths:
-        return out
-    try:
-        df = spark.read.parquet(*paths).select("clip_id", "mean_max_conf")
-        for r in df.collect():
-            if r["mean_max_conf"] is not None:
-                out[r["clip_id"]] = float(max(0.0, min(1.0, 1.0 - r["mean_max_conf"])))
-    except Exception as e:
-        log.warning("Failed to load low_conf scores: %s", e)
-    return out
+    conf = _read_score_column(
+        spark, _shard_paths(os.path.join(source_path, ".perception")),
+        "mean_max_conf", "lidar low-confidence scores", optional_column=True)
+    return {c: max(0.0, min(1.0, 1.0 - v)) for c, v in conf.items()}
 
 
 def _load_camera_low_conf_scores(spark, source_path: str) -> Dict[str, float]:
@@ -633,18 +691,10 @@ def _load_camera_low_conf_scores(spark, source_path: str) -> Dict[str, float]:
     to scenes with agents present). Feeds the `difficulty_camera` axis — matches
     the consumer's camera-only final product, which the lidar-fused signal is
     blind to (lidar masks camera degradation). Empty dict if absent."""
-    out: Dict[str, float] = {}
     cam_gated = os.path.join(source_path, ".camera_perception", "camera_gated.parquet")
-    if not os.path.isfile(cam_gated):
-        return out
-    try:
-        df = spark.read.parquet(f"file://{cam_gated}").select("clip_id", "low_conf")
-        for r in df.collect():
-            if r["low_conf"] is not None:
-                out[r["clip_id"]] = float(max(0.0, min(1.0, r["low_conf"])))
-    except Exception as e:
-        log.warning("Failed to load camera_gated scores: %s", e)
-    return out
+    paths = [f"file://{cam_gated}"] if os.path.isfile(cam_gated) else []
+    low = _read_score_column(spark, paths, "low_conf", "camera low-confidence scores")
+    return {c: max(0.0, min(1.0, v)) for c, v in low.items()}
 
 
 def _load_planning_scores(spark, source_path: str) -> Dict[str, float]:
@@ -655,22 +705,9 @@ def _load_planning_scores(spark, source_path: str) -> Dict[str, float]:
     run — the `planning` dimension is then dropped by compute_scene_score, so
     the module is fully detachable.
     """
-    plan_dir = os.path.join(source_path, ".planning")
-    out: Dict[str, float] = {}
-    if not os.path.isdir(plan_dir):
-        return out
-    paths = [f"file://{os.path.join(plan_dir, f)}"
-             for f in sorted(os.listdir(plan_dir)) if f.endswith(".parquet")]
-    if not paths:
-        return out
-    try:
-        df = spark.read.parquet(*paths).select("clip_id", "planning_score")
-        for r in df.collect():
-            if r["planning_score"] is not None:
-                out[r["clip_id"]] = float(r["planning_score"])
-    except Exception as e:
-        log.warning("Failed to load planning scores: %s", e)
-    return out
+    return _read_score_column(
+        spark, _shard_paths(os.path.join(source_path, ".planning")),
+        "planning_score", "planning scores")
 
 
 def _load_conflict_scores(spark, source_path: str) -> Dict[str, float]:
@@ -680,22 +717,49 @@ def _load_conflict_scores(spark, source_path: str) -> Dict[str, float]:
     Empty dict if the conflict runner hasn't run — the `conflict` dimension is
     then dropped by compute_scene_score, so the sub-score is fully detachable.
     """
-    cdir = os.path.join(source_path, ".conflict")
-    out: Dict[str, float] = {}
-    if not os.path.isdir(cdir):
-        return out
-    paths = [f"file://{os.path.join(cdir, f)}"
-             for f in sorted(os.listdir(cdir)) if f.endswith(".parquet")]
-    if not paths:
-        return out
-    try:
-        df = spark.read.parquet(*paths).select("clip_id", "conflict_score")
-        for r in df.collect():
-            if r["conflict_score"] is not None:
-                out[r["clip_id"]] = float(r["conflict_score"])
-    except Exception as e:
-        log.warning("Failed to load conflict scores: %s", e)
-    return out
+    return _read_score_column(
+        spark, _shard_paths(os.path.join(source_path, ".conflict")),
+        "conflict_score", "conflict scores")
+
+
+def _load_sky_values(spark, source_path: str) -> Dict[str, float]:
+    """Measured sky value per clip (`<source>/.sky/*.parquet`, written by
+    sky_brightness_runner.py). Clips whose video could not be read have a NULL
+    value and are left out. Empty dict if the runner hasn't run — darkness then
+    comes from the sun's position for the clip's country, month and hour."""
+    return _read_score_column(
+        spark, _shard_paths(os.path.join(source_path, ".sky")),
+        "sky_value", "sky brightness")
+
+
+def _is_not_found(exc: Exception) -> bool:
+    """True when an AnalysisException says the table, view or namespace is absent."""
+    get = getattr(exc, "getErrorClass", None)
+    error_class = (get() if callable(get) else None) or ""
+    return error_class in ("TABLE_OR_VIEW_NOT_FOUND", "SCHEMA_NOT_FOUND") or any(
+        marker in str(exc) for marker in
+        ("TABLE_OR_VIEW_NOT_FOUND", "SCHEMA_NOT_FOUND", "NoSuchNamespace",
+         "NoSuchTable", "NoSuchView"))
+
+
+_UUID_IN_PATH = r"/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\."
+_UUID_PREFIX = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def _index_clip_files(directory: str, suffix: str) -> Dict[str, List[str]]:
+    """{clip_id: paths} of the files under `directory` that start with a clip UUID
+    and end with `suffix`, from one walk of the tree."""
+    index: Dict[str, List[str]] = {}
+    if not os.path.isdir(directory):
+        return index
+    for dirpath, _dirs, files in os.walk(directory):
+        for name in files:
+            m = _UUID_PREFIX.match(name)
+            if m and name.endswith(suffix):
+                index.setdefault(m.group(0), []).append(os.path.join(dirpath, name))
+    for paths in index.values():
+        paths.sort()
+    return index
 
 
 class EdgeCaseScorer:
@@ -720,6 +784,87 @@ class EdgeCaseScorer:
     def _gold(self, t: str) -> str:
         return f"{self.cat}.{self.ns_g}.{t}"
 
+    # -- sources ---------------------------------------------------------
+
+    def _layer_table(self, name: str, required: bool = True) -> Optional[DataFrame]:
+        """Silver `name`: the quality-filtered object Gold is selected from.
+
+        Bronze is read instead only when the Silver object does not exist AND
+        NVIDIA_GOLD_ALLOW_BRONZE is set. Any other failure (a catalog timeout,
+        a permission error) is raised: falling back to Bronze on it would score
+        clips that Silver had excluded.
+        """
+        try:
+            return self.spark.table(self._silver(name))
+        except AnalysisException as e:
+            if not _is_not_found(e):
+                raise
+            missing = e
+        if self.config.nvidia.gold_allow_bronze:
+            try:
+                table = self.spark.table(self._bronze(name))
+            except AnalysisException as e:
+                if not _is_not_found(e):
+                    raise
+                table = None
+            if table is not None:
+                print(f"  [WARN] {self._silver(name)} not found; reading UNFILTERED "
+                      f"{self._bronze(name)} (NVIDIA_GOLD_ALLOW_BRONZE is set)")
+                return table
+        if not required:
+            return None
+        raise RuntimeError(
+            f"{self._silver(name)} not found. Gold is selected from Silver: run the "
+            f"Silver stage first (python -m nvidia_ingestion.pipeline --silver), or "
+            f"set NVIDIA_GOLD_ALLOW_BRONZE=1 to score unfiltered Bronze."
+        ) from missing
+
+    def _ego_table(self) -> DataFrame:
+        """aux_egomotion with a clip_id column. The zero-copy source has none (the
+        clip is encoded in the file name), so it is derived from the file path."""
+        ego_tbl = self.spark.table(self._bronze("aux_egomotion"))
+        if "clip_id" not in ego_tbl.columns:
+            ego_tbl = ego_tbl.withColumn(
+                "clip_id", F.regexp_extract(F.input_file_name(), _UUID_IN_PATH, 1)
+            ).filter(F.col("clip_id") != "")
+        return ego_tbl
+
+    def _bulk_ego_scores(self) -> Dict[str, float]:
+        """Per-clip ego-dynamics score from one aggregation over aux_egomotion
+        (a single pass over ~101M rows instead of per-clip reads). Diagnostic
+        only: it does not drive the composite, so a failure here is logged."""
+        ego_scores: Dict[str, float] = {}
+        try:
+            ego_tbl = self._ego_table()
+            if {"ax", "ay", "az", "curvature", "clip_id"} <= set(ego_tbl.columns):
+                print("  Computing bulk ego_dynamics aggregates...")
+                t_ego = time.time()
+                accel_mag = F.sqrt(
+                    F.col("ax") * F.col("ax")
+                    + F.col("ay") * F.col("ay")
+                    + F.col("az") * F.col("az")
+                )
+                ego_agg = (
+                    ego_tbl
+                    .groupBy("clip_id")
+                    .agg(
+                        F.stddev(accel_mag).alias("accel_std"),
+                        F.stddev(F.col("curvature")).alias("curv_std"),
+                    )
+                    .collect()
+                )
+                for r in ego_agg:
+                    a = r["accel_std"] or 0.0
+                    c = r["curv_std"] or 0.0
+                    accel_s = min(1.0, float(a) / 3.0)
+                    angular_s = min(1.0, float(c) / 0.1)
+                    ego_scores[r["clip_id"]] = 0.6 * accel_s + 0.4 * angular_s
+                print(f"  Ego aggregates for {len(ego_scores):,} clips "
+                      f"in {time.time() - t_ego:.1f}s")
+        except Exception as e:
+            log.warning("Bulk ego aggregation skipped: %s", e)
+        return ego_scores
+
     def score_all_clips(self, limit: int = 0) -> DataFrame:
         """Score all clips using the composite approach.
 
@@ -737,10 +882,11 @@ class EdgeCaseScorer:
 
     def _score_metadata_bulk(self, limit: int, ts: str) -> DataFrame:
         """Efficient bulk scoring using Spark SQL on metadata tables."""
-        print(f"[GOLD SCORER] Bulk metadata scoring via Spark")
+        print("[GOLD SCORER] Bulk metadata scoring via Spark")
+        source = self.config.nvidia.source_path
 
         # Load chunk -> season mapping
-        chunk_seasons = _load_chunk_seasons(self.config.nvidia.source_path)
+        chunk_seasons = _load_chunk_seasons(source)
 
         # Canonical schema: Clip is the canonical clip metadata; aux_*
         # tables hold Nvidia-specific fields not in the canonical schema
@@ -748,10 +894,7 @@ class EdgeCaseScorer:
         # `chunk` is no longer in canonical Clip — read it from aux_data_collection
         # join through `selected_chunks.csv` (same chunk for all clips in a chunk
         # dir → use clip_id↔chunk via a lookup we'll do downstream).
-        try:
-            clips = self.spark.table(self._silver("Clip")).alias("ci")
-        except Exception:
-            clips = self.spark.table(self._bronze("Clip")).alias("ci")
+        clips = self._layer_table("Clip").alias("ci")
         data_coll = self.spark.table(self._bronze("aux_data_collection")).alias("dc")
         sensors = self.spark.table(self._bronze("aux_sensor_presence")).alias("sp")
         # Inject chunk by parsing it back from session_id ('session_chunk_NNNN')
@@ -779,90 +922,46 @@ class EdgeCaseScorer:
         radar_cols = [c for c in sensors.columns
                       if c.startswith("radar_") and c != "radar_config"]
 
-        # Bulk-aggregate per-clip ego dynamics from the aux_egomotion table
-        # (single pass over ~101M rows instead of per-clip reads). aux_egomotion
-        # is a zero-copy re-registration of the original egomotion source — has
-        # ax/ay/az/curvature columns that canonical EgoMotion dropped. clip_id
-        # is missing from the source (filename-encoded), so derive it via
-        # input_file_name() before grouping.
-        ego_scores: dict = {}
-        try:
-            ego_tbl = self.spark.table(self._bronze("aux_egomotion"))
-            UUID_RE = (
-                r"/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\."
-            )
-            if "clip_id" not in ego_tbl.columns:
-                ego_tbl = ego_tbl.withColumn(
-                    "clip_id", F.regexp_extract(F.input_file_name(), UUID_RE, 1)
-                ).filter(F.col("clip_id") != "")
-            ego_cols = set(ego_tbl.columns)
-            if {"ax", "ay", "az", "curvature", "clip_id"} <= ego_cols:
-                print(f"  Computing bulk ego_dynamics aggregates...")
-                t_ego = time.time()
-                accel_mag = F.sqrt(
-                    F.col("ax") * F.col("ax")
-                    + F.col("ay") * F.col("ay")
-                    + F.col("az") * F.col("az")
-                )
-                ego_agg = (
-                    ego_tbl
-                    .groupBy("clip_id")
-                    .agg(
-                        F.stddev(accel_mag).alias("accel_std"),
-                        F.stddev(F.col("curvature")).alias("curv_std"),
-                    )
-                    .collect()
-                )
-                for r in ego_agg:
-                    a = r["accel_std"] or 0.0
-                    c = r["curv_std"] or 0.0
-                    accel_s = min(1.0, float(a) / 3.0)
-                    angular_s = min(1.0, float(c) / 0.1)
-                    ego_scores[r["clip_id"]] = 0.6 * accel_s + 0.4 * angular_s
-                print(f"  Ego aggregates for {len(ego_scores):,} clips "
-                      f"in {time.time() - t_ego:.1f}s")
-        except Exception as e:
-            log.warning("Bulk ego aggregation skipped: %s", e)
+        ego_scores = self._bulk_ego_scores()
 
         # Load externally-computed perception scores if the YOLO-based camera
         # scorer has already run. Each shard writes a parquet with per-clip
-        # `perception_score` under <source>/.perception/.
-        perception_scores: dict = _load_perception_scores(
-            self.spark, self.config.nvidia.source_path
-        )
+        # `perception_score` under <source>/.perception/. A signal whose files
+        # are absent is skipped; one whose files cannot be read stops the run.
+        perception_scores = _load_perception_scores(self.spark, source)
         if perception_scores:
             print(f"  Loaded perception scores for {len(perception_scores):,} clips")
         else:
             print("  No perception scores found; scoring will skip that dimension")
 
-        planning_scores: dict = _load_planning_scores(
-            self.spark, self.config.nvidia.source_path
-        )
+        planning_scores = _load_planning_scores(self.spark, source)
         if planning_scores:
             print(f"  Loaded planning scores for {len(planning_scores):,} clips")
         else:
             print("  No planning scores found; scoring will skip that dimension")
 
-        conflict_scores: dict = _load_conflict_scores(
-            self.spark, self.config.nvidia.source_path
-        )
+        conflict_scores = _load_conflict_scores(self.spark, source)
         if conflict_scores:
             print(f"  Loaded conflict scores for {len(conflict_scores):,} clips")
         else:
             print("  No conflict scores found; scoring will skip that dimension")
 
-        low_conf_scores: dict = _load_low_conf_scores(
-            self.spark, self.config.nvidia.source_path
-        )
+        low_conf_scores = _load_low_conf_scores(self.spark, source)
         if low_conf_scores:
             print(f"  Loaded LIDAR-fused low-conf scores for "
                   f"{len(low_conf_scores):,} clips")
-        camera_low_conf_scores: dict = _load_camera_low_conf_scores(
-            self.spark, self.config.nvidia.source_path
-        )
+        camera_low_conf_scores = _load_camera_low_conf_scores(self.spark, source)
         if camera_low_conf_scores:
             print(f"  Loaded CAMERA-only low-conf scores for "
                   f"{len(camera_low_conf_scores):,} clips")
+
+        sky_values = _load_sky_values(self.spark, source)
+        if sky_values:
+            print(f"  Loaded measured sky brightness for {len(sky_values):,} clips")
+        else:
+            print("  No sky brightness measurements found; darkness is estimated from "
+                  "the sun's position (run nvidia_ingestion.sky_brightness_runner "
+                  "to measure it from the footage)")
 
         # First pass: compute per-clip axes (behavioral=conflict, perceptual=raw).
         recs = []
@@ -871,10 +970,12 @@ class EdgeCaseScorer:
             d = row.asDict()
             clip_id = d["clip_id"]
             chunk = d.get("chunk") or 0
-            hour = d["hour_of_day"] if d.get("hour_of_day") is not None else 12
+            hour = d.get("hour_of_day")
+            month = d.get("month")
             country = d.get("country") or "Unknown"
-            season = chunk_seasons.get(chunk, "summer")
+            season = chunk_seasons.get(chunk) or season_of(month) or "unknown"
             sensor_flags = {rc: bool(d.get(rc)) for rc in radar_cols}
+            sky = sky_values.get(clip_id)
 
             _, sub = compute_scene_score(
                 hour, season, country, sensor_flags,
@@ -885,10 +986,12 @@ class EdgeCaseScorer:
                 conflict_score=conflict_scores.get(clip_id),
                 low_conf_score=low_conf_scores.get(clip_id),
                 camera_low_conf_score=camera_low_conf_scores.get(clip_id),
+                month=month, sky_value=sky,
             )
             recs.append({
-                "clip_id": clip_id, "hour": hour, "season": season,
+                "clip_id": clip_id, "hour": hour, "month": month, "season": season,
                 "country": country, "chunk": chunk, "sub": sub,
+                "darkness": clip_darkness(hour, month, country, sky)[1],
                 "behavioral": sub["behavioral_axis"],
                 "perceptual_lidar_raw": sub["perceptual_lidar_raw"],
                 "perceptual_camera_raw": sub["perceptual_camera_raw"],
@@ -905,16 +1008,21 @@ class EdgeCaseScorer:
         # noisy-OR into a veto and crowds out validated daytime behavioral cases.
         # Rank-normalize BOTH perceptual axes (lidar-fused + camera-only) over the
         # covered population, independently, so each is on the same [0,1] scale as
-        # the (already rank-normed) conflict axis.
+        # the (already rank-normed) conflict axis. Clips with the same raw value
+        # share one rank: Gold membership must not depend on row order.
         cov = [r for r in recs if r["covered"]]
-        denom = max(1, len(cov) - 1)
         for axis in ("perceptual_lidar", "perceptual_camera"):
-            order = sorted(range(len(cov)), key=lambda k: cov[k][axis + "_raw"])
-            for rnk, k in enumerate(order):
-                cov[k][axis] = rnk / denom
+            ranks = rank_normalize([r[axis + "_raw"] for r in cov])
+            for r, rank in zip(cov, ranks):
+                r[axis] = rank
         for r in recs:                                   # non-covered (excluded from Gold)
             r.setdefault("perceptual_lidar", r["perceptual_lidar_raw"])
             r.setdefault("perceptual_camera", r["perceptual_camera_raw"])
+        by_source: Dict[str, int] = {}
+        for r in cov:
+            by_source[r["darkness"]["source"]] = by_source.get(r["darkness"]["source"], 0) + 1
+        print("  Darkness source for the sensor-covered clips: "
+              + (", ".join(f"{k}={v:,}" for k, v in sorted(by_source.items())) or "none"))
 
         # Second pass: emit BOTH difficulties = noisy-OR union (behavioral ∪ perceptual).
         scores = []
@@ -923,12 +1031,17 @@ class EdgeCaseScorer:
             diff_camera = 1.0 - (1.0 - r["behavioral"]) * (1.0 - r["perceptual_camera"])
             r["sub"]["perceptual_lidar_axis"] = round(r["perceptual_lidar"], 4)
             r["sub"]["perceptual_camera_axis"] = round(r["perceptual_camera"], 4)
+            dark = r["darkness"]
             detail = json.dumps({
                 "method": "noisy-or-union(behavioral=conflict, perceptual=darkness/low_conf); dual lidar+camera",
                 "sub_scores": {k: (round(v, 4) if v is not None else None)
                                for k, v in r["sub"].items()},
-                "hour": r["hour"], "season": r["season"],
+                "hour": r["hour"], "month": r["month"], "season": r["season"],
                 "country": r["country"], "chunk": r["chunk"],
+                "darkness_source": dark["source"],
+                "sun_elevation": (round(dark["sun_elevation"], 2)
+                                  if dark["sun_elevation"] is not None else None),
+                "sky_value": dark["sky_value"],
             })
             scores.append(Row(
                 clip_id=r["clip_id"],
@@ -945,25 +1058,38 @@ class EdgeCaseScorer:
 
         elapsed = time.time() - t0
         print(f"  Scored {total:,} clips in {elapsed:.1f}s "
-              f"({total/elapsed:.0f} clips/s)")
+              f"({total/max(elapsed, 1e-9):.0f} clips/s)")
 
         return self.spark.createDataFrame(scores, SCORE_SCHEMA)
 
     def _score_per_clip(self, limit: int, ts: str) -> DataFrame:
-        """Per-clip scoring for GPU backends."""
+        """Per-clip scoring for GPU backends.
+
+        Only clips with Camera or Lidar rows are scored: a per-clip backend
+        reads sensor files, and catalog-only clips (in the index, not on disk)
+        have none. Everything scored here is therefore `sensor_covered`.
+        """
         print(f"[GOLD SCORER] Per-clip scoring with {self.backend.name()}")
 
         # Load chunk -> season mapping for scene score
-        chunk_seasons = _load_chunk_seasons(self.config.nvidia.source_path)
         source = self.config.nvidia.source_path
+        chunk_seasons = _load_chunk_seasons(source)
 
         # Get clip metadata (canonical Clip + aux tables for Nvidia-specific fields)
-        try:
-            clip_base = self.spark.table(self._silver("Clip"))
-        except Exception:
-            clip_base = self.spark.table(self._bronze("Clip"))
+        clip_base = self._layer_table("Clip")
+        sensor_ids = None
+        for name in ("Camera", "Lidar"):
+            table = self._layer_table(name, required=False)
+            if table is not None:
+                ids = table.select("clip_id")
+                sensor_ids = ids if sensor_ids is None else sensor_ids.union(ids)
+        if sensor_ids is None:
+            raise RuntimeError(
+                f"neither {self._silver('Camera')} nor {self._silver('Lidar')} exists; "
+                f"a per-clip backend needs clips with sensor data on disk")
         clips_df = (
             clip_base
+            .join(sensor_ids.distinct(), "clip_id", "left_semi")
             .withColumn(
                 "chunk",
                 F.regexp_extract(F.col("session_id"), r"session_chunk_(\d+)", 1).cast("int"),
@@ -975,10 +1101,24 @@ class EdgeCaseScorer:
         if limit > 0:
             clips_df = clips_df.limit(limit)
         clip_rows = clips_df.collect()
-        print(f"  Scoring {len(clip_rows):,} clips")
+        print(f"  Scoring {len(clip_rows):,} clips with sensor data")
 
         radar_cols = [c for c in clips_df.columns
                       if c.startswith("radar_") and c != "radar_config"]
+
+        # One pass each instead of a table scan or a recursive glob per clip.
+        ego_scores = self._bulk_ego_scores()
+        sky_values = _load_sky_values(self.spark, source)
+        lidar_files = _index_clip_files(
+            os.path.join(source, "lidar", "lidar_top_360fov"), "parquet")
+        ego_files = _index_clip_files(
+            os.path.join(source, "labels", "egomotion"), "parquet")
+        camera_files: Dict[str, Dict[str, List[str]]] = {}
+        cam_base = os.path.join(source, "camera")
+        if os.path.isdir(cam_base):
+            for cam_sensor in sorted(os.listdir(cam_base)):
+                camera_files[cam_sensor] = _index_clip_files(
+                    os.path.join(cam_base, cam_sensor), ".mp4")
 
         scores = []
         t0 = time.time()
@@ -986,54 +1126,38 @@ class EdgeCaseScorer:
             d = row.asDict()
             clip_id = d["clip_id"]
             chunk = d.get("chunk") or 0
-            hour = d["hour_of_day"] if d.get("hour_of_day") is not None else 12
+            hour = d.get("hour_of_day")
+            month = d.get("month")
             country = d.get("country") or "Unknown"
-            season = chunk_seasons.get(chunk, "summer")
+            season = chunk_seasons.get(chunk) or season_of(month) or "unknown"
             sensor_flags = {rc: bool(d.get(rc)) for rc in radar_cols}
+            lidar_paths = lidar_files.get(clip_id, [])
 
-            # Find lidar files
-            lidar_dir = os.path.join(source, "lidar", "lidar_top_360fov")
-            lidar_paths = []
-            if os.path.isdir(lidar_dir):
-                import glob as globmod
-                lidar_paths = globmod.glob(
-                    os.path.join(lidar_dir, "**", f"{clip_id}*parquet"),
-                    recursive=True)
-
-            # Get ego trajectory from aux_egomotion (clip_id derived from filename)
+            # Ego trajectory from the clip's own egomotion file
             ego_traj = []
-            try:
-                UUID_RE = (
-                    r"/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\."
-                )
-                ego_rows = (
-                    self.spark.table(self._bronze("aux_egomotion"))
-                    .withColumn("clip_id", F.regexp_extract(F.input_file_name(), UUID_RE, 1))
-                    .filter(F.col("clip_id") == clip_id)
-                    .select("timestamp", "x", "y", "z", "qw", "qx", "qy", "qz")
-                    .collect()
-                )
-                ego_traj = [r.asDict() for r in ego_rows]
-            except Exception:
-                pass
+            for path in ego_files.get(clip_id, []):
+                try:
+                    ego_rows = (
+                        self.spark.read.parquet(f"file://{path}")
+                        .select("timestamp", "x", "y", "z", "qw", "qx", "qy", "qz")
+                        .collect()
+                    )
+                    ego_traj.extend(r.asDict() for r in ego_rows)
+                except Exception as e:
+                    log.warning("Ego trajectory unreadable for %s: %s", clip_id, e)
 
             # Scene complexity score
             scene_score, scene_sub = compute_scene_score(
-                hour, season, country, sensor_flags, ego_traj)
+                hour, season, country, sensor_flags, ego_traj,
+                ego_score=ego_scores.get(clip_id),
+                month=month, sky_value=sky_values.get(clip_id))
 
             # Perception score from model
             try:
-                camera_paths = {}
-                cam_base = os.path.join(source, "camera")
-                if os.path.isdir(cam_base):
-                    import glob as globmod
-                    for cam_sensor in os.listdir(cam_base):
-                        mp4s = globmod.glob(os.path.join(
-                            cam_base, cam_sensor, "**", f"{clip_id}*.mp4"),
-                            recursive=True)
-                        if mp4s:
-                            camera_paths[cam_sensor] = mp4s
-
+                camera_paths = {
+                    cam_sensor: index[clip_id]
+                    for cam_sensor, index in camera_files.items() if clip_id in index
+                }
                 percep_score, percep_detail = self.backend.score_clip(
                     clip_id, lidar_paths, ego_traj, camera_paths)
             except Exception as e:
@@ -1064,7 +1188,7 @@ class EdgeCaseScorer:
                 backend=self.backend.name(),
                 detail=detail,
                 scored_at=ts,
-                sensor_covered=True,   # GPU backends run on on-disk sensor data
+                sensor_covered=True,   # the loop only covers clips with sensor rows
             ))
 
             if (i + 1) % 100 == 0 or (i + 1) == len(clip_rows):
@@ -1144,9 +1268,11 @@ class EdgeCaseScorer:
         )
         print(f"  Gold clips ({gold_axis}): {n_gold:,} (of {n_covered:,} sensor-covered)")
 
-        # Create Gold views for each Silver/Bronze table+view.
+        # Create Gold views for each Silver table+view.
         # Silver sensor objects are Iceberg VIEWs, so SHOW TABLES misses them;
-        # union SHOW TABLES with SHOW VIEWS.
+        # union SHOW TABLES with SHOW VIEWS. Only "this namespace does not exist"
+        # and "this catalog has no views" count as an empty answer: any other
+        # error is raised, so a catalog hiccup cannot redirect Gold to Bronze.
         def _list_all(ns: str) -> List[str]:
             names: set[str] = set()
             try:
@@ -1154,24 +1280,37 @@ class EdgeCaseScorer:
                     r[1] for r in
                     self.spark.sql(f"SHOW TABLES IN {self.cat}.{ns}").collect()
                 )
-            except Exception:
-                pass
+            except AnalysisException as e:
+                if not _is_not_found(e):
+                    raise
+                return []
             try:
+                # (namespace, viewName, isTemporary): SHOW VIEWS also returns the
+                # session's temporary views, which are not objects of this namespace
                 names.update(
                     r[1] for r in
                     self.spark.sql(f"SHOW VIEWS IN {self.cat}.{ns}").collect()
+                    if not (len(r) > 2 and r[2])
                 )
-            except Exception:
-                pass
+            except AnalysisException as e:
+                log.info("SHOW VIEWS IN %s.%s not available: %s", self.cat, ns, e)
             return sorted(names)
 
         results = {}
         source_tables = _list_all(self.ns_s)
         source_ns = self.ns_s
         if not source_tables:
+            if not self.config.nvidia.gold_allow_bronze:
+                raise RuntimeError(
+                    f"no tables or views in {self.cat}.{self.ns_s}. Gold views are "
+                    f"built over Silver: run the Silver stage first, or set "
+                    f"NVIDIA_GOLD_ALLOW_BRONZE=1 to build them over unfiltered Bronze.")
+            print(f"  [WARN] {self.cat}.{self.ns_s} is empty; building Gold views over "
+                  f"UNFILTERED {self.cat}.{self.ns_b} (NVIDIA_GOLD_ALLOW_BRONZE is set)")
             source_tables = _list_all(self.ns_b)
             source_ns = self.ns_b
 
+        failed: Dict[str, str] = {}
         for tbl in source_tables:
             # Skip report tables and Silver helper views (e.g. `_failed_clips`),
             # which are internal and shouldn't get a Gold mirror.
@@ -1205,6 +1344,19 @@ class EdgeCaseScorer:
             except Exception as e:
                 print(f"  [ERROR] {tbl}: {e}")
                 results[tbl] = -1
+                failed[tbl] = f"{type(e).__name__}: {e}"
+
+        if failed:
+            # A view that was not rebuilt still filters the NEW clip_scores with the
+            # PREVIOUS run's threshold, so the Gold views no longer describe one
+            # clip set. Report it as a failure instead of a successful run.
+            raise GoldViewError(
+                f"{len(failed)} of {len(results)} Gold views were not rebuilt and may "
+                f"still carry the previous threshold: "
+                + "; ".join(f"{t} ({m[:200]})" for t, m in sorted(failed.items()))
+                + ". Run Gold scoring again.",
+                results,
+            )
 
         return results
 
@@ -1277,7 +1429,7 @@ def run_gold_scoring(
             deviation = "n/a" if stats["std"] is None else f"{stats['std']:.4f}"
             print(f"  Score range:   [{stats['min']:.4f}, {stats['max']:.4f}]")
             print(f"  Score mean:    {stats['mean']:.4f} (std: {deviation})")
-        print(f"  Top {top_pct}%:     {sum(1 for v in gold_results.values() if v > 0)} Gold views")
+        print(f"  Top {top_pct}%:     {sum(1 for v in gold_results.values() if v >= 0)} Gold views")
 
         return scores_df, gold_results
 

@@ -38,7 +38,7 @@ from nvidia_ingestion.benchmark import BenchmarkTracker
 
 from .config import CosmosPipelineConfig, CosmosConfig, build_spark_session, create_namespace
 from .extract import ClipRecord, extract_clips
-from .generate import CosmosClient, generate_variations, GeneratedVideo
+from .generate import CosmosClient, generate_variations
 from .ingest_results import CosmosResultIngester
 
 
@@ -107,13 +107,13 @@ def cmd_generate(cfg: CosmosPipelineConfig, tracker: BenchmarkTracker, dry_run: 
     total_start = time.time()
 
     # Phase 1: Extract clips from Gold
-    print("\n[PHASE 1/3] Extract clips from Gold")
+    print("\n[PHASE 1/2] Extract clips from Gold")
     print("-" * 50)
     t = time.time()
     spark = build_spark_session(cfg)
     create_namespace(spark, cfg)
     clips = extract_clips(spark, cfg)
-    tracker.begin("extract_clips", "sensor_fusion_clip")
+    tracker.begin("extract_clips", "Clip")
     tracker.end(rows_out=len(clips))
     print(f"  Extracted {len(clips)} clips in {time.time()-t:.2f}s")
 
@@ -131,7 +131,7 @@ def cmd_generate(cfg: CosmosPipelineConfig, tracker: BenchmarkTracker, dry_run: 
         return
 
     # Phase 2: Generate variations via Cosmos
-    print("\n[PHASE 2/3] Generate variations via Cosmos NIM")
+    print("\n[PHASE 2/2] Generate variations via Cosmos, storing each clip's as it finishes")
     print("-" * 50)
     t = time.time()
     client = CosmosClient(cfg.cosmos)
@@ -145,12 +145,19 @@ def cmd_generate(cfg: CosmosPipelineConfig, tracker: BenchmarkTracker, dry_run: 
         spark.stop()
         sys.exit(1)
 
-    all_videos: list[GeneratedVideo] = []
+    # Each clip's videos are uploaded and committed as soon as they exist. Holding
+    # them all until the end kept hours of generation in process memory, where one
+    # bad response or one failed upload lost every video of the run.
+    ingester = CosmosResultIngester(spark, cfg)
+    n_videos = n_meta = n_lineage = n_failed = 0
+    not_stored: list[str] = []
+    gen_s = store_s = 0.0
     for i, clip in enumerate(clips):
         print(f"\n  [{i+1}/{len(clips)}] Clip {clip.clip_id[:12]}...")
         # For text2world, no input video is needed.
         # For transfer/video2world, input_video_b64 would come from
         # camera frame assembly — left as None here (falls back to text2world).
+        t = time.time()
         videos = generate_variations(
             client,
             clip,
@@ -158,32 +165,44 @@ def cmd_generate(cfg: CosmosPipelineConfig, tracker: BenchmarkTracker, dry_run: 
             variations=cfg.cosmos.variations,
             seed=cfg.cosmos.seed,
         )
-        all_videos.extend(videos)
+        gen_s += time.time() - t
+        n_videos += len(videos)
+        n_failed += len(cfg.cosmos.variations) - len(videos)
+        if not videos:
+            continue
+        t = time.time()
+        try:
+            n_meta += ingester.write_metadata(videos)
+            n_lineage += ingester.write_lineage(videos)
+        except Exception as exc:
+            # this clip's videos are lost; the clips already stored and the ones to come are not
+            not_stored.append(clip.clip_id)
+            print(f"    [ERROR] storing clip {clip.clip_id[:12]}: {type(exc).__name__}: {exc}")
+        store_s += time.time() - t
 
     tracker.begin("generate_variations", "cosmos_api")
-    tracker.end(rows_out=len(all_videos))
-    print(f"\n  Generated {len(all_videos)} videos in {time.time()-t:.2f}s")
-
-    # Phase 3: Upload + write metadata
-    print("\n[PHASE 3/3] Upload to MinIO and write Iceberg metadata")
-    print("-" * 50)
-    t = time.time()
-    ingester = CosmosResultIngester(spark, cfg)
-    n_meta = ingester.write_metadata(all_videos)
-    n_lineage = ingester.write_lineage(all_videos)
+    tracker.end(rows_out=n_videos)
     tracker.begin("ingest_results", "nvidia_cosmos")
     tracker.end(rows_out=n_meta + n_lineage)
-    print(f"  Ingested {n_meta} metadata + {n_lineage} lineage rows in {time.time()-t:.2f}s")
+    print(f"\n  Generated {n_videos} videos in {gen_s:.2f}s; "
+          f"stored {n_meta} metadata + {n_lineage} lineage rows in {store_s:.2f}s")
 
     total = time.time() - total_start
     print(f"\n{'=' * 70}")
     print(f"COSMOS PIPELINE COMPLETE in {total:.2f}s")
-    print(f"  Videos generated: {len(all_videos)}")
+    print(f"  Videos generated: {n_videos}")
     print(f"  Metadata rows:    {n_meta}")
     print(f"  Lineage rows:     {n_lineage}")
+    if n_failed:
+        print(f"  Variations that failed to generate: {n_failed} (see FAILED lines above)")
+    if not_stored:
+        print(f"  Clips generated but NOT stored: {len(not_stored)}: {not_stored}")
     print(f"{'=' * 70}")
 
     spark.stop()
+    if not_stored:
+        # generated videos that reached neither MinIO nor the catalog are not a success
+        sys.exit(1)
 
 
 def cmd_ingest_only(cfg: CosmosPipelineConfig) -> None:

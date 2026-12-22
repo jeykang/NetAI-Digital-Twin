@@ -13,8 +13,15 @@ Writes <NFS>/.conflict/conflict_shard_00_of_01.parquet
   edge_case_scorer._load_conflict_scores. Detachable (same contract as
   perception/planning): removal = delete this + the loader hook + the weight.
 """
-import glob, io, math, os, statistics as st, time, zipfile
+import glob, io, math, os, statistics as st, sys, time, zipfile
 import pyarrow as pa, pyarrow.parquet as pq
+
+# Clips withdrawn upstream, or on disk without an index entry, are not read
+# (nvidia_ingestion/withdrawn.py: plain Python, no Spark).
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO not in sys.path:
+    sys.path.append(_REPO)
+from nvidia_ingestion.withdrawn import withdrawn_clip_ids  # noqa: E402
 
 _C = "/mnt/netai-e2e/nvidia-physicalai-av-subset"
 # NFS_ROOT overrides the dataset root (same knob as write_camera_gated.py), so the
@@ -51,9 +58,29 @@ def clip_load(d):
     return st.mean(loads)
 
 
+def _rank_norm(xs):
+    """Rank-normalize to [0,1]; equal values share the mean of their ranks, so the
+    result does not depend on the order the clips were read in."""
+    n = len(xs); r = [0.0] * n
+    if n < 2:
+        return r
+    order = sorted(range(n), key=lambda i: xs[i])
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and xs[order[j + 1]] == xs[order[i]]:
+            j += 1
+        for k in range(i, j + 1):
+            r[order[k]] = (i + j) / 2.0 / (n - 1)
+        i = j + 1
+    return r
+
+
 def main():
     zips = sorted(glob.glob(f"{OO}/obstacle.offline.chunk_*.zip"))
     print(f"[conflict] {len(zips)} chunks", flush=True)
+    blocked = withdrawn_clip_ids(ROOT)
+    skipped = 0
     rows = []
     t0 = time.time()
     for k, zp in enumerate(zips):
@@ -65,6 +92,9 @@ def main():
             if not nm.endswith(".parquet"):
                 continue
             clip = os.path.basename(nm).split(".", 1)[0]
+            if clip in blocked:
+                skipped += 1
+                continue
             try:
                 d = pq.read_table(io.BytesIO(zf.read(nm)),
                                   columns=["timestamp_us", "track_id", "center_x", "center_y"]).to_pydict()
@@ -74,11 +104,16 @@ def main():
         if (k + 1) % 25 == 0:
             print(f"[conflict] {k+1}/{len(zips)} chunks, {len(rows)} clips ({(k+1)/(time.time()-t0):.1f} ch/s)", flush=True)
 
-    # rank-normalize load -> conflict_score in [0,1]
-    order = sorted(range(len(rows)), key=lambda i: rows[i]["conflict_load"])
-    for rank, i in enumerate(order):
-        rows[i]["conflict_score"] = rank / max(1, len(rows) - 1)
-        rows[i]["scored_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    if skipped:
+        print(f"[conflict] skipped {skipped} clip(s) withdrawn upstream or not in the local "
+              "clip index", flush=True)
+
+    # rank-normalize load -> conflict_score in [0,1]; clips with the same load
+    # (all the zero-load ones, for a start) share one score
+    scored_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+    for row, score in zip(rows, _rank_norm([r["conflict_load"] for r in rows])):
+        row["conflict_score"] = score
+        row["scored_at"] = scored_at
 
     os.makedirs(OUT, exist_ok=True)
     pq.write_table(pa.Table.from_pylist(rows), f"{OUT}/conflict_shard_00_of_01.parquet")

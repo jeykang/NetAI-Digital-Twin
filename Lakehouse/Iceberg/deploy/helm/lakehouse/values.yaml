@@ -48,12 +48,16 @@ postgres:
 
 minio:
   image: "quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z"
+  # Still floating: quay.io could not be queried when the other images were pinned.
+  # Set a RELEASE tag (or a digest) that your registry has.
   clientImage: "quay.io/minio/mc:latest"
   storage: "200Gi"
 
 polaris:
-  image: "apache/polaris:latest"
-  adminImage: "apache/polaris-admin-tool:latest"
+  # Keep both on the same release. The bootstrap Job can only be re-run against an
+  # existing realm from 1.7.0 on (earlier admin tools exit with an error).
+  image: "apache/polaris:1.9.1"
+  adminImage: "apache/polaris-admin-tool:1.9.1"
   realm: "POLARIS"
   setupImage: "python:3.12-alpine"
 

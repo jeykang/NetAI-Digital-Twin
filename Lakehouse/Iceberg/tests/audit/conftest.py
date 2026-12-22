@@ -98,3 +98,16 @@ def iceberg(catalogs):
 @pytest.fixture
 def spark_tables(catalogs):
     return catalogs("spark_catalog")
+
+
+@pytest.fixture
+def view_catalog(local_spark, catalogs):
+    """An Iceberg catalog that has views, like the REST catalog the stack uses: there
+    SHOW TABLES lists tables only (the session catalog lists views as tables, and the
+    Hadoop catalog `audit` has no views at all)."""
+    if not os.environ.get("ICEBERG_LOCAL_JAR"):
+        pytest.skip("requires local Iceberg 1.8.1 runtime via ICEBERG_LOCAL_JAR")
+    local_spark.conf.set("spark.sql.catalog.viewcat", "org.apache.iceberg.spark.SparkCatalog")
+    local_spark.conf.set("spark.sql.catalog.viewcat.catalog-impl",
+                         "org.apache.iceberg.inmemory.InMemoryCatalog")
+    return catalogs("viewcat")

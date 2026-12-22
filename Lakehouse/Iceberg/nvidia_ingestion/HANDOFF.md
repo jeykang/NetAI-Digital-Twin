@@ -47,7 +47,7 @@ All code lives in `cosmos_augmentation/` (6 files):
 |------|---------|
 | `config.py` | Configuration: backend selection, variation prompts, API endpoints, Spark session |
 | `cosmos_runner.py` | CLI entry point with 4 commands: `health`, `extract-only`, `generate`, `ingest-only` |
-| `extract.py` | Reads Gold `sensor_fusion_clip` table, produces `ClipRecord` objects |
+| `extract.py` | Reads the clip IDs of the Gold `Clip` view, joins `split` from the raw Bronze `clip_index` (namespace `<bronze>_raw`) and the collection metadata from Bronze `aux_data_collection`, produces `ClipRecord` objects. Until 2026-12 it read a Gold `sensor_fusion_clip` table, which only the legacy `build_gold.py` creates |
 | `generate.py` | `CosmosClient` — unified HTTP client for NIM and API Catalog backends |
 | `ingest_results.py` | Uploads MP4s to MinIO, writes `generated_scenes` + `generation_lineage` Iceberg tables |
 | `mock_cosmos_server.py` | Standalone mock HTTP server mimicking `/v1/infer` and `/v1/health/ready` |
@@ -229,7 +229,7 @@ Currently, `generate_variations()` in `generate.py` passes `input_video_b64=None
 2. Encode as base64
 3. Pass to the `transfer` or `video2world` model
 
-The camera MP4 paths are available via the Gold `sensor_fusion_clip` table. The `extract.py` module would need to be extended to:
+The camera MP4 paths are in the `filename` column of the canonical `Camera` table (a Bronze table with Silver and Gold views of the same name, one row per frame). The `extract.py` module would need to be extended to:
 - Resolve the MP4 file path from the clip metadata
 - Read + encode the video
 - Pass it through to `generate_variations()`

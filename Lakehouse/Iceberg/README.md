@@ -1,6 +1,11 @@
 
 > [!NOTE]
-> Replace `localhost` with your machine's IP address if necessary.
+> The stack's ports listen on `127.0.0.1` only, so `localhost` below means the machine
+> that runs Compose. From another machine, open an SSH tunnel
+> (`ssh -L 8088:localhost:8088 -L 9001:localhost:9001 <host>`) and keep using `localhost`.
+> To publish the ports on a network address instead, set `LAKEHOUSE_BIND_ADDR` in `.env`
+> and change the default passwords; the stack refuses to start otherwise. Trino and the
+> Spark UI have no login and have their own switches. See `.env.example`.
 
 # Version Check
 
@@ -8,7 +13,7 @@
 
 | Software | Version | Repository / Base Image |
 | --- | --- | --- |
-| **Apache Polaris** | Compose image tag | `apache/polaris` |
+| **Apache Polaris** | `1.9.1` (`POLARIS_VERSION`) | `apache/polaris` |
 | **MinIO** | `2025-09-07T16-13-09Z` | `quay.io/minio/minio` |
 | **Apache Spark** | `3.5.5` | `tabulario/spark-iceberg` |
 | **Scala** | `2.12.18` | `tabulario/spark-iceberg` |
@@ -85,10 +90,13 @@ You can verify the installed software versions using the following commands:
 3. **Verify initial provisioning**
 
     ```bash
-    docker compose ps --all polaris-bootstrap setup_bucket polaris-setup
+    docker compose ps --all preflight polaris-bootstrap setup_bucket polaris-setup
     ```
 
-    The three one-shot services should exit successfully. The bucket and named
+    The four one-shot services should exit successfully. `preflight` fails, and no
+    service that publishes a port starts, when the ports are published beyond this
+    machine while the default passwords are still in use (`docker compose logs
+    preflight` names them). The bucket and named
     Polaris catalog are created during setup. Open the MinIO console at
     `http://localhost:9001` to inspect the configured bucket.
 

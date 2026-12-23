@@ -10,16 +10,27 @@ contract so it drops into edge_case_scorer._load_planning_scores.
 Output (staging): <out>/planning_shard_NN_of_MM.parquet
   clip_id, planning_score in [0,1], mode_spread, mode_entropy, plan_endpoint_m, scored_at
 
-Sharded across GPUs (no flash-attn => any GPU). Resumable (--resume).
+Sharded across GPUs (no flash-attn => any GPU). Resumable (--resume): clips already scored
+with the current inputs (test_one_clip.INPUTS_VERSION) are left alone.
+
+Clips withdrawn upstream, or on disk without an index entry, are not read
+(nvidia_ingestion/withdrawn.py). Run it from the checkout for that, as run_full.sh does.
 """
-import argparse, glob, hashlib, math, os, sys, time
+import argparse, collections, glob, hashlib, math, os, sys, time
 import numpy as np, torch
 import pyarrow as pa, pyarrow.parquet as pq
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_one_clip import CKPT, camera_feature, lidar_feature, status_feature
+from test_one_clip import CKPT, INPUTS_VERSION, LIDAR, features
 
-LIDAR_GLOB = "/mnt/netai-e2e/nvidia-physicalai-av-subset/lidar/lidar_top_360fov/*/*.parquet"
+_REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if _REPO not in sys.path:
+    sys.path.append(_REPO)
+try:
+    from nvidia_ingestion.withdrawn import withdrawn_clip_ids
+except ImportError as error:
+    sys.exit(f"[dd] the list of withdrawn clips is missing ({error}): mount Lakehouse/Iceberg and "
+             "run planning/diffusiondrive/runner.py from there, as run_full.sh does")
 
 
 def build_agent():
@@ -38,11 +49,7 @@ def build_agent():
 
 
 def score_clip(agent, cap, root, clip, scale):
-    feats = {
-        "camera_feature": camera_feature(root, clip)[None].cuda(),
-        "lidar_feature": lidar_feature(root, clip)[None].cuda(),
-        "status_feature": status_feature(root, clip)[None].cuda(),
-    }
+    feats = {k: v[None].cuda() for k, v in features(root, clip).items()}
     with torch.no_grad():
         out = agent.forward(feats)
     reg = cap["reg"][0].float().cpu().numpy()            # (20,8,3)
@@ -57,6 +64,12 @@ def score_clip(agent, cap, root, clip, scale):
     return score, spread, ent, endpt
 
 
+def save(rows, path):
+    """Replace the file only when the new one is complete: it holds all earlier scores."""
+    pq.write_table(pa.Table.from_pylist(list(rows.values())), path + ".tmp")
+    os.replace(path + ".tmp", path)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--output-dir", required=True)
@@ -68,7 +81,13 @@ def main():
     ap.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     args = ap.parse_args()
 
-    clips = sorted(os.path.basename(p).split(".", 1)[0] for p in glob.glob(LIDAR_GLOB))
+    blocked = withdrawn_clip_ids(args.nfs_root)
+    on_disk = sorted(os.path.basename(p).split(".", 1)[0]
+                     for p in glob.glob(f"{args.nfs_root}/lidar/{LIDAR}/*/*.parquet"))
+    clips = [c for c in on_disk if c not in blocked]
+    if len(clips) != len(on_disk):
+        print(f"[dd] skipping {len(on_disk) - len(clips)} clip(s) withdrawn upstream or not in "
+              "the local clip index", flush=True)
     clips = [c for c in clips
              if int(hashlib.md5(c.encode()).hexdigest()[:4], 16) % args.n_shards == args.shard_id]
     if args.max_clips:
@@ -77,31 +96,40 @@ def main():
 
     os.makedirs(args.output_dir, exist_ok=True)
     out = os.path.join(args.output_dir, f"planning_shard_{args.shard_id:02d}_of_{args.n_shards:02d}.parquet")
-    rows, done = [], set()
+    rows, done = {}, set()
     if args.resume and os.path.exists(out):
-        rows = pq.read_table(out).to_pylist(); done = {r["clip_id"] for r in rows}
-        print(f"[dd] resume: {len(done):,} already scored", flush=True)
+        # a score made with other inputs stays until the clip has been scored again
+        rows = {r["clip_id"]: {**r, "inputs_version": r.get("inputs_version") or 1}
+                for r in pq.read_table(out).to_pylist() if r["clip_id"] not in blocked}
+        done = {c for c, r in rows.items() if r["inputs_version"] == INPUTS_VERSION}
+        print(f"[dd] resume: {len(done):,} already scored, {len(rows) - len(done):,} with other "
+              "inputs to score again", flush=True)
 
     agent, cap = build_agent()
     print("[dd] model loaded", flush=True)
     t0 = time.time(); n = 0
+    missing = collections.Counter()
     for i, c in enumerate(clips):
         if c in done:
             continue
         try:
             score, spread, ent, endpt = score_clip(agent, cap, args.nfs_root, c, args.scale)
-        except SystemExit:
-            continue                                     # missing a front cam -> rung-0 fallback covers it
+        except SystemExit as e:
+            missing[str(e)] += 1; continue               # no front camera, say -> rung-0 fallback covers it
         except Exception as e:
             print(f"  [WARN] {c[:8]}: {e}", flush=True); continue
-        rows.append({"clip_id": c, "planning_score": score, "mode_spread": spread,
-                     "mode_entropy": ent, "plan_endpoint_m": endpt,
-                     "scored_at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+        rows[c] = {"clip_id": c, "planning_score": score, "mode_spread": spread,
+                   "mode_entropy": ent, "plan_endpoint_m": endpt,
+                   "scored_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                   "inputs_version": INPUTS_VERSION}
         n += 1
         if n % 50 == 0:
-            pq.write_table(pa.Table.from_pylist(rows), out)
+            save(rows, out)
             print(f"[dd] {i+1}/{len(clips)} scored={n} ({n/(time.time()-t0):.2f}/s)", flush=True)
-    pq.write_table(pa.Table.from_pylist(rows), out)
+    save(rows, out)
+    if missing:
+        print(f"[dd] {sum(missing.values()):,} clip(s) not scored: "
+              + ", ".join(f"{what} ({k:,})" for what, k in missing.most_common()), flush=True)
     print(f"[dd] DONE shard {args.shard_id}: wrote {len(rows)} rows to {out}", flush=True)
 
 

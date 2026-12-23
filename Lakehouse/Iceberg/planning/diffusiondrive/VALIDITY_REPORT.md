@@ -5,6 +5,20 @@ signal? **Answer: no.** It passed the bounded gate (discriminative + additive to
 ego_dynamics) but fails validity on multiple independent axes. Documented here
 (not in MEDALLION_PROGRESS.md) per the standalone-writeup convention.
 
+> **Note, 2026-12-23: this run gave the model wrong inputs.** The figures below describe
+> `mode_spread` as it was computed for Gold, and detaching it stays right. They do not show
+> what the model does with correct inputs, and the study has not been repeated since the
+> scripts were corrected.
+>
+> - Lidar: the points were left in the sensor's own frame, whose origin is on the roof. The
+>   model's cut at 0.2 m above the ground therefore removed everything lower than the lidar,
+>   cars and pedestrians included. This bears on the blank-lidar and `bev_occupancy` rows.
+> - Ego status: velocity and acceleration were passed in the world frame, not in the
+>   vehicle's, so the same drive gave other inputs depending on the compass direction.
+> - Time: status and human trajectory were taken from the middle row of the egomotion file,
+>   the images from the middle of the 20 s video. In the one egomotion file checked, the
+>   middle row is at 13.3 s, not at 10 s. This bears on the plan-vs-GT row.
+
 ## Method
 `planning/diffusiondrive/validate.py` on 150 fully-covered clips (one A10), plus
 an external-label test against `reasoning/ood_reasoning.parquet` (1,740

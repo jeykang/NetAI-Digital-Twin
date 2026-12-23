@@ -272,6 +272,9 @@ services:
       - KAIST_SOURCE_PATH=/user_data/kaist-simulated
       - S3_BUCKET
       - SPARK_CATALOG_NAME
+      # The name of the same catalog in Trino (trino/etc/catalog/<name>.properties):
+      # the Silver and Gold views carry their query a second time, written for Trino.
+      - TRINO_CATALOG_NAME
       - NVIDIA_SOURCE_PATH
       - NVIDIA_NS_BRONZE
       - NVIDIA_NS_SILVER

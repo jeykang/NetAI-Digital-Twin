@@ -37,6 +37,7 @@ from pyspark.sql.window import Window
 
 from .table_updates import replace_groups
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
+from .trino_views import ViewWriter
 from .withdrawn import tracked_withdrawn
 
 log = logging.getLogger("nvidia.quality")
@@ -510,30 +511,33 @@ class SilverQualityBuilder:
     def build_silver_views(self) -> Dict[str, int]:
         """Create a Silver view per canonical Bronze table that excludes
         clips with FAIL quality findings.
+
+        Each view carries its query for Spark and for Trino (trino_views.py), so the
+        query layer of the stack reads Silver as well.
         """
         qr = f"{self.cat}.{self.ns_s}.quality_report"
-        # Distinct clip_ids with at least one FAIL (non-global, real per-clip)
         failed_view = f"{self.cat}.{self.ns_s}._failed_clips"
-        self.spark.sql(f"""
-            CREATE OR REPLACE VIEW {failed_view} AS
-            SELECT DISTINCT clip_id FROM {qr}
-            WHERE status = 'FAIL' AND clip_id != '*'
-        """)
+        views = ViewWriter(self.spark, self.config)
+        # Distinct clip_ids with at least one FAIL (non-global, real per-clip)
+        views.create_or_replace(failed_view, lambda d: (
+            f"SELECT DISTINCT clip_id FROM {d.table(qr)} "
+            f"WHERE status = 'FAIL' AND clip_id != '*'"
+        ))
         results = {}
         for tbl in SILVER_VIEW_TABLES:
             silver_view = f"{self.cat}.{self.ns_s}.{tbl}"
             bronze_tbl = f"{self.cat}.{self.ns_b}.{tbl}"
-            self.spark.sql(f"""
-                CREATE OR REPLACE VIEW {silver_view} AS
-                SELECT * FROM {bronze_tbl}
-                WHERE clip_id NOT IN (SELECT clip_id FROM {failed_view})
-            """)
+            views.create_or_replace(silver_view, lambda d, bronze_tbl=bronze_tbl: (
+                f"SELECT * FROM {d.table(bronze_tbl)} "
+                f"WHERE clip_id NOT IN (SELECT clip_id FROM {d.table(failed_view)})"
+            ))
             try:
                 results[tbl] = self.spark.table(silver_view).count()
             except Exception as e:
                 log.warning("Silver view %s count failed: %s", silver_view, e)
                 results[tbl] = -1
             print(f"  [VIEW] {silver_view}: {results[tbl]:,} rows")
+        views.report()
         return results
 
 

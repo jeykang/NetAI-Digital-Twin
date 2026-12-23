@@ -121,13 +121,32 @@ You can verify the installed software versions using the following commands:
 
     ```bash
     docker compose exec trino trino --execute "SHOW SCHEMAS FROM iceberg"
+    docker compose exec trino trino --execute "SELECT count(*) FROM iceberg.nvidia_gold.camera"
     ```
 
     Trino reads the tables of the catalog, also those whose names are not all lower
     case (`iceberg.rest-catalog.case-insensitive-name-matching` in
-    `trino/etc/catalog/iceberg.properties`). It does not read the views Spark
-    creates: an Iceberg view carries its SQL per engine, Spark stores a Spark text
-    only, and Trino answers `Cannot read unsupported dialect 'spark'`. The Silver and
-    Gold layers of `nvidia_ingestion` are such views, so from Trino and Superset
-    query the tables behind them (`nvidia_bronze.<Table>`,
-    `nvidia_silver.quality_report`, `nvidia_gold.clip_scores`).
+    `trino/etc/catalog/iceberg.properties`), and the Silver and Gold layers of
+    `nvidia_ingestion`.
+
+    Silver and Gold are Iceberg views, and a view carries its SQL per engine. Spark
+    stores a Spark text only, and for such a view Trino answers
+    `Cannot read unsupported dialect 'spark'`. The Silver and Gold stages therefore
+    store the query a second time, written for Trino
+    (`nvidia_ingestion/trino_views.py`), and print how many views carry it:
+
+    - Views built before this keep their Spark text, and stay unreadable from Trino,
+      until the stages run again (`python -m nvidia_ingestion.pipeline --silver --gold`).
+      The Gold stage scores the clips again and replaces `clip_scores`, so give it
+      the options of the run that built the views (`--backend`, `--top-pct`).
+    - The text for Trino names the catalog as Trino knows it: the file name of its
+      properties file under `trino/etc/catalog/`, `iceberg` here. Set
+      `TRINO_CATALOG_NAME` when that differs from `SPARK_CATALOG_NAME`; `off` stores
+      no text for Trino.
+    - While a stage rebuilds a view, Trino can answer with the error above for that
+      view for a moment. A view that could not be given its text for Trino is named in
+      a `[WARN]` line; the run does not fail for it, since Spark reads the view either
+      way.
+    - Other views created from Spark (the legacy `transform_silver.py`, `build_gold.py`
+      and `full_ingest.py`, the benchmark scripts) carry a Spark text only. From Trino,
+      query the tables behind them.

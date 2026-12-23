@@ -18,6 +18,10 @@ config:
   awsRegion: "us-east-1"
   s3Bucket: "warehouse"
   sparkCatalogName: "iceberg"
+  # The chart runs no Trino. When one outside it reads this catalog: the name the catalog
+  # has there, which the Silver and Gold views name in the query text they carry for
+  # Trino. Empty: the Spark name. "off": the views are written for Spark only.
+  trinoCatalogName: ""
   sparkDriverMemory: "32g"
   # Raw data mount (register-in-place -> STABLE path; = rawData.mountPath):
   nvidiaSourcePath: "/data/raw/nvidia-physicalai-av-subset"

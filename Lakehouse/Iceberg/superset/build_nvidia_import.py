@@ -15,13 +15,17 @@ builds `nvidia_bronze` (+ `nvidia_bronze_raw`), Silver views and Gold views sele
 by `clip_scores`, so against a lakehouse built by it the charts cannot find their
 schemas.
 
-The dashboards have not been ported. A port cannot point the datasets at the Silver
-and Gold objects as they are: those are Iceberg views that Spark created, a view
-carries its SQL per engine, Spark stores a Spark text only, and Trino 479 then
-answers `Cannot read unsupported dialect 'spark'`. The same holds for the Silver
-charts here when the legacy runner builds Silver as views (NVIDIA_SILVER_MODE=view,
-the default). Trino does read the tables (`<bronze>.<Table>`,
-`<silver>.quality_report`, `<gold>.clip_scores`).
+The dashboards have not been ported. A port can point its datasets at the medallion
+layers. Trino reads the tables (`<bronze>.<Table>`, `<silver>.quality_report`,
+`<gold>.clip_scores`) and the Silver and Gold views: an Iceberg view carries its SQL
+per engine, and the Silver and Gold stages of `pipeline.py` store the query for
+Trino next to the Spark text (`nvidia_ingestion/trino_views.py`). A view written
+before that carries a Spark text only, and Trino 479 answers `Cannot read
+unsupported dialect 'spark'` for it until those stages have run again.
+
+The Silver charts here are another matter when the legacy runner builds Silver as
+views (NVIDIA_SILVER_MODE=view, the default): the legacy views carry a Spark text
+only, and Trino cannot read them.
 """
 
 import io

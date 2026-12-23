@@ -66,6 +66,7 @@ from pyspark.sql.types import (
 
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
 from .daylight import clip_darkness, season_of
+from .trino_views import ViewWriter
 
 log = logging.getLogger("nvidia.gold_scorer")
 
@@ -1318,9 +1319,8 @@ class EdgeCaseScorer:
             .selectExpr(f"percentile_approx({diff_col}, {q}) as threshold")
             .collect()
         )
+        # No eligible rows: None, which the views write as NULL, an empty Gold selection.
         threshold = threshold_row[0].threshold
-        # No eligible rows means an empty Gold selection.
-        threshold_sql = "NULL" if threshold is None else str(threshold)
 
         # Gold clip_ids (sensor-covered + above threshold on the chosen axis)
         n_gold = (
@@ -1373,6 +1373,10 @@ class EdgeCaseScorer:
             source_tables = _list_all(self.ns_b)
             source_ns = self.ns_b
 
+        # Each view carries its query for Spark and for Trino (trino_views.py): `d` is
+        # the dialect a text is written for. The threshold is written through it,
+        # since the same digits are not the same DOUBLE in the two engines.
+        views = ViewWriter(self.spark, self.config)
         failed: Dict[str, str] = {}
         for tbl in source_tables:
             # Skip report tables and Silver helper views (e.g. `_failed_clips`),
@@ -1381,26 +1385,24 @@ class EdgeCaseScorer:
                 continue
 
             try:
-                cols = [f.name for f in
-                        self.spark.table(f"{self.cat}.{source_ns}.{tbl}").schema]
+                source = f"{self.cat}.{source_ns}.{tbl}"
+                cols = [f.name for f in self.spark.table(source).schema]
                 if "clip_id" in cols:
-                    sql = (
-                        f"CREATE OR REPLACE VIEW {self._gold(tbl)} "
-                        f"AS SELECT s.* "
-                        f"FROM {self.cat}.{source_ns}.{tbl} s "
-                        f"WHERE s.clip_id IN ("
-                        f"  SELECT clip_id FROM {scores_table} "
-                        f"  WHERE {diff_col} >= {threshold_sql} "
-                        f"  AND {diff_col} >= 0 "
-                        f"  AND sensor_covered"
-                        f")"
-                    )
+                    def select(d, source=source):
+                        return (
+                            f"SELECT s.* "
+                            f"FROM {d.table(source)} s "
+                            f"WHERE s.clip_id IN ("
+                            f"  SELECT clip_id FROM {d.table(scores_table)} "
+                            f"  WHERE {diff_col} >= {d.double(threshold)} "
+                            f"  AND {diff_col} >= 0 "
+                            f"  AND sensor_covered"
+                            f")"
+                        )
                 else:
-                    sql = (
-                        f"CREATE OR REPLACE VIEW {self._gold(tbl)} "
-                        f"AS SELECT * FROM {self.cat}.{source_ns}.{tbl}"
-                    )
-                self.spark.sql(sql)
+                    def select(d, source=source):
+                        return f"SELECT * FROM {d.table(source)}"
+                views.create_or_replace(self._gold(tbl), select)
                 count = self.spark.table(self._gold(tbl)).count()
                 results[tbl] = count
                 print(f"  [VIEW] {self._gold(tbl)}: {count:,} rows")
@@ -1425,6 +1427,7 @@ class EdgeCaseScorer:
         if other:
             print(f"  [INFO] other views in {self.cat}.{self.ns_g}, not written by this "
                   f"builder as a score selection and left as they are: {', '.join(other)}")
+        views.report()
 
         if failed:
             # A view that was not rebuilt still filters the NEW clip_scores with the

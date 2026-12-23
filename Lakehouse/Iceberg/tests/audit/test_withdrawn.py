@@ -395,3 +395,25 @@ def test_slice_planning_leaves_out_removed_clips(tmp_path):
     manifest, out = plan("--dataset-root", str(tmp_path))
     expect(not {UNTAGGED, ORPHAN} & set(manifest["clips"]), f"{manifest['clips']}")
     expect(manifest["clips_by_chunk"]["0007"] == manifest["clips"] and "left out 2 clip(s)" in out, out)
+
+
+def test_the_demo_wall_forgets_clips_withdrawn_after_their_extraction(tmp_path, monkeypatch, capsys):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    monkeypatch.syspath_prepend(str(LAKEHOUSE / "demo_wall"))
+    import build_media
+
+    library = tmp_path / "manifest.json"
+    library.write_text(json.dumps({"clips": [{"id": c} for c in (KEPT, WITHDRAWN, ORPHAN)]}))
+    (tmp_path / "dataset/.withdrawn").mkdir(parents=True)
+    (tmp_path / "dataset/.withdrawn/not_in_index.csv").write_text(f"clip_id\n{ORPHAN}\n")
+    pq.write_table(pa.table({"clip_id": [KEPT], "difficulty_camera": [0.5], "sensor_covered": [True],
+                             "conflict": [0.4], "camera": [0.3], "gold": [True]}),
+                   tmp_path / "wall_scores.parquet")
+    monkeypatch.setattr(build_media, "CLIPS_MANIFEST", library)
+    monkeypatch.setattr(build_media, "USER_DATA", tmp_path)
+    monkeypatch.setattr(build_media, "NFS", tmp_path / "dataset")
+    build_media.annotate_clips()
+    clips = json.loads(library.read_text())["clips"]
+    expect([(c["id"], c["difficulty"]) for c in clips] == [(KEPT, 0.5)], f"{clips}")
+    expect("took out 2 clip(s)" in capsys.readouterr().out, "the run does not say what it left out")

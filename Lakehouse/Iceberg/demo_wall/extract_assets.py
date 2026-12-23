@@ -7,7 +7,8 @@ front-wide camera mp4 and a LiDAR parquet, then for each clip:
   - decodes one representative LiDAR spin     -> assets/clips/<id>.bin (Float32 xyz)
   - pulls real metadata (country / hour / month / season)
   - (optional) runs YOLOv8n for real 2D detections        [--yolo]
-and writes assets/clips/manifest.json (this run's clips only). If
+and writes assets/clips/manifest.json (this run's clips only). Clips that the publisher
+withdrew, or that <nfs>/.withdrawn lists, are never read (nvidia_ingestion.withdrawn). If
 user_data/wall_scores.parquet exists (export_scores.py), candidates are limited to
 clips with a Gold difficulty and the manifest is annotated with it afterwards
 (build_media.annotate_clips). The wall cycles through the library, one clip per loop.
@@ -31,6 +32,9 @@ from pathlib import Path
 
 import numpy as np
 
+sys.path.append(str(Path(__file__).resolve().parent.parent))      # for nvidia_ingestion
+from nvidia_ingestion.withdrawn import drop_withdrawn  # noqa: E402
+
 NFS_DEFAULT = "./netai-e2e/nvidia-physicalai-av-subset"
 FRONT_CAM = "camera_front_wide_120fov"
 SEASONS_N = {12: "winter", 1: "winter", 2: "winter", 3: "spring", 4: "spring",
@@ -53,8 +57,8 @@ def find_candidates(nfs: str):
     for p in glob(lidar_glob):
         cid = os.path.basename(p).split(".")[0]
         lids[cid] = p
-    both = [(cid, cams[cid], lids[cid]) for cid in cams if cid in lids]
-    return both
+    both = [cid for cid in cams if cid in lids]
+    return [(cid, cams[cid], lids[cid]) for cid in drop_withdrawn(both, nfs, label="extract")]
 
 
 def load_metadata(nfs: str):
@@ -114,7 +118,8 @@ def load_scored_ids(path: Path) -> set:
 def extract_frame(mp4: str, out_jpg: str, size):
     """Grab a representative frame ~40% into the clip, resize, save jpg.
 
-    Returns an RGB ndarray (for optional YOLO) or None on failure.
+    Returns the image in OpenCV's channel order (B, G, R), which is what ultralytics
+    expects of a numpy image (for the optional YOLO), or None on failure.
     """
     import cv2
     cap = cv2.VideoCapture(mp4)
@@ -129,7 +134,7 @@ def extract_frame(mp4: str, out_jpg: str, size):
         return None
     bgr = cv2.resize(bgr, size, interpolation=cv2.INTER_AREA)
     cv2.imwrite(out_jpg, bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
-    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)  # rgb ndarray for optional yolo
+    return bgr
 
 
 def decode_cloud(parquet: str, out_bin: str, max_points: int):
@@ -153,11 +158,11 @@ def decode_cloud(parquet: str, out_bin: str, max_points: int):
     return len(pts)
 
 
-def run_yolo(model, rgb, size):
+def run_yolo(model, bgr, size):
     """Return list of center-normalized detection dicts, or []."""
     try:
-        res = model.predict(rgb, verbose=False, imgsz=640, conf=0.30)[0]
-        H, W = rgb.shape[:2]
+        res = model.predict(bgr, verbose=False, imgsz=640, conf=0.30)[0]
+        H, W = bgr.shape[:2]
         names = res.names
         out = []
         for b in res.boxes:
@@ -233,8 +238,8 @@ def main():
         jpg = out / f"{cid}.jpg"
         binf = out / f"{cid}.bin"
         try:
-            rgb = extract_frame(mp4, str(jpg), size)
-            if rgb is None:
+            bgr = extract_frame(mp4, str(jpg), size)
+            if bgr is None:
                 log(f"  skip {cid[:8]} (no frame)"); continue
             npts = decode_cloud(parquet, str(binf), args.cloud_points)
         except Exception as e:
@@ -249,7 +254,7 @@ def main():
                       season,
                       (f"{int(hour):02d}:00" if hour not in (None, "") else None)]
         where = " · ".join(b for b in where_bits if b)
-        dets = run_yolo(model, rgb, size) if model is not None else None
+        dets = run_yolo(model, bgr, size) if model is not None else None
 
         clips.append({
             "id": cid,

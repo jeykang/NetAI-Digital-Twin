@@ -3,6 +3,11 @@
 Goal: use Gold difficulty scores to generate variants of *easy* clips matching
 *hard* criteria (detachable augmentation module).
 
+**Colour order.** All YOLO numbers in this file (Δconf, Δndet, detection counts, gate
+results, the camera-only axis) were measured with red and blue swapped: the programs handed
+RGB arrays to Ultralytics, which reads numpy images as BGR. The numbers are kept as they were
+measured; the scripts in this folder now pass BGR, so a new run will not reproduce them exactly.
+
 ## Compute feasibility — Cosmos is cluster-only
 - **No hosted generation API.** Key authenticates (200, 121 models) but only
   `cosmos-reason2-8b` (reasoning VLM) is served; `cosmos-transfer*/predict*` all

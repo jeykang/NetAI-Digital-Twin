@@ -16,6 +16,7 @@ HTTP and from file:// (portable copy).
 
 and annotates the real-clip library (assets/clips/manifest.json, from
 extract_assets.py) with each clip's Gold difficulty from user_data/wall_scores.parquet.
+Clips that were withdrawn since they were extracted are taken out of the library.
 
 Data exporters that need other environments run first (see README):
   export_scores.py  (inside spark-iceberg)  -> user_data/wall_scores.{parquet,json}
@@ -61,6 +62,10 @@ MAP_CROP = "crop=472:472:63:31"
 ROLLOUT_FPS = 2.0                                 # AlpaSim writes 2 frames per sim-second
 SEASONS = {12: "winter", 1: "winter", 2: "winter", 3: "spring", 4: "spring", 5: "spring",
            6: "summer", 7: "summer", 8: "summer", 9: "autumn", 10: "autumn", 11: "autumn"}
+
+
+sys.path.append(str(ROOT))
+from nvidia_ingestion.withdrawn import withdrawn_clip_ids  # noqa: E402
 
 
 def log(*a):
@@ -289,6 +294,11 @@ def annotate_clips() -> None:
     by_id = {cid: (d, c, cf, cm, g) for cid, d, c, cf, cm, g in
              zip(t["clip_id"], t["difficulty_camera"], t["sensor_covered"], t["conflict"], t["camera"], t["gold"])}
     m = json.loads(CLIPS_MANIFEST.read_text())
+    blocked = withdrawn_clip_ids(str(NFS))
+    library = m.get("clips", [])
+    m["clips"] = [clip for clip in library if clip["id"] not in blocked]
+    if len(m["clips"]) < len(library):
+        log(f"clip library: took out {len(library) - len(m['clips'])} clip(s) that were withdrawn upstream")
     n_scored = 0
     for clip in m.get("clips", []):
         clip.pop("score", None)          # June composite, refuted (OOD AUC 0.450)

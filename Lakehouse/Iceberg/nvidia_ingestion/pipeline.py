@@ -6,6 +6,10 @@ Under the redefined architecture:
   Silver = exclude broken/unusable data (quality checks)
   Gold   = curated edge-case subset (AV model scoring)
 
+Gold selects clips by difficulty signals that the programs in planning/ write next to the
+dataset (planning/README.md). Before the first run of those programs, only Bronze and Silver
+can be built: without a signal for any clip the Gold stage stops with an error.
+
 Usage:
     # Full pipeline with metadata scoring (no GPU needed)
     python -m nvidia_ingestion.pipeline --all

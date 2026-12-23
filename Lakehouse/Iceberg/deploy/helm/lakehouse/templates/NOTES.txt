@@ -9,13 +9,18 @@ Raw data mount: {{ .Values.rawData.mountPath }}  (claim: {{ include "lakehouse.r
 Ingestion source: NVIDIA_SOURCE_PATH={{ .Values.config.nvidiaSourcePath }}
 
 Data does NOT need to exist yet — ingestion is register-in-place over data-at-rest.
-Once the SSD data is uploaded under {{ .Values.rawData.mountPath }}, run the pipeline:
+Once the SSD data is uploaded under {{ .Values.rawData.mountPath }}, build Bronze and Silver:
 
   POD=$(kubectl get pod -l app=spark -n {{ .Release.Namespace }} -o name | head -1)
-  kubectl exec -it $POD -n {{ .Release.Namespace }} -- python -m nvidia_ingestion.pipeline --all
+  kubectl exec -it $POD -n {{ .Release.Namespace }} -- python -m nvidia_ingestion.pipeline --bronze --silver
 
   # To run only raw Bronze registration instead:
   kubectl exec -it $POD -n {{ .Release.Namespace }} -- spark-submit nvidia_ingestion/run_register_bronze.py nfs
+
+Gold needs difficulty scores next to the dataset. Compute them as planning/README.md
+describes ("Difficulty signals"), then:
+
+  kubectl exec -it $POD -n {{ .Release.Namespace }} -- python -m nvidia_ingestion.pipeline --gold
 
 Check catalog:  kubectl port-forward svc/polaris 8181:8181
 Check MinIO UI: kubectl port-forward svc/minio 9001:9001

@@ -47,13 +47,21 @@ mounted by the chart. The install jobs bootstrap the realm, create the bucket, a
 provision the named warehouse catalog. A custom image can supply its own packages
 with `spark.mountCoreCode=false`.
 
-Run the full pipeline on the extracted files in `rawData.mountPath`.
+Register the extracted files in `rawData.mountPath` (Bronze) and filter them (Silver).
 ```bash
 POD=$(kubectl get pod -l app=spark -n lakehouse -o name | head -1)
-kubectl exec -it $POD -n lakehouse -- python -m nvidia_ingestion.pipeline --all
+kubectl exec -it $POD -n lakehouse -- python -m nvidia_ingestion.pipeline --bronze --silver
 
 # To run only raw Bronze registration instead:
 kubectl exec -it $POD -n lakehouse -- spark-submit nvidia_ingestion/run_register_bronze.py nfs
+```
+
+Gold selects the hardest clips by scores that are computed outside Spark and stored next to
+the dataset. Run the programs that compute them on a machine that has this repository and can
+write to the same files; `planning/README.md` lists them under "Difficulty signals". Then build
+Gold. Without a score for any clip this stage stops and names the folders it searched.
+```bash
+kubectl exec -it $POD -n lakehouse -- python -m nvidia_ingestion.pipeline --gold
 ```
 
 ## Layout

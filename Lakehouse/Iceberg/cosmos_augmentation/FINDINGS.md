@@ -208,3 +208,42 @@ second with Transfer1 — about 10× the wall time of one A100 node, on a machin
 otherwise idle and needs no queue. A six-camera full-clip variant (the 235 MB assumption in
 `STORAGE_SIZING.md`) would take ~7.5 h per condition at this rate, so the Spark is a
 per-window augmentation engine, not a corpus one.
+
+## Code-review corrections to selection, staging and the gate (2026-12-22)
+
+Changes to the scripts of the production path (`select_easy_clips` -> `stage_batch` ->
+`cosmos_batch.sbatch` -> `apply_hallucination_gate`). No batch has been run with them yet:
+the cluster is gone (see the 2026-09-21 entry), so what follows was checked with the unit
+tests in `tests/audit/test_augmentation.py` and against the tracked `gate_report.json`,
+which is left as it was written.
+
+- **The gate needs a baseline.** `safety.hallucination_gate` used to judge a clip whose
+  original window shows no detections at the compared frames (`day_ndet` 0.0): any detection
+  in the augmented video then counted as an added agent, and none as "not harder", although
+  there was nothing to compare against. Such a clip now gets the verdict `no_baseline` and is
+  not kept. The result carries a `verdict` (`keep`, `hallucination`, `not_harder`,
+  `no_baseline`, `unreadable`); `passed` and `harder` are both False unless the comparison
+  could be made. Read against the tracked report (50 variants: 43 kept, 2 rejected, 5 not
+  harder), 5 originals have `day_ndet` 0.0: 4 of the 5 "not harder" and 1 of the 2 rejected.
+  The 43 kept all have a baseline, so the kept set does not change; the report would read
+  43 keep, 1 hallucination, 1 not harder, 5 no baseline.
+- **The window is chosen on the frames the gate compares.** `find_agent_window` picked the
+  window around the busiest sampled frame and reported that one frame's count. Clamped to
+  the start or end of a clip, that frame sits at the window's edge, away from frames
+  30/60/90 that the gate looks at, which is one way to end up with `day_ndet` 0.0. It now
+  scores each proposed window by the mean detections at those gate frames
+  (`safety.GATE_IDXS`), the number the gate later reports as `day_ndet`.
+- **"Easy daytime" checks the time of day.** `select_easy_clips` selected on a low
+  behavioral score only. It now keeps a window only if its own frames show a bright sky
+  (`nvidia_ingestion.daylight`, the measure the Gold scorer uses), and never selects a clip
+  that was withdrawn upstream or is missing from the clip index.
+- **Staging again continues a batch.** `stage_batch.py` used to delete `batch_out/` before
+  submitting, so re-staging after the 12-hour limit threw away every finished video. It now
+  keeps finished outputs and removes one only when the clip, window or spec it was generated
+  from has changed (a fingerprint per variant in `batch_stamps/` on the cluster);
+  `--fresh` restores the old behaviour. Specs that are no longer in the manifest are removed
+  from the cluster, since the job runs every spec it finds.
+- **The cluster's host key is verified.** `cluster.py` accepted any host key and then sent
+  the password. It now refuses a host whose key is not in `~/.ssh/known_hosts` (or the file
+  named by `CLUSTER_KNOWN_HOSTS` in `.secrets/cluster.env`) and says how to add it;
+  `CLUSTER_KEY_FILE` selects key authentication, and `CLUSTER_PASS` is then optional.

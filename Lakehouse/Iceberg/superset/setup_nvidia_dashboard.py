@@ -3,6 +3,28 @@
 Provision Superset datasets, charts, and dashboard for the Nvidia PhysicalAI
 autonomous-vehicles dataset.  Talks to the Superset REST API.
 
+LEGACY LAYOUT. Every dataset here queries the `nvidia_bronze_blob` /
+`nvidia_silver_blob` / `nvidia_gold_blob` schemas: the lower-case tables of the legacy
+runner (`clip_index`, `egomotion`, `lidar`, ...) and its materialized Gold tables
+(`sensor_fusion_clip`, `radar_ego_fusion`, `lidar_with_ego`). Only
+`python -m nvidia_ingestion.nvidia_runner benchmark` writes to schemas with these
+names (its run with `lidar_mode = blob`). The medallion pipeline (`pipeline.py`)
+builds `nvidia_bronze` (+ `nvidia_bronze_raw`), Silver views and Gold views selected
+by `clip_scores`, so against a lakehouse built by it the charts cannot find their
+schemas.
+
+The dashboards have not been ported. A port can point its datasets at the medallion
+layers. Trino reads the tables (`<bronze>.<Table>`, `<silver>.quality_report`,
+`<gold>.clip_scores`) and the Silver and Gold views: an Iceberg view carries its SQL
+per engine, and the Silver and Gold stages of `pipeline.py` store the query for
+Trino next to the Spark text (`nvidia_ingestion/trino_views.py`). A view written
+before that carries a Spark text only, and Trino 479 answers `Cannot read
+unsupported dialect 'spark'` for it until those stages have run again.
+
+The Silver charts here are another matter when the legacy runner builds Silver as
+views (NVIDIA_SILVER_MODE=view, the default): the legacy views carry a Spark text
+only, and Trino cannot read them.
+
 Usage:
     python3 superset/setup_nvidia_dashboard.py
 """
@@ -645,6 +667,9 @@ def main():
     print("=" * 60)
     print("Nvidia PhysicalAI — Superset Dashboard Provisioning")
     print("=" * 60)
+    print("NOTE: these datasets read the legacy nvidia_*_blob schemas, which the current")
+    print("      pipeline does not build (see the top of this file). On a lakehouse built")
+    print("      by pipeline.py the charts will report missing schemas.")
 
     init_session()
 

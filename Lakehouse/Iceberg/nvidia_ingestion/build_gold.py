@@ -78,6 +78,27 @@ class NvidiaGoldBuilder:
     def _read_silver(self, t: str) -> DataFrame:
         return self.spark.table(self._silver(t))
 
+    def _silver_objects(self) -> List[str]:
+        """Names of the tables AND views in the Silver namespace.
+
+        With NVIDIA_SILVER_MODE=view (the default) the Silver sensor objects are
+        Iceberg views, and SHOW TABLES on an Iceberg catalog lists tables only, so
+        the two listings are combined. A listing the catalog cannot give (no such
+        namespace, no view support) counts as empty and is reported.
+        """
+        namespace = f"{self.cat}.{self.silver_ns}"
+        names = set()
+        for statement in ("SHOW TABLES", "SHOW VIEWS"):
+            try:
+                rows = self.spark.sql(f"{statement} IN {namespace}").collect()
+            except Exception as exc:
+                print(f"  [WARN] {statement} IN {namespace}: {type(exc).__name__}: "
+                      f"{str(exc).splitlines()[0][:160]}")
+                continue
+            # (namespace, name, isTemporary): a session's temporary views are not Silver
+            names.update(r[1] for r in rows if not (len(r) > 2 and r[2]))
+        return sorted(names)
+
     def _write_gold(self, df: DataFrame, table: str,
                     partition_by: Optional[List[str]] = None) -> int:
         full = self._gold(table)
@@ -178,20 +199,10 @@ class NvidiaGoldBuilder:
         if self.tracker:
             self.tracker.begin("gold", "radar_ego_fusion")
 
-        # Discover radar tables in silver
-        try:
-            silver_tables = [
-                r[1] for r in
-                self.spark.sql(
-                    f"SHOW TABLES IN {self.cat}.{self.silver_ns}"
-                ).collect()
-            ]
-        except Exception:
-            silver_tables = []
-
-        radar_tables = sorted(t for t in silver_tables if t.startswith("radar_"))
+        # Discover radar tables and views in silver
+        radar_tables = [t for t in self._silver_objects() if t.startswith("radar_")]
         if not radar_tables:
-            print("  [SKIP] no radar tables found in silver")
+            print("  [SKIP] no radar tables or views found in silver")
             if self.tracker:
                 self.tracker.end(rows_out=0)
             return 0

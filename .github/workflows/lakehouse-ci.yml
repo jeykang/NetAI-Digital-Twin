@@ -1,11 +1,11 @@
 name: lakehouse-ci
 
-# Monorepo-scoped: only runs on changes under the lakehouse subtree.
+# Monorepo-scoped: only runs on changes under the lakehouse subtree, or to this file.
 on:
   push:
-    paths: ["Lakehouse/Iceberg/**"]
+    paths: ["Lakehouse/Iceberg/**", ".github/workflows/lakehouse-ci.yml"]
   pull_request:
-    paths: ["Lakehouse/Iceberg/**"]
+    paths: ["Lakehouse/Iceberg/**", ".github/workflows/lakehouse-ci.yml"]
 
 defaults:
   run:
@@ -18,7 +18,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: pip install ruff pytest
+      # Helm and PyYAML are for the chart tests in tests/audit/test_deployment.py: they
+      # render the chart and check what it ships, and they are skipped without either.
+      - uses: azure/setup-helm@v4
+      - run: pip install ruff pytest pyyaml
       - name: ruff (errors-only, per ruff.toml)
         run: ruff check .
       - name: pytest (config resolution — no Spark / no live services)

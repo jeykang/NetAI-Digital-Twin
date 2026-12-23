@@ -13,6 +13,7 @@ data:
   AWS_REGION: {{ .Values.config.awsRegion | quote }}
   S3_BUCKET: {{ .Values.config.s3Bucket | quote }}
   SPARK_CATALOG_NAME: {{ .Values.config.sparkCatalogName | quote }}
+  TRINO_CATALOG_NAME: {{ .Values.config.trinoCatalogName | quote }}
   SPARK_DRIVER_MEMORY: {{ .Values.config.sparkDriverMemory | quote }}
   NVIDIA_SOURCE_PATH: {{ .Values.config.nvidiaSourcePath | quote }}
   NVIDIA_NS_BRONZE: {{ .Values.config.nvidiaNsBronze | quote }}

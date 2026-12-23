@@ -5,13 +5,14 @@ Axes:
   - control: depth (lighting-invariant, strong geometry) vs edge (appearance edges) vs
     multi (depth+edge+vis blended) — structure-preservation vs realism trade-off.
   - condition: night / rain / fog (prompt-driven appearance).
-Writes specs to cosmos_augmentation/refine_specs/<name>.json (input = 121-frame clip).
+Writes specs to cosmos_augmentation/refine_specs/<name>.json (input = 121-frame clip)
+when run as a script. Importing it (select_easy_clips.py takes PROMPTS from here)
+writes nothing.
 """
 import json, os
 
 CLIP = "/scratch/autodr_test/aug_test/inputs/02fd3a17_121.mp4"
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "refine_specs")
-os.makedirs(OUT, exist_ok=True)
 
 # CONDITION-ONLY prompts: describe ONLY lighting/weather/road-surface/sky/atmosphere,
 # NEVER vehicles/people/objects. Mentioning agents makes Cosmos hallucinate them on
@@ -48,11 +49,18 @@ CONTROLS = {
 COMBOS = [("night", "depth"), ("night", "edge"), ("night", "multi"),
           ("rain", "depth"), ("fog", "depth")]
 
-for cond, ctrl in COMBOS:
-    spec = {"prompt": PROMPTS[cond], "input_video_path": CLIP}
-    spec.update(CONTROLS[ctrl])
-    name = f"{cond}_{ctrl}"
-    with open(f"{OUT}/{name}.json", "w") as f:
-        json.dump(spec, f, indent=2)
-    print(f"wrote {name}.json  (control={ctrl})")
-print(f"{len(COMBOS)} specs -> {OUT}")
+
+def main():
+    os.makedirs(OUT, exist_ok=True)
+    for cond, ctrl in COMBOS:
+        spec = {"prompt": PROMPTS[cond], "input_video_path": CLIP}
+        spec.update(CONTROLS[ctrl])
+        name = f"{cond}_{ctrl}"
+        with open(f"{OUT}/{name}.json", "w") as f:
+            json.dump(spec, f, indent=2)
+        print(f"wrote {name}.json  (control={ctrl})")
+    print(f"{len(COMBOS)} specs -> {OUT}")
+
+
+if __name__ == "__main__":
+    main()

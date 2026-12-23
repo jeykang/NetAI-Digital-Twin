@@ -22,6 +22,10 @@ from .config import BASE_DRIVING_PROMPT, VARIATION_PROMPTS, CosmosConfig
 from .extract import ClipRecord
 
 
+class CosmosResponseError(RuntimeError):
+    """The backend answered, but not with a video."""
+
+
 @dataclass
 class GeneratedVideo:
     """Result of a single Cosmos generation call."""
@@ -34,6 +38,7 @@ class GeneratedVideo:
     video_bytes: bytes
     generation_time_s: float
     source_split: str = ""
+    source_table: str = ""           # where the source clip was selected from (lineage)
 
 
 class CosmosClient:
@@ -44,12 +49,18 @@ class CosmosClient:
         self.session = self._build_session(config.max_retries)
 
     @staticmethod
-    def _build_session(max_retries: int) -> requests.Session:
+    def _build_session(max_retries: int, backoff_factor: float = 2) -> requests.Session:
         session = requests.Session()
         retries = Retry(
             total=max_retries,
-            backoff_factor=2,
+            # A request that reached the server and then timed out is not sent again:
+            # the generation may still be running, and a second one costs as much.
+            read=0,
+            backoff_factor=backoff_factor,
             status_forcelist=[502, 503, 504],
+            # urllib3 retries a status only for idempotent methods unless told otherwise,
+            # and every inference call is a POST: without this, max_retries did nothing.
+            allowed_methods=frozenset({"GET", "POST"}),
         )
         adapter = HTTPAdapter(max_retries=retries)
         session.mount("http://", adapter)
@@ -92,8 +103,16 @@ class CosmosClient:
             timeout=self.config.timeout_seconds,
         )
         resp.raise_for_status()
-        b64_video = resp.json()["b64_video"]
-        return base64.b64decode(b64_video)
+        try:
+            video = base64.b64decode(resp.json()["b64_video"])
+        except (KeyError, TypeError, ValueError) as exc:
+            # a 200 without a video in it (an error object, a queue receipt, HTML ...)
+            raise CosmosResponseError(
+                f"no video in the response ({type(exc).__name__}: {exc}); "
+                f"it starts: {resp.text[:200]!r}") from exc
+        if not video:
+            raise CosmosResponseError("the response holds an empty video")
+        return video
 
     def transfer(
         self,
@@ -153,7 +172,8 @@ def generate_variations(
 
     For each variation name (e.g. "foggy"), looks up the prompt template
     in VARIATION_PROMPTS, calls the appropriate Cosmos model, and returns
-    a list of GeneratedVideo results.
+    a list of GeneratedVideo results. A variation whose request fails, or whose
+    response holds no video, is reported and left out; the others still run.
     """
     results: List[GeneratedVideo] = []
     model_name = client.config.model
@@ -172,7 +192,7 @@ def generate_variations(
                 video_bytes = client.video2world(input_video_b64, prompt, seed=seed)
             else:
                 video_bytes = client.text2world(prompt, seed=seed)
-        except requests.RequestException as exc:
+        except (requests.RequestException, CosmosResponseError) as exc:
             elapsed = time.perf_counter() - t0
             print(f"FAILED ({elapsed:.1f}s) — {exc}")
             continue
@@ -190,6 +210,7 @@ def generate_variations(
                 video_bytes=video_bytes,
                 generation_time_s=elapsed,
                 source_split=clip.split,
+                source_table=clip.source_table,
             )
         )
 

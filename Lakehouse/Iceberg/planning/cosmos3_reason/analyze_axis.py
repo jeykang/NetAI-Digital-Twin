@@ -30,11 +30,21 @@ SEED = 0
 
 
 def rank_norm(vals):
-    """Rank-normalize to [0,1] — the same treatment the production union applies."""
-    order = sorted(range(len(vals)), key=lambda i: vals[i])
-    out = [0.0] * len(vals)
-    for r, i in enumerate(order):
-        out[i] = r / max(1, len(vals) - 1)
+    """Rank-normalize to [0,1] — the same treatment the production union applies:
+    equal values share the mean of their ranks."""
+    n = len(vals)
+    out = [0.0] * n
+    if n < 2:
+        return out
+    order = sorted(range(n), key=lambda i: vals[i])
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and vals[order[j + 1]] == vals[order[i]]:
+            j += 1
+        for k in range(i, j + 1):
+            out[order[k]] = (i + j) / 2.0 / (n - 1)
+        i = j + 1
     return out
 
 
@@ -69,27 +79,27 @@ def boot_delta(a, b, labels, n=N_BOOT):
     return ds[int(0.025 * len(ds))], ds[int(0.975 * len(ds))]
 
 
-# nvidia_ingestion.edge_case_scorer._HOUR_DIFFICULTY, inlined so this module stays
-# detachable (no import into the base pipeline).
-_HOUR_DIFFICULTY = {**{h: 1.0 for h in range(0, 6)},
-                    **{h: 0.7 for h in [6, 7, 18, 19, 20]},
-                    **{h: 0.5 for h in [8, 9]},
-                    **{h: 0.4 for h in [16, 17]},
-                    **{h: 0.2 for h in range(10, 16)},
-                    **{h: 0.8 for h in [21, 22, 23]}}
-
-
 def load_darkness():
     """time_of_day axis — the OTHER half of the production perceptual leg.
 
     Without it the 'production' comparison is a strawman: cosmos3 plainly reacts to
     lighting and weather, so it could look additive purely by re-deriving darkness,
     which production already has for free from metadata.
+
+    Same estimate as production (nvidia_ingestion/daylight.py, plain Python): the
+    measured sky value where sky_brightness_runner.py has written one, else the
+    sun's elevation for the clip's country, month and hour.
     """
+    repo = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+    if repo not in sys.path:
+        sys.path.append(repo)
+    from nvidia_ingestion.daylight import clip_darkness
+
+    sky = load_axis(".sky", "sky_value")
     t = pq.read_table(os.path.join(cs.ROOT, "metadata", "data_collection.parquet"),
-                      columns=["clip_id", "hour_of_day"]).to_pydict()
-    return {c: _HOUR_DIFFICULTY.get(h, 0.3)
-            for c, h in zip(t["clip_id"], t["hour_of_day"])}
+                      columns=["clip_id", "hour_of_day", "month", "country"]).to_pydict()
+    return {c: clip_darkness(h, m, co, sky.get(c))[0]
+            for c, h, m, co in zip(t["clip_id"], t["hour_of_day"], t["month"], t["country"])}
 
 
 def load_axis(subdir, col):

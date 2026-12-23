@@ -5,7 +5,8 @@
 
 Rows are serving modes (open-loop over recorded logs, open-loop over each Cosmos augmentation,
 closed-loop over NVIDIA's NuRec scenes, over our NuRec twins, over our HUGS twins); columns are
-the recording condition from the dataset's hour_of_day (episodes.condition_of). A cell shows
+the recording condition (episodes.condition_of: measured sky brightness, else the sun's
+position for the clip's country, month and hour). A cell shows
 its episode count and clips; closed-loop cells also show how many of those clips have at least
 one rollout in eval.rollout (evaluation/rollouts.py). Counts come from the same parquet files
 nvidia_ingestion/build_episode_tables.py lands, with the same de-duplication, so they match

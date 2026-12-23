@@ -15,8 +15,9 @@ import glob
 import io
 import math
 import os
+import sys
 import zipfile
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, FrozenSet, List, Optional, Sequence
 
 import pyarrow.parquet as pq
 
@@ -55,6 +56,29 @@ class NvidiaAdapter:
         self.root = root
         self._chunk_of: Dict[str, str] = {}
         self._dims: Dict[str, tuple] = {}
+        self._blocked: Optional[FrozenSet[str]] = None
+
+    def blocked(self) -> FrozenSet[str]:
+        """Clips that must not be read although their files are on disk: removed by the
+        publisher, or left behind without an index entry (nvidia_ingestion/withdrawn.py).
+
+        Read once per adapter. When this directory was shipped without the rest of the
+        repository the list is not there; the slice then comes from the current
+        release and nothing needs filtering, which is said once.
+        """
+        if self._blocked is None:
+            repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            if repo not in sys.path:
+                sys.path.append(repo)
+            try:
+                from nvidia_ingestion.withdrawn import withdrawn_clip_ids
+            except ImportError:
+                print("[adapter] nvidia_ingestion.withdrawn is not importable here: "
+                      "clips removed upstream are not filtered", file=sys.stderr)
+                self._blocked = frozenset()
+            else:
+                self._blocked = frozenset(withdrawn_clip_ids(self.root))
+        return self._blocked
 
     # ── discovery ────────────────────────────────────────────────────────────
     _CLIP_CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".clip_list.json")
@@ -65,20 +89,26 @@ class NvidiaAdapter:
         The underlying glob walks ~33k files over NFS; through a Docker bind-mount
         that took minutes and looked like a hang. Cache it — delete
         `.clip_list.json` after the dataset changes.
+
+        The cache holds what is on disk. Clips that are not part of the published
+        dataset any more (`blocked`) are left out of what is returned.
         """
         import json
+        ids = None
         if os.path.exists(self._CLIP_CACHE):
             try:
-                return json.load(open(self._CLIP_CACHE))
+                ids = json.load(open(self._CLIP_CACHE))
             except Exception:
                 pass
-        ids = sorted(os.path.basename(p).split(".")[0]
-                     for p in glob.glob(f"{self.root}/labels/egomotion/*/*.egomotion.parquet"))
-        try:
-            json.dump(ids, open(self._CLIP_CACHE, "w"))
-        except Exception:
-            pass
-        return ids
+        if ids is None:
+            ids = sorted(os.path.basename(p).split(".")[0]
+                         for p in glob.glob(f"{self.root}/labels/egomotion/*/*.egomotion.parquet"))
+            try:
+                json.dump(ids, open(self._CLIP_CACHE, "w"))
+            except Exception:
+                pass
+        blocked = self.blocked()
+        return [c for c in ids if c not in blocked] if blocked else ids
 
     def _chunk(self, clip_id: str) -> Optional[str]:
         """Chunk id for a clip, taken from its egomotion path."""
@@ -175,6 +205,8 @@ class NvidiaAdapter:
 
     # ── entry point ──────────────────────────────────────────────────────────
     def load(self, clip_id: str) -> Optional[Scenario]:
+        if clip_id in self.blocked():
+            return None             # named in a clip list, but not part of the dataset
         ego = self._ego(clip_id)
         if len(ego) < 10:
             return None

@@ -1,6 +1,11 @@
 
 > [!NOTE]
-> Replace `localhost` with your machine's IP address if necessary.
+> The stack's ports listen on `127.0.0.1` only, so `localhost` below means the machine
+> that runs Compose. From another machine, open an SSH tunnel
+> (`ssh -L 8088:localhost:8088 -L 9001:localhost:9001 <host>`) and keep using `localhost`.
+> To publish the ports on a network address instead, set `LAKEHOUSE_BIND_ADDR` in `.env`
+> and change the default passwords; the stack refuses to start otherwise. Trino and the
+> Spark UI have no login and have their own switches. See `.env.example`.
 
 # Version Check
 
@@ -8,7 +13,7 @@
 
 | Software | Version | Repository / Base Image |
 | --- | --- | --- |
-| **Apache Polaris** | Compose image tag | `apache/polaris` |
+| **Apache Polaris** | `1.5.0` (`POLARIS_VERSION`) | `apache/polaris` |
 | **MinIO** | `2025-09-07T16-13-09Z` | `quay.io/minio/minio` |
 | **Apache Spark** | `3.5.5` | `tabulario/spark-iceberg` |
 | **Scala** | `2.12.18` | `tabulario/spark-iceberg` |
@@ -85,12 +90,30 @@ You can verify the installed software versions using the following commands:
 3. **Verify initial provisioning**
 
     ```bash
-    docker compose ps --all polaris-bootstrap setup_bucket polaris-setup
+    docker compose ps --all preflight polaris-bootstrap setup_bucket polaris-setup
     ```
 
-    The three one-shot services should exit successfully. The bucket and named
+    The four one-shot services should exit successfully. `preflight` fails, and no
+    service that publishes a port starts, when the ports are published beyond this
+    machine while the default passwords are still in use (`docker compose logs
+    preflight` names them). The bucket and named
     Polaris catalog are created during setup. Open the MinIO console at
     `http://localhost:9001` to inspect the configured bucket.
+
+    `polaris-bootstrap` also succeeds when `polaris_pg_data/` already holds the
+    catalog. It fails, and Polaris does not start, when that catalog was created by
+    a Polaris release with another database schema: the log then says `Incompatible
+    JDBC schema version`. `.env.example` explains which release goes with which
+    catalog (`POLARIS_VERSION`).
+
+    Polaris is started with `polaris.features.PURGE_VIEW_METADATA_ON_DROP=false`
+    (`docker-compose.yml`, and the Helm chart). With their defaults, Polaris 1.3.0
+    and 1.5.0 answer `Unable to purge entity` to every `DROP VIEW`, and the Gold
+    stage drops the score-selected views of earlier runs that it no longer rebuilds;
+    it ends with an error that names this setting when the catalog refuses. A stack
+    that is already running takes the setting when `./start.sh` runs again, which
+    recreates the `polaris` container. A dropped view leaves its metadata files in
+    the bucket.
 
 4. **Verify Spark can read the catalog**
 
@@ -102,3 +125,37 @@ You can verify the installed software versions using the following commands:
     on port 4040 while the application is running. Compose stores the MinIO
     objects in `minio_data/` and the PostgreSQL-backed Polaris catalog in
     `polaris_pg_data/` alongside the Compose file.
+
+5. **Query through Trino (optional)**
+
+    ```bash
+    docker compose exec trino trino --execute "SHOW SCHEMAS FROM iceberg"
+    docker compose exec trino trino --execute "SELECT count(*) FROM iceberg.nvidia_gold.camera"
+    ```
+
+    Trino reads the tables of the catalog, also those whose names are not all lower
+    case (`iceberg.rest-catalog.case-insensitive-name-matching` in
+    `trino/etc/catalog/iceberg.properties`), and the Silver and Gold layers of
+    `nvidia_ingestion`.
+
+    Silver and Gold are Iceberg views, and a view carries its SQL per engine. Spark
+    stores a Spark text only, and for such a view Trino answers
+    `Cannot read unsupported dialect 'spark'`. The Silver and Gold stages therefore
+    store the query a second time, written for Trino
+    (`nvidia_ingestion/trino_views.py`), and print how many views carry it:
+
+    - Views built before this keep their Spark text, and stay unreadable from Trino,
+      until the stages run again (`python -m nvidia_ingestion.pipeline --silver --gold`).
+      The Gold stage scores the clips again and replaces `clip_scores`, so give it
+      the options of the run that built the views (`--backend`, `--top-pct`).
+    - The text for Trino names the catalog as Trino knows it: the file name of its
+      properties file under `trino/etc/catalog/`, `iceberg` here. Set
+      `TRINO_CATALOG_NAME` when that differs from `SPARK_CATALOG_NAME`; `off` stores
+      no text for Trino.
+    - While a stage rebuilds a view, Trino can answer with the error above for that
+      view for a moment. A view that could not be given its text for Trino is named in
+      a `[WARN]` line; the run does not fail for it, since Spark reads the view either
+      way.
+    - Other views created from Spark (the legacy `transform_silver.py`, `build_gold.py`
+      and `full_ingest.py`, the benchmark scripts) carry a Spark text only. From Trino,
+      query the tables behind them.

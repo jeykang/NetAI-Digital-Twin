@@ -53,6 +53,9 @@ from adapters import NvidiaAdapter, NVIDIA_ROOT  # noqa: E402
 from evaluator import decision_times, HORIZON_S, HISTORY_S, DECISION_FRACS  # noqa: E402
 
 ROOT_REPO = os.path.dirname(HERE)
+if ROOT_REPO not in sys.path:
+    sys.path.append(ROOT_REPO)      # for nvidia_ingestion.daylight (plain Python, no Spark)
+from nvidia_ingestion.daylight import condition_label  # noqa: E402
 META = "/mnt/netai-e2e/nvidia-physicalai-av-subset/metadata/data_collection.parquet"
 MANIFEST = os.path.join(ROOT_REPO, "cosmos_augmentation", "batch_manifest.json")
 SIM_SCENES = os.path.join(HERE, "alpasim", "repo", "data", "scenes", "sim_scenes.csv")
@@ -62,17 +65,16 @@ NUREC_OUT = os.path.join(HERE, "nurec", "out")
 HUGSIM_SCENES = os.path.join(HERE, "hugsim", "data", "scenes", "pai")
 NCORE_STAGED = os.path.join(HERE, "ncore", "staged")
 
-# Recording condition from hour_of_day, the same bands edge_case_scorer's
-# time-of-day axis uses (see _time_of_day_score there): night is the hard end.
-def condition_of(hour) -> str:
-    if hour is None:
-        return "unknown"
-    h = int(hour)
-    if h <= 5 or h >= 21:          # _HOUR_DIFFICULTY 1.0 (0-5) and 0.8 (21-23)
-        return "night"
-    if h in (6, 7, 18, 19, 20):    # 0.7
-        return "dawn_dusk"
-    return "day"                   # 8-17
+SKY = os.path.join(os.path.dirname(os.path.dirname(META)), ".sky", "sky_brightness.parquet")
+
+
+# Recording condition, from the same darkness estimate edge_case_scorer's perceptual
+# axis uses (nvidia_ingestion/daylight.py): the sky measured on the clip's footage
+# where sky_brightness_runner.py has written one, else the sun's elevation for the
+# clip's country, month and hour. hour_of_day alone is not enough: the same hour is
+# night in December and day in June, and month 1 with hour 0 is a placeholder.
+def condition_of(hour, month=None, country=None, sky=None) -> str:
+    return condition_label(hour, month, country, sky)
 
 
 SERVING_MODE = {"decision_window": "openloop-mfpdms", "aug_window": "augmented-openloop",
@@ -277,12 +279,19 @@ def main():
     if not rows:
         sys.exit("nothing to write")
 
-    # recording condition from the dataset's own metadata (hour_of_day)
+    # recording condition: measured sky brightness where available, else the sun's
+    # position from the dataset's own metadata (country, month, hour_of_day)
     cond = {}
     if os.path.exists(META):
         need = {r["clip_id"] for r in rows}
-        t = pq.read_table(META, columns=["clip_id", "hour_of_day"]).to_pydict()
-        cond = {c: condition_of(h) for c, h in zip(t["clip_id"], t["hour_of_day"]) if c in need}
+        sky = {}
+        if os.path.exists(SKY):
+            s = pq.read_table(SKY, columns=["clip_id", "sky_value"]).to_pydict()
+            sky = dict(zip(s["clip_id"], s["sky_value"]))
+        t = pq.read_table(META, columns=["clip_id", "hour_of_day", "month", "country"]).to_pydict()
+        cond = {c: condition_of(h, m, co, sky.get(c))
+                for c, h, m, co in zip(t["clip_id"], t["hour_of_day"], t["month"], t["country"])
+                if c in need}
     for r in rows:
         r["condition"] = cond.get(r["clip_id"], "unknown")
         r["scenario_id"] = scenario_id(r["condition"], r["augmentation"], r["serving_mode"])

@@ -22,6 +22,7 @@ Tables produced:
 import glob
 import io
 import os
+import tempfile
 from itertools import islice
 import zipfile
 from typing import Dict, List, Optional
@@ -31,6 +32,7 @@ import pyarrow.parquet as pq
 
 from .benchmark import BenchmarkTracker
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
+from .table_updates import StagedLoad
 
 try:
     import DracoPy
@@ -199,11 +201,16 @@ class NvidiaBronzeIngester:
         """Read parquets from zip archives in batches, write to Iceberg.
 
         Processes *batch_size* zips at a time: extract matching parquets to a
-        local temp directory (with optional transform), let Spark read them
-        natively (parallel I/O across all cores), and append to the Iceberg
-        table.  This avoids loading the entire dataset into a single Arrow
-        table which doesn't scale beyond a few GB.
+        local temp directory (with optional transform) and let Spark read them
+        natively (parallel I/O across all cores).  This avoids loading the
+        entire dataset into a single Arrow table which doesn't scale beyond a
+        few GB.
+
+        The batches are collected on a branch of the table and published in one
+        step after the last one (see StagedLoad), so a run that fails part-way
+        leaves the table as it was instead of holding only the first batches.
         """
+        import gc
         import shutil
 
         zips = self._zip_paths(subdir)
@@ -219,69 +226,70 @@ class NvidiaBronzeIngester:
         total_rows_out = 0
         total_bytes_in = 0
         total_parquets = 0
-        table_created = False
-
+        load = StagedLoad(self.spark, full)
+        # TMPDIR moves this: a batch of lidar zips needs tens of GB of local disk
+        tmp_dir = os.path.join(tempfile.gettempdir(), f"_bronze_staging_{table}")
+        # Iceberg takes the codec of its data files from this setting (or the table's
+        # write.parquet.compression-codec); spark.sql.parquet.compression.codec does
+        # not reach them.
+        codec_key = "spark.sql.iceberg.compression-codec"
+        prev_codec = self.spark.conf.get(codec_key, None) if compression_override else None
         if compression_override:
-            prev = self.spark.conf.get("spark.sql.parquet.compression.codec")
-            self.spark.conf.set("spark.sql.parquet.compression.codec", compression_override)
+            self.spark.conf.set(codec_key, compression_override)
 
-        for batch_start in range(0, len(zips), batch_size):
-            batch_zips = zips[batch_start:batch_start + batch_size]
-            batch_num = batch_start // batch_size + 1
-            total_batches = (len(zips) + batch_size - 1) // batch_size
+        try:
+            for batch_start in range(0, len(zips), batch_size):
+                batch_zips = zips[batch_start:batch_start + batch_size]
+                batch_num = batch_start // batch_size + 1
+                total_batches = (len(zips) + batch_size - 1) // batch_size
 
-            # Extract parquets from this batch of zips to a temp dir
-            tmp_dir = f"/tmp/_bronze_staging_{table}"
-            if os.path.exists(tmp_dir):
-                shutil.rmtree(tmp_dir)
-            os.makedirs(tmp_dir)
+                # Extract parquets from this batch of zips to a temp dir
+                if os.path.exists(tmp_dir):
+                    shutil.rmtree(tmp_dir)
+                os.makedirs(tmp_dir)
 
-            batch_tables: List[pa.Table] = []
-            for zp in batch_zips:
-                total_bytes_in += os.path.getsize(zp)
-                members = _read_parquets_from_zip(zp, suffix_filter)
-                if self._limit_clips:
-                    members = islice(members, self._limit_clips)
-                for fname, tbl in members:
-                    if transform_fn:
-                        tbl = transform_fn(tbl)
-                    batch_tables.append(tbl)
+                batch_tables: List[pa.Table] = []
+                for zp in batch_zips:
+                    total_bytes_in += os.path.getsize(zp)
+                    members = _read_parquets_from_zip(zp, suffix_filter)
+                    if self._limit_clips:
+                        members = islice(members, self._limit_clips)
+                    for fname, tbl in members:
+                        if transform_fn:
+                            tbl = transform_fn(tbl)
+                        batch_tables.append(tbl)
 
-            if not batch_tables:
-                continue
+                if not batch_tables:
+                    continue
 
-            # Write batch to temp parquet files, then let Spark read them
-            combined = _concat_arrow_tables(batch_tables)
-            n_pq = len(batch_tables)
-            total_parquets += n_pq
-            total_rows_in += combined.num_rows
-            del batch_tables
+                # Write batch to temp parquet files, then let Spark read them
+                combined = _concat_arrow_tables(batch_tables)
+                n_pq = len(batch_tables)
+                total_parquets += n_pq
+                total_rows_in += combined.num_rows
+                del batch_tables
 
-            pq.write_table(combined, os.path.join(tmp_dir, "part-0.parquet"))
-            del combined
-            import gc; gc.collect()
+                pq.write_table(combined, os.path.join(tmp_dir, "part-0.parquet"))
+                del combined
+                gc.collect()
 
-            df = self.spark.read.parquet(f"file://{tmp_dir}")
+                load.write(self.spark.read.parquet(f"file://{tmp_dir}"))
 
-            if not table_created:
-                df.writeTo(full).using("iceberg").tableProperty(
-                    "format-version", "2"
-                ).createOrReplace()
-                table_created = True
-            else:
-                df.writeTo(full).append()
+                print(f"    batch {batch_num}/{total_batches}: "
+                      f"{n_pq} parquets from {len(batch_zips)} zips", flush=True)
 
-            print(f"    batch {batch_num}/{total_batches}: "
-                  f"{n_pq} parquets from {len(batch_zips)} zips", flush=True)
-
+            if load.started:
+                total_rows_out = load.publish(expected_rows=total_rows_in)
+        except BaseException:
+            load.abort()
+            raise
+        finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+            if compression_override and prev_codec is None:
+                self.spark.conf.unset(codec_key)
+            elif compression_override:
+                self.spark.conf.set(codec_key, prev_codec)
 
-
-        if compression_override:
-            self.spark.conf.set("spark.sql.parquet.compression.codec", prev)
-
-        if table_created:
-            total_rows_out = self.spark.table(full).count()
         if self.tracker:
             self.tracker.end(rows_in=total_rows_in, rows_out=total_rows_out,
                              bytes_in=total_bytes_in, zips=len(zips),

@@ -76,7 +76,7 @@ spec:
       restartPolicy: OnFailure
       containers:
         - name: mc
-          image: {{ .Values.minio.clientImage | quote }}
+          image: {{ .Values.minio.clientImage | default .Values.minio.image | quote }}
           envFrom: {{- include "lakehouse.envFrom" . | nindent 12 }}
           command:
             - sh

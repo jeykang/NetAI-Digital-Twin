@@ -13,7 +13,10 @@ for comparing models on identical clips, and NOT a random sample of the cohort â
 so when reporting.
 
 Uses only the cached clip index (`planning/cosmos3_reason/.clip_index.json`), so it
-works while the NFS mount is down.
+works while the NFS mount is down. That cache lists the files on disk, and the local
+copy holds clips that are not part of the published dataset any more: those on
+`nvidia_ingestion/withdrawn_clips.csv` are never picked (with `--dataset-root`, the
+lists an audit wrote under `<root>/.withdrawn` are applied too).
 
     python plan_slice.py --chunks 6 --per-chunk 10 --out slice_manifest.json
 """
@@ -24,9 +27,14 @@ import collections
 import json
 import os
 import random
+import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 INDEX = os.path.join(HERE, "..", "..", "planning", "cosmos3_reason", ".clip_index.json")
+REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+if REPO not in sys.path:
+    sys.path.append(REPO)       # nvidia_ingestion.withdrawn: plain Python, no Spark
+from nvidia_ingestion.withdrawn import withdrawn_clip_ids  # noqa: E402
 CAM4 = ["camera_cross_left_120fov", "camera_front_wide_120fov",
         "camera_cross_right_120fov", "camera_front_tele_30fov"]
 CAM7 = CAM4 + ["camera_rear_left_70fov", "camera_rear_right_70fov",
@@ -41,12 +49,20 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--index", default=INDEX)
     ap.add_argument("--out", default=os.path.join(HERE, "slice_manifest.json"))
+    ap.add_argument("--dataset-root", default=None,
+                    help="also apply the lists under <root>/.withdrawn (needs the mount)")
     a = ap.parse_args()
 
     idx = json.load(open(a.index))
+    blocked = withdrawn_clip_ids(a.dataset_root)
+    left_out = sorted(set(idx) & blocked)
+    if left_out:
+        print(f"[plan] left out {len(left_out)} clip(s) on disk that are not part of the "
+              "published dataset")
     by_chunk = collections.defaultdict(list)
     for cid, path in idx.items():
-        by_chunk[path.split("chunk_")[1][:4]].append(cid)
+        if cid not in blocked:
+            by_chunk[path.split("chunk_")[1][:4]].append(cid)
 
     # prefer well-populated chunks, then spread the picks evenly across the dataset
     dense = sorted((c for c in by_chunk if len(by_chunk[c]) >= a.per_chunk), key=int)

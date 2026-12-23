@@ -7,6 +7,10 @@
 #
 # Output: <NFS>/.perception_bevfusion/bevfusion_shard_NN_of_02.parquet
 # (kept separate from the retired YOLO scorer's .perception/ — see §12).
+#
+# Clips withdrawn upstream (nvidia_ingestion/withdrawn_clips.csv) and clips that
+# nvidia_ingestion.audit_local_copy listed under <NFS>/.withdrawn are not read.
+# The image has to contain the current runner.py: rebuild it after pulling.
 set -u
 cd "$(dirname "${BASH_SOURCE[0]}")/.."          # -> Lakehouse/Iceberg
 ROOT="$PWD"
@@ -22,6 +26,7 @@ run_shard () {  # $1=device  $2=shard_id
     -v "$ROOT/netai-e2e:/mnt/netai-e2e" \
     -v "$ROOT/bevfusion/checkpoints:/workspace/checkpoints:ro" \
     -v "$ROOT/bevfusion/cohort:/work/cohort:ro" \
+    -v "$ROOT/nvidia_ingestion/withdrawn_clips.csv:/work/withdrawn_clips.csv:ro" \
     --entrypoint bash netai/bevfusion-runner:latest -c "
       setpriv --reuid=1000 --regid=1007 --clear-groups env HOME=/tmp \
         python /workspace/runner.py \
@@ -29,6 +34,7 @@ run_shard () {  # $1=device  $2=shard_id
           --config $CFG --checkpoint $CKPT \
           --frames-per-clip $N --score-thr $THR \
           --shard-id $2 --n-shards 2 --resume \
+          --exclude-list /work/withdrawn_clips.csv \
           --output-dir $OUTDIR \
           --nfs-root /mnt/netai-e2e/nvidia-physicalai-av-subset 2>&1
     "

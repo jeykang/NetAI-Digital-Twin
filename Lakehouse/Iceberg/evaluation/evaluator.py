@@ -17,7 +17,7 @@ import os
 import time
 from typing import Dict, List, Optional, Sequence
 
-from metrics import Pose, mf_pdms
+from metrics import Pose, mf_pdms, segment_headings
 from scenario import Observation, Scenario
 
 DECISION_FRACS = (0.3, 0.5, 0.7)   # same convention as the difficulty runners
@@ -28,6 +28,10 @@ DECISION_FRACS = (0.3, 0.5, 0.7)   # same convention as the difficulty runners
 HORIZON_S = float(os.environ.get("EVAL_HORIZON_S", "4.0"))
 DT_S = float(os.environ.get("EVAL_DT_S", "0.5"))
 HISTORY_S = 2.0                    # NAVSIM conditions on 2 s of history
+# A decision the policy or the metrics cannot handle is skipped, not fatal. But this
+# many failures before a single clip has been scored means the policy itself is
+# broken, and the run stops with the error instead of grinding through every clip.
+ABORT_AFTER_FAILURES = 25
 
 
 def _observation(sc: Scenario, t0_us: int) -> Optional[Observation]:
@@ -57,12 +61,11 @@ def _to_world(obs: Observation, traj) -> List[Pose]:
     e = obs.ego_state
     c, s = math.cos(e.yaw), math.sin(e.yaw)
     pts = [(e.x + c * px - s * py, e.y + s * px + c * py) for px, py in traj]
-    poses, prev = [], (e.x, e.y)
-    for k, (wx, wy) in enumerate(pts):
-        yaw = math.atan2(wy - prev[1], wx - prev[0]) if (wx, wy) != prev else e.yaw
-        poses.append(Pose(obs.t0_us + int((k + 1) * obs.dt_s * 1e6), wx, wy, yaw))
-        prev = (wx, wy)
-    return poses
+    # A waypoint that barely moves keeps the heading the plan had on its way there
+    # (the ego's own at t0 if the plan never moves at all).
+    yaws = segment_headings([(e.x, e.y)] + pts, start_heading=e.yaw)
+    return [Pose(obs.t0_us + int((k + 1) * obs.dt_s * 1e6), wx, wy, yaw)
+            for k, ((wx, wy), yaw) in enumerate(zip(pts, yaws))]
 
 
 def human_future(sc: Scenario, t0_us: int, n: int, dt_s: float) -> List[Pose]:
@@ -112,12 +115,24 @@ def decision_times(sc: Scenario, require_sensors: bool = False) -> List[int]:
     return [lo + int(f * (usable - lo)) for f in DECISION_FRACS]
 
 
-def evaluate_scenario(policy, sc: Scenario) -> Optional[dict]:
+def _failure(clip_id: str, t0_us: Optional[int], stage: str, exc: BaseException) -> dict:
+    """Describe (and print) one decision or clip that could not be scored."""
+    record = {"clip_id": clip_id, "t0_us": None if t0_us is None else int(t0_us),
+              "stage": stage, "error": f"{type(exc).__name__}: {exc}"[:300]}
+    where = "" if t0_us is None else f" t0={int(t0_us)}"
+    print(f"  [WARN] {stage} {clip_id[:8]}{where}: {record['error'][:150]}", flush=True)
+    return record
+
+
+def evaluate_scenario(policy, sc: Scenario, failures: Optional[list] = None) -> Optional[dict]:
     """Mean MF-PDMS over this clip's decision times.
 
     The per-decision scores ride along under `_decisions` (one dict per scored decision point,
     keyed by the same episode_id as nvidia_gold.episode's decision windows); run_eval.py strips
     them from the per-clip row and writes them only with --per-decision.
+
+    A decision on which the policy raises, or returns something the metrics cannot score, is
+    skipped like one for which it returns None, and described in `failures` when a list is given.
     """
     t_start = time.time()
     rows, plan_s, decisions = [], [], []
@@ -131,14 +146,28 @@ def evaluate_scenario(policy, sc: Scenario) -> Optional[dict]:
         if len(human) < obs.n_steps:
             continue
         _tp = time.time()
-        traj = (policy.plan(obs, sc) if getattr(policy, "needs_scenario", False)
-                else policy.plan(obs))
+        try:
+            traj = (policy.plan(obs, sc) if getattr(policy, "needs_scenario", False)
+                    else policy.plan(obs))
+        except Exception as exc:
+            plan_s.append(time.time() - _tp)
+            record = _failure(sc.clip_id, t0, "plan", exc)
+            if failures is not None:
+                failures.append(record)
+            continue
         plan_s.append(time.time() - _tp)
         if traj is None or len(traj) < obs.n_steps:
             continue
-        poses = _to_world(obs, list(traj)[:obs.n_steps])
-        rows.append(mf_pdms(poses, human, history_poses(obs), sc.agents,
-                            sc.ego_length, sc.ego_width))
+        try:
+            poses = _to_world(obs, list(traj)[:obs.n_steps])
+            scores = mf_pdms(poses, human, history_poses(obs), sc.agents,
+                             sc.ego_length, sc.ego_width)
+        except Exception as exc:
+            record = _failure(sc.clip_id, t0, "score", exc)
+            if failures is not None:
+                failures.append(record)
+            continue
+        rows.append(scores)
         decisions.append({"episode_id": f"{sc.clip_id}:decision:{int(t0)}:{'s' if req else 'a'}",
                           "t0_us": int(t0), "decision_frac": DECISION_FRACS[k_dec],
                           **{k: float(rows[-1][k]) for k in keys}})
@@ -158,20 +187,26 @@ def evaluate_scenario(policy, sc: Scenario) -> Optional[dict]:
     return out
 
 
-def _score_one(cid: str) -> Optional[dict]:
+def _score_one(cid: str):
+    """(row or None, failures) for one clip. A problem confined to the clip never raises."""
     _t = time.time()
     try:
         sc = _W["adapter"].load(cid)
     except Exception as e:
         print(f"  [WARN] load {cid[:8]}: {str(e)[:70]}", flush=True)
-        return None
+        return None, []
     load_s = time.time() - _t
     if sc is None:
-        return None
-    row = evaluate_scenario(_W["policy"], sc)
+        return None, []
+    failures: List[dict] = []
+    try:
+        row = evaluate_scenario(_W["policy"], sc, failures)
+    except Exception as exc:
+        failures.append(_failure(cid, None, "clip", exc))
+        row = None
     if row is not None:
         row["scenario_load_s"] = round(load_s, 4)
-    return row
+    return row, failures
 
 
 _W: dict = {}
@@ -182,24 +217,41 @@ def _init_worker(adapter, policy):
 
 
 def evaluate(policy, adapter, clip_ids: Sequence[str], progress_every: int = 200,
-             workers: int = 1) -> List[dict]:
+             workers: int = 1, on_row=None, failures: Optional[list] = None) -> List[dict]:
     """Score every clip. Loading is NFS-I/O-bound (~0.9 s/clip) while scoring is
-    ~0.016 s/clip, so `workers` is almost pure speedup up to the mount's limit."""
+    ~0.016 s/clip, so `workers` is almost pure speedup up to the mount's limit.
+
+    `on_row(row)` is called in this process as soon as a clip has been scored, so the
+    caller can save results while a long run is still going. Decisions that raised are
+    skipped; each one is described in `failures` when a list is passed in. The run
+    stops only when ABORT_AFTER_FAILURES of them arrive before any clip was scored.
+    """
     rows: List[dict] = []
+    failed = failures if failures is not None else []
+
+    def take(result):
+        row, errors = result
+        failed.extend(errors)
+        if row:
+            rows.append(row)
+            if on_row is not None:
+                on_row(row)
+        elif not rows and len(failed) >= ABORT_AFTER_FAILURES:
+            raise RuntimeError(
+                f"{len(failed)} decisions failed before any clip was scored; "
+                f"the last one: {failed[-1]['stage']}: {failed[-1]['error']}")
+
     if workers and workers > 1:
         import multiprocessing as mp
         with mp.Pool(workers, initializer=_init_worker, initargs=(adapter, policy)) as pool:
             for i, r in enumerate(pool.imap_unordered(_score_one, clip_ids, chunksize=4)):
-                if r:
-                    rows.append(r)
+                take(r)
                 if progress_every and (i + 1) % progress_every == 0:
                     print(f"[eval] {i+1}/{len(clip_ids)} clips, {len(rows)} scored", flush=True)
         return rows
     _init_worker(adapter, policy)
     for i, cid in enumerate(clip_ids):
-        r = _score_one(cid)
-        if r:
-            rows.append(r)
+        take(_score_one(cid))
         if progress_every and (i + 1) % progress_every == 0:
             print(f"[eval] {i+1}/{len(clip_ids)} clips, {len(rows)} scored", flush=True)
     return rows

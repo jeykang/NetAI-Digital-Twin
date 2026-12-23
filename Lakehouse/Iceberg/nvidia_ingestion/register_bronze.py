@@ -30,7 +30,7 @@ from typing import Dict, List, Optional
 
 from .parquet_registration import add_parquet_files, register_batches
 from .benchmark import BenchmarkTracker
-from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
+from .config import DEFAULT_FUSE_ROOT, NvidiaPipelineConfig, build_spark_session, create_namespaces
 
 
 # ---------------------------------------------------------------------------
@@ -83,6 +83,25 @@ class BronzeRegistrar:
     def _append_files(self, staged_table, source: str | list[str]) -> None:
         add_parquet_files(self.spark, staged_table, source)
 
+    def _s3_filesystem(self, uri: str):
+        """Hadoop FileSystem and Path for an s3a:// URI."""
+        jvm = self.spark._jvm
+        fs = jvm.org.apache.hadoop.fs.FileSystem.get(
+            jvm.java.net.URI(uri), self.spark._jsc.hadoopConfiguration())
+        return fs, jvm.org.apache.hadoop.fs.Path(uri)
+
+    def _s3_source(self, table: str, s3_prefix: str) -> Optional[str]:
+        """URI of a table's uploaded files, or None when nothing was uploaded for it.
+
+        The upload skips a metadata file that the local dataset does not have (for
+        example `sensor_presence.parquet`, renamed in release 26.03), so its prefix
+        does not exist. Registering it anyway raised on the missing path and stopped
+        the whole S3 registration before any sensor table.
+        """
+        uri = f"s3a://{self.config.storage.bucket}/{s3_prefix}/{table}/"
+        fs, path = self._s3_filesystem(uri)
+        return uri if fs.exists(path) else None
+
     # -- Bare Parquet registration ---------------------------------------------
 
     def register_bare_parquets(self, mode: str = "fuse", s3_prefix: str = "nvidia_bronze") -> Dict[str, int]:
@@ -104,7 +123,13 @@ class BronzeRegistrar:
                 uri = f"file://{src_path}"
                 bytes_in = os.path.getsize(src_path)
             else:
-                uri = f"s3a://{self.config.storage.bucket}/{s3_prefix}/{table}/"
+                uri = self._s3_source(table, s3_prefix)
+                if uri is None:
+                    print(f"  [SKIP] nothing uploaded under {s3_prefix}/{table}/")
+                    results[table] = 0
+                    if self.tracker:
+                        self.tracker.end()
+                    continue
                 bytes_in = 0
 
             rows = self._register(table, uri)
@@ -135,7 +160,13 @@ class BronzeRegistrar:
                 parquets = sorted(glob.glob(os.path.join(src_dir, "*.parquet")))
                 bytes_in = sum(os.path.getsize(p) for p in parquets)
             else:
-                uri = f"s3a://{self.config.storage.bucket}/{s3_prefix}/{table}/"
+                uri = self._s3_source(table, s3_prefix)
+                if uri is None:
+                    print(f"  [SKIP] nothing uploaded under {s3_prefix}/{table}/")
+                    results[table] = 0
+                    if self.tracker:
+                        self.tracker.end()
+                    continue
                 bytes_in = 0
 
             rows = self._register(table, uri)
@@ -173,7 +204,7 @@ class BronzeRegistrar:
 
     def register_fuse_sensor(
         self, table: str, sensor_subdir: str, suffix_filter: str = ".parquet",
-        fuse_root: str = "/mnt/nvidia-fuse", batch_size: int = 5000,
+        fuse_root: str = DEFAULT_FUSE_ROOT, batch_size: int = 5000,
     ) -> int:
         """Import FUSE files in batches while retaining their mounted paths."""
         if self.tracker:
@@ -343,8 +374,26 @@ class BronzeRegistrar:
 
     # -- Full registration orchestrators ----------------------------------------
 
-    def register_all_fuse(self, fuse_root: str = "/mnt/nvidia-fuse") -> Dict[str, int]:
-        """Register all Bronze tables from FUSE-mounted sources."""
+    def register_all_fuse(self, fuse_root: str = DEFAULT_FUSE_ROOT) -> Dict[str, int]:
+        """Register all Bronze tables from FUSE-mounted sources.
+
+        Raises FileNotFoundError when nothing is mounted under `fuse_root`. Returning
+        zero rows for every sensor instead left the tables of an earlier registration
+        in place, and Silver and Gold then ran on old or missing sensor data.
+        """
+        sensor_dirs = [d for group in ("labels/egomotion", "lidar/lidar_top_360fov")
+                       for d in self._find_fuse_dirs(group, fuse_root)]
+        for group in ("radar", "camera"):
+            group_root = os.path.join(fuse_root, group)
+            if os.path.isdir(group_root):
+                sensor_dirs += [d for sensor in sorted(os.listdir(group_root))
+                                for d in self._find_fuse_dirs(f"{group}/{sensor}", fuse_root)]
+        if not sensor_dirs:
+            raise FileNotFoundError(
+                f"no mounted sensor archives under {fuse_root!r}: nothing would be registered. "
+                f"Mount them there first (python -m nvidia_ingestion.fuse_mount mount --all "
+                f"--fuse-root {fuse_root}), or pass the root they are mounted under with "
+                f"--fuse-root / NVIDIA_FUSE_ROOT.")
         results = {}
 
         # Bare Parquets (directly on NFS)
@@ -404,12 +453,8 @@ class BronzeRegistrar:
 
         # Discover uploaded sensor tables from S3
         s3_base = f"s3a://{self.config.storage.bucket}/{s3_prefix}"
-        hadoop_conf = self.spark._jsc.hadoopConfiguration()
-        fs_class = self.spark._jvm.org.apache.hadoop.fs.FileSystem
-        uri_class = self.spark._jvm.java.net.URI
-        fs = fs_class.get(uri_class(s3_base), hadoop_conf)
-        path_class = self.spark._jvm.org.apache.hadoop.fs.Path
-        statuses = fs.listStatus(path_class(s3_base))
+        fs, base_path = self._s3_filesystem(s3_base)
+        statuses = fs.listStatus(base_path)
         subdirs = [s.getPath().getName() for s in statuses if s.isDirectory()]
 
         skip = set(BARE_PARQUET_TABLES) | set(CALIBRATION_TABLES)
@@ -446,7 +491,7 @@ def run_nfs_registration(
 def run_fuse_registration(
     config: Optional[NvidiaPipelineConfig] = None,
     tracker: Optional[BenchmarkTracker] = None,
-    fuse_root: str = "/mnt/nvidia-fuse",
+    fuse_root: str = DEFAULT_FUSE_ROOT,
 ) -> Dict[str, int]:
     if config is None:
         config = NvidiaPipelineConfig()
@@ -488,7 +533,9 @@ def main():
         help="Registration source: nfs (extracted dirs), fuse (FUSE-mounted zips), or s3 (MinIO)"
     )
     parser.add_argument("--max-chunks", type=int, default=0)
-    parser.add_argument("--fuse-root", default="/mnt/nvidia-fuse")
+    parser.add_argument("--fuse-root", default=DEFAULT_FUSE_ROOT,
+                        help="where the zip archives are mounted (default: NVIDIA_FUSE_ROOT, "
+                             "the same default as nvidia_ingestion.fuse_mount)")
     parser.add_argument("--s3-prefix", default="nvidia_bronze")
     args = parser.parse_args()
 

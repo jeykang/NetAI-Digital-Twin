@@ -18,6 +18,10 @@ config:
   awsRegion: "us-east-1"
   s3Bucket: "warehouse"
   sparkCatalogName: "iceberg"
+  # The chart runs no Trino. When one outside it reads this catalog: the name the catalog
+  # has there, which the Silver and Gold views name in the query text they carry for
+  # Trino. Empty: the Spark name. "off": the views are written for Spark only.
+  trinoCatalogName: ""
   sparkDriverMemory: "32g"
   # Raw data mount (register-in-place -> STABLE path; = rawData.mountPath):
   nvidiaSourcePath: "/data/raw/nvidia-physicalai-av-subset"
@@ -48,12 +52,18 @@ postgres:
 
 minio:
   image: "quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z"
-  clientImage: "quay.io/minio/mc:latest"
+  # Image that creates the bucket with `mc`. Empty: the server image above, which
+  # ships mc. Set it only when the server image is replaced by one without mc.
+  clientImage: ""
   storage: "200Gi"
 
 polaris:
-  image: "apache/polaris:latest"
-  adminImage: "apache/polaris-admin-tool:latest"
+  # Keep both on the same release, and on the one whose admin tool created the
+  # catalog database: 1.5.0 creates JDBC schema version 4, 1.9.1 accepts only
+  # version 6 and does not start on a database of another version until its schema
+  # has been migrated.
+  image: "apache/polaris:1.5.0"
+  adminImage: "apache/polaris-admin-tool:1.5.0"
   realm: "POLARIS"
   setupImage: "python:3.12-alpine"
 

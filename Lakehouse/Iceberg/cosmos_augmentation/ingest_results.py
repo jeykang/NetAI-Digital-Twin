@@ -225,14 +225,15 @@ class CosmosResultIngester:
 
         now = datetime.now(timezone.utc)
         gold_ns = self.config.nvidia.namespace_gold
-        source_table = f"{self.cat}.{gold_ns}.sensor_fusion_clip"
+        # the table the clip was selected from; the Gold selection unless the video says otherwise
+        default_source = f"{self.cat}.{gold_ns}.Clip"
 
         rows = []
         for v in videos:
             s3_uri = f"s3://{self.bucket}/{self._video_key(v)}"
             rows.append((
                 v.clip_id,
-                source_table,
+                getattr(v, "source_table", "") or default_source,
                 v.variation,
                 s3_uri,
                 v.model,

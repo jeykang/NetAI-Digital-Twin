@@ -15,7 +15,8 @@
   value: {{ .Values.polaris.realm | quote }}
 {{- end -}}
 ---
-# One-shot realm/root-principal bootstrap (idempotent; exits non-zero if already done).
+# One-shot realm/root-principal bootstrap. files/polaris_bootstrap.sh succeeds when the
+# realm is already there (a database kept from an earlier release) and fails otherwise.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -41,11 +42,14 @@ spec:
             {{- include "lakehouse.polarisEnv" . | nindent 12 }}
             - name: POLARIS_REALM
               value: {{ .Values.polaris.realm | quote }}
-            - name: ROOT_ID
-              valueFrom: { secretKeyRef: { name: {{ include "lakehouse.secretName" . }}, key: POLARIS_ROOT_CLIENT_ID } }
-            - name: ROOT_SECRET
-              valueFrom: { secretKeyRef: { name: {{ include "lakehouse.secretName" . }}, key: POLARIS_ROOT_CLIENT_SECRET } }
-          args: ["bootstrap", "-r", "$(POLARIS_REALM)", "-c", "$(POLARIS_REALM),$(ROOT_ID),$(ROOT_SECRET)"]
+            {{- range list "POLARIS_ROOT_CLIENT_ID" "POLARIS_ROOT_CLIENT_SECRET" }}
+            - name: {{ . }}
+              valueFrom: { secretKeyRef: { name: {{ include "lakehouse.secretName" $ }}, key: {{ . }} } }
+            {{- end }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              {{- .Files.Get "files/polaris_bootstrap.sh" | nindent 14 }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -70,6 +74,11 @@ spec:
           imagePullPolicy: {{ .Values.global.imagePullPolicy }}
           env:
             {{- include "lakehouse.polarisEnv" . | nindent 12 }}
+            # Lets Polaris drop a view (docker-compose.yml says why). The key of a
+            # feature is upper case, which the underscore form cannot name: Polaris
+            # 1.5.0 ignores POLARIS_FEATURES_..., and 1.3.0 does not start with it.
+            - name: polaris.features.PURGE_VIEW_METADATA_ON_DROP
+              value: "false"
             - name: AWS_REGION
               value: {{ .Values.config.awsRegion | quote }}
             {{- range list "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" }}

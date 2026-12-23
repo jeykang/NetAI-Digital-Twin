@@ -28,6 +28,12 @@ SNAP_DEFAULT = _NFS_LOCAL if os.path.isdir(_NFS_LOCAL) else (
     "/mnt/netai-e2e/nvidia-physicalai-av-subset"
 )
 
+# Where ratarmount exposes the zip archives (fuse mode). One value for the tool that
+# mounts them (fuse_mount) and for everything that reads them (register_bronze,
+# pipeline, nvidia_runner): with two different defaults, registration looked where
+# nothing was mounted, registered no sensor data and still reported success.
+DEFAULT_FUSE_ROOT = _env("NVIDIA_FUSE_ROOT", "/mnt/nvidia-fuse")
+
 # Original full dataset (kept as reference for pipelines that need it)
 SNAP_FULL = (
     "/mnt/datax/hub/datasets--nvidia--PhysicalAI-Autonomous-Vehicles"
@@ -77,6 +83,14 @@ class NvidiaConfig:
         default_factory=lambda: _env("NVIDIA_GOLD_MODE", "materialized")
     )
 
+    # Gold is selected from Silver. Set NVIDIA_GOLD_ALLOW_BRONZE=1 to let Gold
+    # scoring read Bronze when no Silver layer exists (unfiltered clips; for
+    # experiments only). A Silver layer that exists but cannot be read is an error.
+    gold_allow_bronze: bool = field(
+        default_factory=lambda: _env("NVIDIA_GOLD_ALLOW_BRONZE", "0").strip().lower()
+        in ("1", "true", "yes")
+    )
+
     # AD-Specific Iceberg optimisation defaults
     snapshot_min_to_keep: int = 10
     snapshot_max_age_hours: int = 168
@@ -92,6 +106,21 @@ class NvidiaPipelineConfig:
     catalog: CatalogConfig = field(default_factory=CatalogConfig)
     nvidia: NvidiaConfig = field(default_factory=NvidiaConfig)
     spark_catalog_name: str = field(default_factory=lambda: _env("SPARK_CATALOG_NAME", "iceberg"))
+    # The name the same catalog has in Trino: the file name of its properties file
+    # (trino/etc/catalog/iceberg.properties -> "iceberg"). The Silver and Gold views
+    # carry their query a second time, written for Trino, and that text names the
+    # catalog (trino_views.py). Not set: the Spark name. "off": no text for Trino.
+    trino_catalog_name: Optional[str] = field(
+        default_factory=lambda: os.environ.get("TRINO_CATALOG_NAME") or None
+    )
+
+    @property
+    def trino_catalog(self) -> str:
+        """Catalog name for the Trino text of a view; empty when none is to be written."""
+        name = (self.trino_catalog_name or "").strip()
+        if name.lower() == "off":
+            return ""
+        return name or self.spark_catalog_name
 
 
 def build_spark_session(config: NvidiaPipelineConfig, app_name: str = "nvidia-ingestion"):

@@ -10,9 +10,14 @@ directory of zip archives as a single FUSE filesystem.  This means one
 mount per sensor directory (~30 mounts total for the full dataset)
 instead of one mount per zip file (45,000+).
 
-Runs on the HOST (not inside the Spark container).  The mount root is
-volume-mounted into the Spark container via docker-compose.yml so that
-Spark/Iceberg can read the exposed Parquet files at query time.
+Runs on the HOST (not inside the Spark container).  The mount root must be
+visible to Spark (and to Trino) under the SAME path, because registration stores
+absolute file paths: volume-mount it into the containers in
+docker-compose.override.yml (the base docker-compose.yml does not).
+
+The mount root is NVIDIA_FUSE_ROOT (default /mnt/nvidia-fuse), the same default
+that register_bronze, pipeline and nvidia_runner read from.  /mnt usually needs
+the directory to be created for you first; or pass --fuse-root to both sides.
 
 Prerequisites:
     pip install ratarmount
@@ -41,11 +46,12 @@ import sys
 from typing import Dict, List, Optional, Tuple
 
 
+from .config import DEFAULT_FUSE_ROOT
+
 DEFAULT_SOURCE = (
     "/mnt/datax/hub/datasets--nvidia--PhysicalAI-Autonomous-Vehicles"
     "/snapshots/0c8e5b7813562ab6e907e55db6ead3351922073f"
 )
-DEFAULT_FUSE_ROOT = "/tmp/nvidia-fuse"
 
 
 def _ensure_ratarmount() -> str:
@@ -105,7 +111,13 @@ def mount_sensor(
     if os.path.ismount(mount_point):
         return True  # already mounted
 
-    os.makedirs(mount_point, exist_ok=True)
+    try:
+        os.makedirs(mount_point, exist_ok=True)
+    except OSError as exc:
+        print(f"  [FAIL] cannot create the mount point {mount_point}: {exc}")
+        print("         Create the mount root first, or choose another one with "
+              "--fuse-root / NVIDIA_FUSE_ROOT (for registration as well).")
+        return False
 
     cmd = [ratarmount_bin]
     if recursive:
@@ -216,6 +228,8 @@ def cmd_mount(args):
     print(f"\nDone: {ok} mounted, {fail} failed")
     if ok > 0:
         print(f"Parquet files accessible under {fuse_root}/")
+    if fail:
+        sys.exit(1)
 
 
 def cmd_unmount(args):

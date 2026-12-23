@@ -254,9 +254,13 @@ class CanonicalBronzeBuilder:
     def build_camera(self) -> int:
         """Union 7 cam_<sensor>_ts tables, derive clip_id+camera_name+frame_id.
 
-        filename is reconstructed from (clip_id, original chunk) — input_file_name()
-        on the cam_*_ts tables points into a symlink-staging dir whose chunk
-        numbers don't match the real data layout, so we can't use it directly.
+        filename is reconstructed from (clip_id, original chunk). The chunk comes
+        from clip_index: input_file_name() on a cam_*_ts table registered through
+        the old symlink staging pointed at chunk numbers that don't match the real
+        data layout. A clip that clip_index does not list (its files outlived its
+        removal upstream) has no chunk there, so for those rows only the chunk
+        directory of the timestamp file itself is used; without either, filename
+        stays NULL rather than naming a path that was never checked.
         """
         t0 = self._begin("canonical-camera", "Camera")
         clip_index = self.spark.table(self._raw("clip_index")).select("clip_id", "chunk")
@@ -270,6 +274,7 @@ class CanonicalBronzeBuilder:
                 print(f"  [SKIP] {tbl}: {str(e)[:80]}", flush=True)
                 continue
             clip_col = _clip_id_from_path(F.input_file_name())
+            path_chunk = F.regexp_extract(F.input_file_name(), r"chunk_(\d+)", 1)
             df = (
                 src.select(
                     clip_col.alias("clip_id"),
@@ -277,8 +282,10 @@ class CanonicalBronzeBuilder:
                     F.col("timestamp").alias("system_timestamp"),
                     F.col("timestamp").alias("sensor_timestamp"),
                     F.lit(sensor).alias("camera_name"),
+                    F.when(path_chunk != "", path_chunk.cast("long")).alias("path_chunk"),
                 ).filter(F.col("clip_id") != "")
             )
+            chunk = F.coalesce(F.col("chunk").cast("long"), F.col("path_chunk"))
             df = (
                 df.join(clip_index, on="clip_id", how="left")
                 .select(
@@ -286,7 +293,7 @@ class CanonicalBronzeBuilder:
                     "sensor_timestamp", "camera_name",
                     F.concat(
                         F.lit(f"file:{src_root}/camera/{sensor}/{sensor}.chunk_"),
-                        F.lpad(F.col("chunk").cast("string"), 4, "0"),
+                        F.lpad(chunk.cast("string"), 4, "0"),
                         F.lit("/"),
                         F.col("clip_id"),
                         F.lit(f".{sensor}.mp4"),

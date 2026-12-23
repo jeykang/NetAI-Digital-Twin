@@ -47,10 +47,16 @@ def window_sky(mp4, start, idxs=safety.GATE_IDXS):
 
 
 def easy_candidates(root):
-    """(clip_id, behavioral_score, front mp4) for the easy clips, easiest first."""
+    """(clip_id, behavioral_score, front mp4) for the easy clips, easiest first.
+
+    A road without anybody near the ego has the lowest scores of all, but nobody to obscure.
+    Such clips are left out here, or they would use up the probes of select().
+    """
     beh = pq.read_table(f"{root}/.behavioral/behavioral_shard_00_of_01.parquet").to_pydict()
     score = dict(zip(beh["clip_id"], beh["behavioral_score"]))
-    easy = sorted((c for c in score if score[c] < MAX_BEHAVIORAL), key=lambda c: score[c])
+    # multidir: on how many of four sides of the ego there are actors within 30 m
+    empty = {c for c, sides in zip(beh["clip_id"], beh.get("multidir", ())) if not sides}
+    easy = sorted((c for c in score if score[c] < MAX_BEHAVIORAL and c not in empty), key=lambda c: score[c])
     out = []
     for c in drop_withdrawn(easy, root, label="augmentation candidates"):
         m = glob.glob(f"{root}/camera/camera_front_wide_120fov/*/{c}.camera_front_wide_120fov.mp4")

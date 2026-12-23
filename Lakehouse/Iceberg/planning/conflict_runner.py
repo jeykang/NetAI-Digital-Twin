@@ -12,6 +12,11 @@ Writes <NFS>/.conflict/conflict_shard_00_of_01.parquet
   (clip_id, conflict_score in [0,1], conflict_load), read by
   edge_case_scorer._load_conflict_scores. Detachable (same contract as
   perception/planning): removal = delete this + the loader hook + the weight.
+
+A clip whose label file cannot be read, or is not there, keeps the load of an earlier
+run (its scored_at tells which). The scores are ranks and are computed again over all
+rows. With unreadable label files the run ends with exit code 1 and names them; without
+any label archive, or if nothing can be scored, the file stays as it is.
 """
 import glob, io, math, os, statistics as st, sys, time, zipfile
 import pyarrow as pa, pyarrow.parquet as pq
@@ -76,17 +81,36 @@ def _rank_norm(xs):
     return r
 
 
+def read_stored(path):
+    """clip_id -> row of an earlier run; empty without a file, or for one without rows."""
+    if not os.path.exists(path):
+        return {}
+    try:
+        return {r["clip_id"]: {k: r[k] for k in ("clip_id", "conflict_load", "scored_at")}
+                for r in pq.read_table(path).to_pylist()}
+    except Exception as e:
+        sys.exit(f"[conflict] cannot read the earlier scores in {path} ({type(e).__name__}: {e}). "
+                 "Nothing was scored; move the file away to start without them.")
+
+
 def main():
     zips = sorted(glob.glob(f"{OO}/obstacle.offline.chunk_*.zip"))
     print(f"[conflict] {len(zips)} chunks", flush=True)
+    if not zips:
+        sys.exit(f"[conflict] no label archives obstacle.offline.chunk_*.zip in {OO}: nothing was scored "
+                 "or written. The labels are read out of the zip files, extracted ones are not found.")
+    path = f"{OUT}/conflict_shard_00_of_01.parquet"
+    stored = read_stored(path)
     blocked = withdrawn_clip_ids(ROOT)
     skipped = 0
     rows = []
+    failed = []
     t0 = time.time()
     for k, zp in enumerate(zips):
         try:
             zf = zipfile.ZipFile(zp)
         except Exception as e:
+            failed.append(os.path.basename(zp))
             print(f"  [WARN] {os.path.basename(zp)}: {e}", flush=True); continue
         for nm in zf.namelist():
             if not nm.endswith(".parquet"):
@@ -100,7 +124,8 @@ def main():
                                   columns=["timestamp_us", "track_id", "center_x", "center_y"]).to_pydict()
                 rows.append({"clip_id": clip, "conflict_load": clip_load(d)})
             except Exception as e:
-                print(f"  [WARN] {clip[:8]}: {e}", flush=True)
+                failed.append(clip)
+                print(f"  [WARN] {clip}: {e}", flush=True)
         if (k + 1) % 25 == 0:
             print(f"[conflict] {k+1}/{len(zips)} chunks, {len(rows)} clips ({(k+1)/(time.time()-t0):.1f} ch/s)", flush=True)
 
@@ -108,18 +133,39 @@ def main():
         print(f"[conflict] skipped {skipped} clip(s) withdrawn upstream or not in the local "
               "clip index", flush=True)
 
+    if not rows:
+        sys.exit(f"[conflict] no clip could be scored from the {len(zips)} archives in {OO}; "
+                 f"{path} was not written.")
+    # a clip that was not scored now keeps its earlier load, unless it was withdrawn
+    not_kept = {r["clip_id"] for r in rows} | blocked
+    kept = [r for c, r in stored.items() if c not in not_kept]
+    rows += kept
+
     # rank-normalize load -> conflict_score in [0,1]; clips with the same load
     # (all the zero-load ones, for a start) share one score
     scored_at = time.strftime("%Y-%m-%dT%H:%M:%S")
     for row, score in zip(rows, _rank_norm([r["conflict_load"] for r in rows])):
         row["conflict_score"] = score
-        row["scored_at"] = scored_at
+        row.setdefault("scored_at", scored_at)
 
     os.makedirs(OUT, exist_ok=True)
-    pq.write_table(pa.Table.from_pylist(rows), f"{OUT}/conflict_shard_00_of_01.parquet")
+    tmp = path + ".tmp"      # not *.parquet: readers take every parquet file of the folder
+    try:
+        pq.write_table(pa.Table.from_pylist(rows), tmp)
+        os.replace(tmp, path)
+    except BaseException:    # a full disk, for one: the old file stays as it is
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
     ld = [r["conflict_load"] for r in rows]
     print(f"[conflict] wrote {len(rows)} clips; load mean={st.mean(ld):.3f} "
           f"max={max(ld):.2f} zero-frac={sum(1 for x in ld if x==0)/len(ld):.2f}", flush=True)
+    if kept:
+        print(f"[conflict] {len(kept)} of them had no readable label file this time and keep the load "
+              "of an earlier run", flush=True)
+    if failed:
+        sys.exit(f"[conflict] {len(failed)} label archive(s) or file(s) could not be read (reasons above): "
+                 + ", ".join(failed[:20]) + (", ..." if len(failed) > 20 else ""))
     print(">>> CONFLICT RUNNER DONE", flush=True)
 
 

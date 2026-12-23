@@ -120,6 +120,28 @@ def test_selection_keeps_daytime_clips_only(tmp_path, safety, monkeypatch):
     expect(selected[0]["sky_value"] > 200 and selected[0]["window_agents"] == 3.0, f"{selected[0]}")
 
 
+def test_empty_roads_do_not_use_up_the_probes(tmp_path, safety, monkeypatch):
+    """behavioral_runner.py gives a clip without actors 0 on every axis, so empty roads come
+    first in the order of the score. None of them has anything that a variant could obscure."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    monkeypatch.syspath_prepend(str(LAKEHOUSE / "cosmos_augmentation"))
+    monkeypatch.setitem(sys.modules, "safety", safety)
+    import select_easy_clips as selection
+
+    clips = [f"{i:08d}-0000-0000-0000-{i:012d}" for i in range(5)]
+    videos = tmp_path / "camera" / CAMERA / f"{CAMERA}.chunk_0001"
+    videos.mkdir(parents=True)
+    for clip in clips:
+        (videos / f"{clip}.{CAMERA}.mp4").write_bytes(b"")
+    (tmp_path / ".behavioral").mkdir()
+    pq.write_table(pa.table({"clip_id": clips, "behavioral_score": [0.02, 0.02, 0.02, 0.1, 0.9],
+                             "multidir": [0.0, 0.0, 0.0, 1.0, 3.0]}),
+                   tmp_path / ".behavioral" / "behavioral_shard_00_of_01.parquet")
+    candidates = [clip for clip, _score, _mp4 in selection.easy_candidates(str(tmp_path))]
+    expect(candidates == [clips[3]], f"candidates: {candidates}")
+
+
 # Review finding: staging again deleted every finished output on the cluster
 def test_restaging_keeps_finished_outputs(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(LAKEHOUSE / "cosmos_augmentation"))

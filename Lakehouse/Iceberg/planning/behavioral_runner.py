@@ -18,8 +18,15 @@ Perception axes (low_conf, det_count) fold in via .perception when present.
 
 Per-axis values are rank-normalized over the scored population, then combined as a
 weighted mean over the axes present for each clip. Output: <NFS>/.behavioral/
-behavioral_shard.parquet (clip_id, behavioral_score, + per-axis ranks). Detachable;
-consumed by edge_case_scorer as the behavioral leg of the difficulty union.
+behavioral_shard_00_of_01.parquet (clip_id, behavioral_score, + per-axis values and
+ranks). Detachable; consumed by edge_case_scorer as the behavioral leg of the
+difficulty union.
+
+A label file without boxes is an empty road: its clip gets a row with 0 on every axis.
+A clip whose label file cannot be read, or is not there, keeps the axis values of an
+earlier run (its scored_at tells which); the ranks are computed again over all rows.
+With unreadable label files the run ends with exit code 1 and names them; without any
+label archive, or if nothing can be scored, the file stays as it is.
 
 Porting to another dataset = swap `read_boxes()` for that dataset's agent-label
 reader (return whatever fields it has); everything else adapts automatically.
@@ -178,31 +185,48 @@ def _box_from_parquet(d):
             "track": d.get("track_id"), "t": d.get("timestamp_us")}
 
 
-def main():
-    zips = sorted(glob.glob(f"{OO}/obstacle.offline.chunk_*.zip"))
-    print(f"[behavioral] {len(zips)} chunks", flush=True)
-    blocked = withdrawn_clip_ids(ROOT)           # withdrawn upstream / not in the index
-    # determine active axes from the first readable clip's schema (one read)
-    probe = None
-    for zp in zips:
-        zf = zipfile.ZipFile(zp)
-        for nm in zf.namelist():
-            if nm.endswith(".parquet") and os.path.basename(nm).split(".", 1)[0] not in blocked:
-                probe = _box_from_parquet(pq.read_table(io.BytesIO(zf.read(nm))).to_pydict()); break
-        if probe:
-            break
-    avail = available_fields(probe)
+def _active_axes(b):
+    """The axes that the label fields of `b` support."""
+    avail = available_fields(b)
     active = [a for a, (w, need) in AXES.items() if need <= avail]
     dropped = [a for a in AXES if a not in active]
     print(f"[behavioral] available fields: {sorted(avail)}", flush=True)
     print(f"[behavioral] ACTIVE axes: {active}", flush=True)
     print(f"[behavioral] DROPPED (missing inputs): {dropped}", flush=True)
     if not active:
-        print("[behavioral] no axes computable for this dataset — nothing to score."); return
+        sys.exit("[behavioral] no axes computable for this dataset: nothing was scored or written.")
+    return active
 
-    rows = []; t0 = time.time(); n = 0
+
+def read_stored(path):
+    """clip_id -> row of an earlier run; empty without a file, or for one without rows."""
+    if not os.path.exists(path):
+        return {}
+    try:
+        return {r["clip_id"]: r for r in pq.read_table(path).to_pylist()}
+    except Exception as e:
+        sys.exit(f"[behavioral] cannot read the earlier scores in {path} ({type(e).__name__}: {e}). "
+                 "Nothing was scored; move the file away to start without them.")
+
+
+def main():
+    zips = sorted(glob.glob(f"{OO}/obstacle.offline.chunk_*.zip"))
+    print(f"[behavioral] {len(zips)} chunks", flush=True)
+    if not zips:
+        sys.exit(f"[behavioral] no label archives obstacle.offline.chunk_*.zip in {OO}: nothing was scored "
+                 "or written. The labels are read out of the zip files, extracted ones are not found.")
+    path = f"{OUT}/behavioral_shard_00_of_01.parquet"
+    stored = read_stored(path)
+    blocked = withdrawn_clip_ids(ROOT)           # withdrawn upstream / not in the index
+
+    active = None                                # set from the first clip that can be read
+    rows = []; failed = []; t0 = time.time(); n = 0
     for zp in zips:                              # open each chunk zip ONCE
-        zf = zipfile.ZipFile(zp)
+        try:
+            zf = zipfile.ZipFile(zp)
+        except Exception as e:
+            failed.append(os.path.basename(zp))
+            print(f"  [WARN] {os.path.basename(zp)}: {e}", flush=True); continue
         for nm in zf.namelist():
             if not nm.endswith(".parquet"):
                 continue
@@ -211,14 +235,27 @@ def main():
                 continue
             try:
                 b = _box_from_parquet(pq.read_table(io.BytesIO(zf.read(nm))).to_pydict())
-                if not b["x"]:
-                    continue
-                rows.append({"clip_id": cid, **compute_axes(b, active)})
+                active = active or _active_axes(b)
+                rows.append({"clip_id": cid,
+                             **(compute_axes(b, active) if b["x"] else dict.fromkeys(active, 0.0))})
             except Exception as e:
-                print(f"  [WARN] {cid[:8]}: {str(e)[:60]}", flush=True)
+                failed.append(cid)
+                print(f"  [WARN] {cid}: {str(e)[:60]}", flush=True)
             n += 1
             if n % 1000 == 0:
                 print(f"[behavioral] {n} clips ({n/(time.time()-t0):.0f} c/s)", flush=True)
+
+    if not rows:
+        sys.exit(f"[behavioral] no clip could be scored from the {len(zips)} archives in {OO}; "
+                 f"{path} was not written.")
+    # a clip that was not scored now keeps its earlier axis values, unless it was withdrawn
+    not_kept = {r["clip_id"] for r in rows} | blocked
+    kept = [r for c, r in stored.items() if c not in not_kept]
+    if any(r.get(a) is None for r in kept for a in active):
+        sys.exit(f"[behavioral] {path} has {len(kept)} clips that could not be scored now, and it was made "
+                 f"without some of the axes {active}, so the two cannot be ranked together. It was left as "
+                 "it is; move it away to write a file without those clips.")
+    rows += [{"clip_id": r["clip_id"], **{a: r[a] for a in active}, "scored_at": r["scored_at"]} for r in kept]
 
     # rank-normalize each active axis over the population
     ranks = {a: _rank_norm([r[a] for r in rows]) for a in active}
@@ -227,14 +264,24 @@ def main():
         r["behavioral_score"] = sum(AXES[a][0] * ranks[a][i] for a in active) / tw
         for a in active:
             r[a + "_rank"] = round(ranks[a][i], 4)
-        r["scored_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        r.setdefault("scored_at", time.strftime("%Y-%m-%dT%H:%M:%S"))
         r["active_axes"] = ",".join(active)
 
     os.makedirs(OUT, exist_ok=True)
-    pq.write_table(pa.Table.from_pylist(rows), f"{OUT}/behavioral_shard_00_of_01.parquet")
+    tmp = path + ".tmp"      # not *.parquet: readers take every parquet file of the folder
+    try:
+        pq.write_table(pa.Table.from_pylist(rows), tmp)
+        os.replace(tmp, path)
+    except BaseException:    # a full disk, for one: the old file stays as it is
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
     bs = [r["behavioral_score"] for r in rows]
     print(f"[behavioral] wrote {len(rows)} clips; score mean={st.mean(bs):.3f} "
           f"axes={active} (weights renormalized over present)", flush=True)
+    if kept:
+        print(f"[behavioral] {len(kept)} of them had no readable label file this time and keep the axis "
+              "values of an earlier run", flush=True)
 
     # optional self-validation vs OOD labels + conflict baseline
     if os.path.exists("/tmp/conf/clips.txt"):
@@ -245,6 +292,9 @@ def main():
             al = sorted(ev, key=lambda p: p[0]); rs = sum(i + 1 for i, p in enumerate(al) if p[1])
             auc = (rs - len(pos) * (len(pos) + 1) / 2) / (len(pos) * len(neg))
             print(f"[behavioral] self-check OOD AUC = {auc:.3f} (N={len(ev)}; conflict baseline ~0.65)", flush=True)
+    if failed:
+        sys.exit(f"[behavioral] {len(failed)} label archive(s) or file(s) could not be read (reasons above): "
+                 + ", ".join(failed[:20]) + (", ..." if len(failed) > 20 else ""))
     print(">>> BEHAVIORAL RUNNER DONE", flush=True)
 
 

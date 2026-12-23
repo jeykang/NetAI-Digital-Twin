@@ -5,15 +5,16 @@
 
 Rows are serving modes (open-loop over recorded logs, open-loop over each Cosmos augmentation,
 closed-loop over NVIDIA's NuRec scenes, over our NuRec twins, over our HUGS twins); columns are
-the recording condition (episodes.condition_of: measured sky brightness, else the sun's
-position for the clip's country, month and hour). A cell shows
+the recording condition (measured sky brightness, else the sun's position for the clip's
+country, month and hour). A cell shows
 its episode count and clips; closed-loop cells also show how many of those clips have at least
 one rollout in eval.rollout (evaluation/rollouts.py). Counts come from the same parquet files
-nvidia_ingestion/build_episode_tables.py lands, with the same de-duplication, so they match
-nvidia_gold.scenario.
+nvidia_ingestion/build_episode_tables.py lands, with the same de-duplication and the same one
+condition per clip, so they match nvidia_gold.scenario.
 """
 import glob
 import os
+import sys
 
 import matplotlib
 matplotlib.use("Agg")
@@ -23,6 +24,8 @@ import pandas as pd
 from matplotlib.colors import LinearSegmentedColormap, LogNorm
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.append(os.path.dirname(HERE))      # for nvidia_ingestion (the parts used here need no Spark)
+from nvidia_ingestion.build_episode_tables import one_condition_per_clip  # noqa: E402
 UD = os.path.join(HERE, "..", "user_data")
 BLUE = ["#cde2fb", "#b7d3f6", "#9ec5f4", "#86b6ef", "#6da7ec", "#5598e7", "#3987e5",
         "#2a78d6", "#256abf", "#1c5cab", "#184f95", "#104281", "#0d366b"]       # sequential ramp 100..700
@@ -51,9 +54,11 @@ parts = []
 for f in sorted(glob.glob(os.path.join(UD, "episodes_*.parquet"))):
     d = pd.read_parquet(f).rename(columns={"validator_mode": "serving_mode", "n_agents": "n_actors"})
     parts.append(d)
-ep = pd.concat(parts, ignore_index=True).drop_duplicates("episode_id")
+ep = pd.concat(parts, ignore_index=True).sort_values("created_at", ascending=False, kind="stable")
+cond_of = one_condition_per_clip(zip(ep["clip_id"], ep["condition"]))
+ep["condition"] = ep["clip_id"].map(cond_of)
+ep = ep[ep["clip_id"].isin(cond_of)].drop_duplicates("episode_id")          # keeps the newest row
 ro = pd.read_parquet(os.path.join(UD, "rollouts.parquet"))
-cond_of = ep.drop_duplicates("clip_id").set_index("clip_id")["condition"]
 ro["condition"] = ro["clip_id"].map(cond_of)
 
 rows = [("openloop-mfpdms", "none", "open-loop, recorded logs"),
@@ -104,7 +109,7 @@ n_cls = int(((n_ep > 0)).sum())
 fig.suptitle(f"The scenario × episode space: {len(ep):,} episodes in {n_cls} scenario classes",
              x=0.02, ha="left", fontsize=11.5, fontweight="bold", color=INK)
 fig.text(0.02, 0.875, "Cell: episodes, then the clips they come from; closed-loop cells also count the clips with at least\n"
-         "one rollout so far. Shade: episodes, log scale. Recording condition from the dataset's hour of day.",
+         "one rollout so far. Shade: episodes, log scale. Recording condition: measured sky brightness, else the sun's position.",
          fontsize=7.8, color=MUTED, ha="left", linespacing=1.4)
 fig.subplots_adjust(left=0.30, right=0.985, top=0.77, bottom=0.03)
 os.makedirs(os.path.join(HERE, "figures"), exist_ok=True)

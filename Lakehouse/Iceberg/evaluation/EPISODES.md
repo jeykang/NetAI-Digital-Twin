@@ -16,10 +16,11 @@ closed-loop results are keyed to them.
   rendered from), a *NuRec scene* (NVIDIA's reconstruction of the whole clip), and a *twin scene*
   (our own reconstruction of the whole clip, NuRec or HUGS).
 - **Scenario class** (≈ ISO "logical scenario"): recording condition × augmentation × serving mode.
-  The condition (`episodes.condition_of`: night, dawn/dusk, day or unknown) comes from the darkness
-  estimate the Gold scorer uses (`nvidia_ingestion/daylight.py`): the sky brightness measured on the
-  clip's footage where `nvidia_ingestion/sky_brightness_runner.py` has written one, else the sun's
-  elevation for the clip's country, month and `hour_of_day`. Until 2026-12 it was `hour_of_day` in
+  The condition (`clip_conditions` in `nvidia_ingestion/build_episode_tables.py`: night, dawn/dusk,
+  day or unknown) comes from the darkness estimate the Gold scorer uses
+  (`nvidia_ingestion/daylight.py`): the sky brightness measured on the clip's footage where
+  `nvidia_ingestion/sky_brightness_runner.py` has written one, else the sun's elevation for the
+  clip's country, month and `hour_of_day`. Until 2026-12 it was `hour_of_day` in
   fixed bands (night 21–05 h, dawn/dusk 06–07 and 18–20 h, day 08–17 h). The counts and the figure
   in this document were produced with those bands and change when the tables are rebuilt.
 - **Serving mode** (진열, `TERMINOLOGY.md`): the form a validator consumes an episode in.
@@ -64,6 +65,14 @@ camera; read from the run's own files), each simulator's own metrics, and two ha
   `collision | off-route | complete | step-cap`.
 - `failed` uses `offroad_or_collision` in AlpaSim. HUGSIM marks both `collision` and `off-road` as failures.
 
+A rollout for which AlpaSim recorded no metrics has no verdict: `outcome` and `failed` are null, and
+no failure rate counts it. On a twin without map layers AlpaSim records no off-road, so a rollout
+without a collision has no `outcome` there, and its `failed` only says that it did not collide.
+
+`bridge` says which policy bridge drove an AlpaSim rollout, `fixed`, `poses not read` or
+`zero-speed bug` (null where AlpaSim's own driver or HUGSIM ran); only `fixed` rollouts show how the
+policy drives (`ALPASIM.md`, corrections under Batch 2).
+
 They are not interchangeable: a roadside barrier is off-road in AlpaSim (scenery has no collision
 geometry) and a background collision in HUGSIM (`HUGSIM.md`, caveats). Compare where and when a
 policy fails, not metric names.
@@ -76,7 +85,9 @@ policy fails, not metric names.
   a clip without one still follows the label, now read together with country and month. 718 NuRec
   scenes have no `hour_of_day` in the on-disk metadata; without a sky value they stay `unknown`.
 - `nvidia_gold.episode` includes the decision windows of the 143-clip NuRec slice
-  (`episodes_nurec_slice.parquet`) beside the on-disk pass; de-duplication is on `episode_id`.
+  (`episodes_nurec_slice.parquet`) beside the on-disk pass; de-duplication is on `episode_id`, and
+  the row of the file written last stays. Clips that were withdrawn from the dataset
+  (`nvidia_ingestion/withdrawn.py`) have no episodes there, whatever the files say.
 - Twin rows are found on disk: rerun the twins step after a twin pipeline finishes.
 
 ## Rebuild
@@ -87,7 +98,7 @@ python -m nvidia_ingestion.sky_brightness_runner        # from Lakehouse/Iceberg
 # 1. episodes (host); the full on-disk pass takes hours, the twins pass seconds
 .skip_venv/bin/python episodes.py --out ../user_data/episodes_ondisk.parquet --scenarios-out ../user_data/scenarios_ondisk.parquet
 .skip_venv/bin/python episodes.py --no-decision --no-aug --no-nurec --out ../user_data/episodes_twins.parquet --scenarios-out ../user_data/scenarios_twins.parquet
-# 2. land them (spark-iceberg container; reads /user_data only)
+# 2. land them (spark-iceberg container; reads /user_data, and the dataset's metadata if it is mounted)
 docker exec -w /opt/spark spark-iceberg /opt/spark/bin/spark-submit nvidia_ingestion/build_episode_tables.py
 # 3. closed-loop rollouts, keyed by episode
 .skip_venv/bin/python rollouts.py
@@ -98,3 +109,17 @@ docker exec -w /opt/spark spark-iceberg /opt/spark/bin/spark-submit nvidia_inges
 
 Files written before 2026-10-06 carry the old column names `validator_mode` and `n_agents`; the
 table builder renames them on read.
+
+**One condition per clip.** An episode file stores the condition its clips had on the day it was
+written; the rule and the sky measurements can change after that. Step 2 therefore works the
+condition out again for every clip, from `metadata/data_collection.parquet` and
+`.sky/sky_brightness.parquet` of the dataset, and rebuilds `scenario_id` from it. All rows of a clip
+then carry the same condition, also those from a file that step 1 does not write again, such as
+`episodes_nurec_slice.parquet`. A clip that is not in the metadata is `unknown`. The job looks for
+the dataset at `NVIDIA_SOURCE_PATH`; `--dataset-root` names another place.
+
+In a container that cannot read the dataset (no mount in `docker-compose.override.yml`) the job still
+builds the tables: each clip gets the condition that the newest file has for it. The job prints which
+of the two it did, how many clips are `unknown`, and how many had another condition in one of the
+files. The figure follows the same rules. `eval.rollout` takes its condition from
+`nvidia_gold.episode`, so step 3 has to follow step 2.

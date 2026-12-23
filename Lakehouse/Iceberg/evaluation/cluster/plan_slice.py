@@ -13,10 +13,11 @@ for comparing models on identical clips, and NOT a random sample of the cohort â
 so when reporting.
 
 Uses only the cached clip index (`planning/cosmos3_reason/.clip_index.json`), so it
-works while the NFS mount is down. That cache lists the files on disk, and the local
-copy holds clips that are not part of the published dataset any more: those on
-`nvidia_ingestion/withdrawn_clips.csv` are never picked (with `--dataset-root`, the
-lists an audit wrote under `<root>/.withdrawn` are applied too).
+works while the NFS mount is down. The cache has one entry per copy of the dataset;
+`--dataset-root` chooses one when there are several. It lists the files on disk, and the
+local copy holds clips that are not part of the published dataset any more: those on
+`nvidia_ingestion/withdrawn_clips.csv` are never picked, nor those on the lists that an
+audit wrote under `<root>/.withdrawn`, which only the mounted dataset can show.
 
     python plan_slice.py --chunks 6 --per-chunk 10 --out slice_manifest.json
 """
@@ -41,6 +42,24 @@ CAM7 = CAM4 + ["camera_rear_left_70fov", "camera_rear_right_70fov",
                "camera_rear_tele_30fov"]
 
 
+def read_index(path, dataset_root):
+    """(clip_id -> path of its front-wide video, dataset root) from the clip index that
+    planning/cosmos3_reason/cosmos3_scorer.py writes: {"<dataset root>": {clip_id: path}}."""
+    with open(path) as fh:
+        idx = json.load(fh)
+    if not all(isinstance(entry, dict) for entry in idx.values()):
+        print(f"[plan] WARNING: {path} does not say which copy of the dataset it lists (an older "
+              "form); a run of cosmos3_scorer.py with the dataset mounted replaces it")
+        return idx, dataset_root
+    root = os.path.realpath(dataset_root) if dataset_root else None
+    if root is None and len(idx) == 1:
+        root = next(iter(idx))
+    if root not in idx:
+        raise SystemExit(f"{path} lists the clips of {', '.join(idx) or 'no dataset'}; "
+                         + (f"{root} is not among them" if root else "choose one with --dataset-root"))
+    return idx[root], root
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--chunks", type=int, default=6)
@@ -50,11 +69,12 @@ def main():
     ap.add_argument("--index", default=INDEX)
     ap.add_argument("--out", default=os.path.join(HERE, "slice_manifest.json"))
     ap.add_argument("--dataset-root", default=None,
-                    help="also apply the lists under <root>/.withdrawn (needs the mount)")
+                    help="the copy of the dataset to plan for, if the index lists several; its "
+                         "lists under <root>/.withdrawn are applied too (needs the mount)")
     a = ap.parse_args()
 
-    idx = json.load(open(a.index))
-    blocked = withdrawn_clip_ids(a.dataset_root)
+    idx, root = read_index(a.index, a.dataset_root)
+    blocked = withdrawn_clip_ids(root)
     left_out = sorted(set(idx) & blocked)
     if left_out:
         print(f"[plan] left out {len(left_out)} clip(s) on disk that are not part of the "

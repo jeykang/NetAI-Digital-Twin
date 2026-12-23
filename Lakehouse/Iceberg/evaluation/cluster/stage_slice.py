@@ -20,6 +20,8 @@ internal names, so nothing downstream changes.
     python stage_slice.py --clips-from-parquet <p> --rank-col conflict_score --limit 200
 
 Without --upload it only builds the tarball, which is the safe way to check size first.
+Clips that are not part of the published dataset any more (nvidia_ingestion/withdrawn.py)
+are left out, also when a list names them.
 """
 from __future__ import annotations
 
@@ -31,7 +33,9 @@ import tarfile
 import zipfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 import adapters  # noqa: E402
+from nvidia_ingestion.withdrawn import drop_withdrawn  # noqa: E402
 
 CAM4 = ["camera_cross_left_120fov", "camera_front_wide_120fov",
         "camera_cross_right_120fov", "camera_front_tele_30fov"]
@@ -51,6 +55,7 @@ def pick_clips(a, ad):
             ids = [c for _, c in sorted(zip(d[a.rank_col], ids), reverse=True)]
     else:
         ids = list(ad.list_clips())
+    ids = drop_withdrawn(ids, ad.root, "stage")
     return ids[:a.limit] if a.limit else ids
 
 

@@ -650,9 +650,10 @@ def test_gating_without_its_inputs_says_which_program_writes_them(tmp_path):
 
 
 def test_rollout_triage_still_takes_the_camera_file_as_numbers(default_root, tmp_path, evaluation):
-    """evaluation/skip.py uses every column of camera_perception.parquet as a number, and
-    calls a clip complete when none of them is empty. A column of text would stop it, and
-    one with gaps would take clips out of its "complete" subset."""
+    """evaluation/skip.py uses the columns of camera_perception.parquet as numbers, and calls a
+    clip complete when none of them is empty. A column of text would stop it, and one with
+    gaps would take clips out of its "complete" subset. bgr_input says how the detector was
+    fed: a model must not learn from that."""
     pytest.importorskip("pandas")
     skip = pytest.importorskip("skip")
 
@@ -664,4 +665,5 @@ def test_rollout_triage_still_takes_the_camera_file_as_numbers(default_root, tmp
     columns = skip._feature_cols(features, "axes", "policy")
     expect("ax_camera_low_conf" in columns and features[columns].notna().all(axis=None),
            f"features with gaps:\n{features[columns]}")
+    expect("ax_bgr_input" not in columns, f"features: {columns}")
     expect(features[columns].to_numpy(dtype=float).shape == (6, len(columns)), "not all numbers")

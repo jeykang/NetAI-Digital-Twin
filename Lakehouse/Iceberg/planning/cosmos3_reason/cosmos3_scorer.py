@@ -20,7 +20,9 @@ Cosmos3-Edge is the same family, so an out-of-family model has to be measured on
 byte-identical battery for its result to mean anything.
 
 Detachable: self-contained module. Nothing in the base lakehouse imports it; frames
-are read straight off the NFS mp4s (no physical_ai_av / vendored-repo dependency).
+are read straight off the NFS mp4s (no physical_ai_av / vendored-repo dependency). From
+the lakehouse it takes only nvidia_ingestion/withdrawn.py, the list of clips that must
+not be read any more.
 
 Run inside the module venv:  ./c3_venv/bin/python gate_runner.py
 """
@@ -28,6 +30,7 @@ import functools
 import glob
 import json
 import os
+import sys
 
 import cv2
 import numpy as np
@@ -48,6 +51,11 @@ N_FRAMES = int(os.environ.get("C3_FRAMES", "4"))  # Alpamayo was capped at 1 by 
 LONG_SIDE = int(os.environ.get("C3_LONG_SIDE", "640"))
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+_REPO = os.path.abspath(os.path.join(_HERE, "..", ".."))
+if _REPO not in sys.path:
+    sys.path.append(_REPO)
+from nvidia_ingestion.withdrawn import withdrawn_clip_ids  # noqa: E402
+
 _C = "/mnt/netai-e2e/nvidia-physicalai-av-subset"
 ROOT = _C if os.path.isdir(_C) else os.path.join(
     _HERE, "..", "..", "netai-e2e", "nvidia-physicalai-av-subset")
@@ -77,13 +85,40 @@ def pick_device():
 # ── frames ──────────────────────────────────────────────────────────────────
 @functools.lru_cache(maxsize=1)
 def clip_index():
-    """clip_id -> front-wide mp4 path (cached; the NFS glob is slow)."""
-    if os.path.exists(_INDEX):
-        return json.load(open(_INDEX))
-    idx = {os.path.basename(p).split(".")[0]: p
-           for p in glob.glob(f"{ROOT}/camera/{SENSOR}/*/*.mp4")}
-    json.dump(idx, open(_INDEX, "w"))
-    return idx
+    """clip_id -> front-wide mp4 path, without the clips that are withdrawn.
+
+    The NFS glob is slow, so its result is cached: {"<dataset root>": {clip_id: path}},
+    one entry per copy of the dataset. The cache holds what is on disk; the list of
+    withdrawn clips changes without the disk, so it is applied to what is returned.
+    """
+    root = os.path.realpath(ROOT)
+    try:
+        with open(_INDEX) as fh:
+            cached = json.load(fh)
+    except (OSError, ValueError):
+        cached = {}
+    if not isinstance(cached, dict) or not all(isinstance(v, dict) for v in cached.values()):
+        cached = {}                 # clip_id -> path: does not say which root it is of
+    idx = cached.get(root)
+    if not idx:
+        idx = {os.path.basename(p).split(".")[0]: p
+               for p in glob.glob(f"{ROOT}/camera/{SENSOR}/*/*.mp4")}
+        if idx:                     # nothing found is a dataset that is not mounted
+            cached[root] = idx
+            part = f"{_INDEX}.{os.getpid()}.tmp"
+            try:
+                with open(part, "w") as fh:
+                    json.dump(cached, fh)
+                os.replace(part, _INDEX)
+            except OSError:         # a read-only or full disk only costs the cache
+                if os.path.exists(part):
+                    os.remove(part)
+    try:
+        blocked = withdrawn_clip_ids(ROOT)
+    except (OSError, ValueError) as e:
+        # SystemExit: the callers skip a clip on any Exception and would go on
+        sys.exit(f"cannot read the list of withdrawn clips, so no clip is read: {e}")
+    return {clip: path for clip, path in idx.items() if clip not in blocked}
 
 
 def load_frames(clip_id, n=None, long_side=None):
@@ -97,7 +132,7 @@ def load_frames(clip_id, n=None, long_side=None):
     long_side = long_side or LONG_SIDE
     path = clip_index().get(clip_id)
     if path is None:
-        raise FileNotFoundError(f"no {SENSOR} mp4 for clip {clip_id}")
+        raise FileNotFoundError(f"clip {clip_id} is withdrawn or has no {SENSOR} mp4")
     cap = cv2.VideoCapture(path)
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     out = []
@@ -218,7 +253,6 @@ def reasoned_score(model, processor, clip_id, frames=None, blank=False, max_new_
 
 
 if __name__ == "__main__":
-    import sys
     m, p = load_model()
     for cid in sys.argv[1:] or list(clip_index())[:3]:
         print(cid, score_clip(m, p, cid))

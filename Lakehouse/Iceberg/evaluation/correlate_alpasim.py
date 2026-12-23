@@ -6,6 +6,10 @@ open-loop metric tells us about closed-loop outcomes on the *same clips with
 the same policy* -- i.e. whether MF-PDMS is usable as a proxy, and where it
 disagrees.
 
+The unit is the clip. Rollouts of one clip are repeats of one draw from the dataset,
+so a clip that was rolled out several times enters once, with the mean over its
+rollouts; counted one by one they would make the sample look larger than it is.
+
 Usage:
     python correlate_alpasim.py --mfpdms .results_nurec_<policy>.parquet \
         --alpasim /tmp/alpasim_per_clip.parquet
@@ -17,6 +21,8 @@ import pathlib
 import numpy as np
 import pandas as pd
 from scipy import stats
+
+from skip import evaluator_versions
 
 # Closed-loop metrics worth correlating. `higher_is_better` only sets the sign
 # we expect; it does not change the computation.
@@ -43,6 +49,12 @@ def bootstrap_ci(x, y, fn, n=10000, seed=0):
     return tuple(np.percentile(stats_, [2.5, 97.5]))
 
 
+def one_row_per_clip(t):
+    """Mean of every numeric column over the rows of a clip (rollouts, decision points)."""
+    metrics = {m: float for m in ALPASIM_METRICS if m in t}
+    return t.astype(metrics).groupby("clip_id", as_index=False).mean(numeric_only=True)
+
+
 def _spearman(a, b):
     if np.std(a) == 0 or np.std(b) == 0:
         return np.nan
@@ -59,12 +71,18 @@ def main() -> None:
 
     ol = pd.read_parquet(args.mfpdms)
     cl = pd.read_parquet(args.alpasim)
-    joined = ol.merge(cl, on="clip_id", how="inner", suffixes=("_ol", "_cl"))
-
     policy = ol["policy"].iloc[0] if "policy" in ol else "?"
+    versions = evaluator_versions(ol)
+    if len(versions) > 1:
+        print(f"WARNING: {args.mfpdms} holds scores of versions {versions} of the evaluator, and "
+              "scores of different versions must not be compared")
+
+    n_rows, n_rollouts = len(ol), len(cl)
+    ol, cl = one_row_per_clip(ol), one_row_per_clip(cl)
+    joined = ol.merge(cl, on="clip_id", how="inner", suffixes=("_ol", "_cl"))
     print(f"policy            {policy}")
-    print(f"open-loop clips   {len(ol)}")
-    print(f"closed-loop clips {len(cl)}")
+    print(f"open-loop clips   {len(ol)} ({n_rows} rows)")
+    print(f"closed-loop clips {len(cl)} ({n_rollouts} rollouts)")
     print(f"overlap           {len(joined)}")
     if len(joined) < 3:
         raise SystemExit("\nToo few overlapping clips to correlate.")

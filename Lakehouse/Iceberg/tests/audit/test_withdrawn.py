@@ -64,6 +64,39 @@ def test_local_list_is_applied_and_order_is_kept(tmp_path, capsys):
         withdrawn_clip_ids(str(tmp_path))
 
 
+# A list that is there but cannot be read must not pass for "no clip is withdrawn"
+def test_unreadable_local_list_is_an_error(tmp_path):
+    from nvidia_ingestion import withdrawn
+
+    (tmp_path / ".withdrawn").write_text("a file where the directory should be")
+    with pytest.raises(OSError):
+        withdrawn.withdrawn_clip_ids(str(tmp_path))
+
+
+# The extraction scripts get the ids from this command line, from whatever directory they run in
+def test_command_line_prints_every_withdrawn_id(tmp_path):
+    from nvidia_ingestion.withdrawn import tracked_withdrawn
+
+    root = tmp_path / "data"
+    (root / "lidar/lidar_top_360fov").mkdir(parents=True)
+    (root / ".withdrawn").mkdir()
+    (root / ".withdrawn/not_in_index.csv").write_text(f"clip_id,reason\n{ORPHAN},x\n")
+    (tmp_path / "link").symlink_to(root / "lidar")
+
+    def ids(*args):
+        run = subprocess.run([sys.executable, str(LAKEHOUSE / "nvidia_ingestion/withdrawn.py"), *map(str, args)],
+                             cwd=tmp_path, capture_output=True, text=True)
+        return run.returncode, sorted(run.stdout.split())
+
+    everything = sorted([*tracked_withdrawn(), ORPHAN])
+    expect(ids() == (0, sorted(tracked_withdrawn())), "without a dataset: not the tracked list")
+    # the lists belong to the dataset, also when only one part of it is extracted
+    for start in (root, root / "lidar/lidar_top_360fov", "data/lidar", tmp_path / "link"):
+        expect(ids(start) == (0, everything), f"{start}: {len(ids(start)[1])} ids instead of {len(everything)}")
+    code, printed = ids(tmp_path / "not there")
+    expect(code != 0 and not printed, "a dataset that does not exist was accepted")
+
+
 def _dataset(root, index_has=()):
     """A four-clip copy: one current clip, one the index marks invalid, one withdrawn
     upstream but still indexed locally, and one whose files outlived its index row.
@@ -171,6 +204,83 @@ def test_audit_checks_the_index_for_clips_on_the_tracked_list(tmp_path, capsys):
     expect(report["flagged"][UNTAGGED]["reason"] == tool.UNTAGGED, f"{report['flagged'][UNTAGGED]}")
     tool.print_report(report)
     expect("older than the tagged releases" in capsys.readouterr().out, "the old index is not named")
+
+
+def _audit(root, capsys, *options):
+    """Run the audit: exit code, clips on the list afterwards, what it wrote to stderr."""
+    from nvidia_ingestion import audit_local_copy as tool
+
+    capsys.readouterr()
+    code = tool.main(["--root", str(root), *options])
+    with open(root / ".withdrawn" / "not_in_index.csv", newline="") as handle:
+        return code, {row["clip_id"] for row in csv.DictReader(handle)}, capsys.readouterr().err
+
+
+# A directory that cannot be read is not one without files. Its clips have to stay on the
+# list, or every program reads them again, and the exit code has to tell
+def test_incomplete_audit_does_not_forget_flagged_clips(tmp_path, capsys, monkeypatch):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+
+    cam, lidar = _dataset(tmp_path)
+    only_lidar = "44444444-4444-4444-4444-444444444444"
+    (lidar / f"{only_lidar}.lidar_top_360fov.parquet").write_bytes(b"z")
+    code, listed, _ = _audit(tmp_path, capsys)
+    expect(code == 0 and listed == {WITHDRAWN, ORPHAN, only_lidar}, f"exit code {code}, list {listed}")
+
+    # a directory without permission (simulated, because root may read everything)
+    scandir = os.scandir
+
+    def denied(path):
+        if os.fspath(path) == str(lidar):
+            raise PermissionError(13, "Permission denied", str(path))
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", denied)
+    code, listed, message = _audit(tmp_path, capsys, "--apply", "quarantine", "--force")
+    expect(listed == {WITHDRAWN, ORPHAN, only_lidar}, f"list after the incomplete audit: {listed}")
+    expect(code == 1 and f"lidar/lidar_top_360fov/{lidar.name}: Permission denied" in message,
+           f"exit code {code}, message: {message}")
+    expect({p.name.split(".")[0] for p in cam.iterdir()} == {KEPT, INVALID}, "what was found was not moved")
+    monkeypatch.setattr(os, "scandir", scandir)
+
+    # an archive that cannot be opened, and a clip that the index lists by now
+    for clip in (ORPHAN, only_lidar):
+        (lidar / f"{clip}.lidar_top_360fov.parquet").unlink()
+    archive = tmp_path / "labels/obstacle.offline/obstacle.offline.chunk_0001.zip"
+    archive.write_bytes(archive.read_bytes()[:100])
+    pq.write_table(pa.table({"clip_id": [KEPT, INVALID, WITHDRAWN, only_lidar]}), tmp_path / "clip_index.parquet")
+    code, listed, message = _audit(tmp_path, capsys)
+    expect(code == 1 and archive.name in message, f"exit code {code}, message: {message}")
+    expect(listed == {WITHDRAWN, ORPHAN}, f"list after the incomplete audit: {listed}")
+
+    # everything can be read: the list holds what is there, and nothing else
+    archive.unlink()
+    code, listed, message = _audit(tmp_path, capsys)
+    expect(code == 1 and "labels/obstacle.offline: empty" in message, f"exit code {code}, message: {message}")
+    archive.parent.rmdir()
+    archive.parent.parent.rmdir()
+    code, listed, message = _audit(tmp_path, capsys)
+    expect(code == 0 and listed == set() and "INCOMPLETE" not in message, f"exit code {code}, list {listed}")
+
+
+def test_audit_of_an_unmounted_copy_keeps_the_list(tmp_path, capsys):
+    _dataset(tmp_path)
+    _, before, _ = _audit(tmp_path, capsys)
+    expect(before == {WITHDRAWN, ORPHAN}, f"list {before}")
+    away = tmp_path / ".away"           # hidden directories are not searched
+    away.mkdir()
+    for name in ("camera", "lidar", "labels"):
+        (tmp_path / name).rename(away / name)
+    code, listed, message = _audit(tmp_path, capsys)
+    expect(code == 1 and "no file of any clip" in message and listed == before,
+           f"no directories: exit code {code}, list {listed}, message: {message}")
+    # one disk is back, the mount point of another is empty
+    (away / "lidar").rename(tmp_path / "lidar")
+    (tmp_path / "camera").mkdir()
+    code, listed, message = _audit(tmp_path, capsys)
+    expect(code == 1 and "camera: empty" in message and listed == before,
+           f"an empty mount point: exit code {code}, list {listed}, message: {message}")
 
 
 def test_audit_needs_the_index(tmp_path):

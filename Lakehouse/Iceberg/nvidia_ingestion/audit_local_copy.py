@@ -12,8 +12,8 @@ under the dataset root but
 
 reports how many files and bytes each sensor directory holds for those clips, and
 writes their ids to <root>/.withdrawn/not_in_index.csv. The runners that read files
-directly skip the clips on that list (see withdrawn.py). No data file is touched
-unless --apply is given.
+directly skip the clips on that list (see withdrawn.py), and the extraction scripts do
+not unpack their files. No data file is touched unless --apply is given.
 
     python -m nvidia_ingestion.audit_local_copy                      # report and list
     python -m nvidia_ingestion.audit_local_copy --apply quarantine   # move the files aside
@@ -23,6 +23,10 @@ Quarantined files go to <root>/.quarantine/<same relative path>; moving them bac
 undoes it. Members of .zip archives are reported but never changed: re-download
 those archives from the current release. Bronze tables register files by path, so
 after --apply run the Bronze stage again, then Silver.
+
+An audit that could not read every directory and archive says which ones and exits with
+code 1. It then adds what it found to the list, and the clips that an earlier audit put
+there stay.
 
 Needs pyarrow (to read the index); no Spark.
 """
@@ -38,10 +42,11 @@ import zipfile
 from collections import defaultdict
 from typing import Dict, Iterator, List, Optional, Set, Tuple
 
-from .withdrawn import LOCAL_DIR, tracked_withdrawn
+from .withdrawn import LOCAL_DIR, read_clip_list, tracked_withdrawn
 
 QUARANTINE_DIR = ".quarantine"
 LIST_NAME = "not_in_index.csv"
+LIST_COLUMNS = ("clip_id", "reason", "files", "bytes", "archive_members", "tracked")
 CLIP_FILE = re.compile(r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.")
 METADATA_FILES = ("data_collection.parquet", "feature_presence.parquet", "sensor_presence.parquet")
 
@@ -86,19 +91,32 @@ def _group_of(rel_dir: str) -> str:
     return "/".join(parts[:2]) if parts else "."
 
 
-def walk_clip_files(root: str) -> Iterator[Tuple[str, str, Optional[str]]]:
+def walk_clip_files(root: str, unchecked: Optional[List[str]] = None
+                    ) -> Iterator[Tuple[str, str, Optional[str]]]:
     """Every file below `root` that belongs to one clip, as (relative path, clip_id,
     archive). For a member of a zip archive, `archive` is the archive's relative path
     and the first item is the member name. Hidden directories (the runners' outputs,
-    the quarantine) and directory symlinks are not entered."""
+    the quarantine) and directory symlinks are not entered.
+
+    A directory or archive that cannot be read is left out, with a warning, and added to
+    `unchecked`. So is an empty directory at the first two levels (camera/<sensor>): it
+    looks like a disk that is not mounted."""
+    def leave_out(path: str, why: object) -> None:
+        note = f"{os.path.relpath(path, root)}: {why}"
+        print(f"  [WARN] not checked: {note}", file=sys.stderr)
+        if unchecked is not None:
+            unchecked.append(note)
+
     stack = [root]
     while stack:
         current = stack.pop()
         try:
             entries = sorted(os.scandir(current), key=lambda e: e.name)
         except OSError as exc:
-            print(f"  [WARN] cannot list {current}: {exc}", file=sys.stderr)
+            leave_out(current, exc.strerror or exc)
             continue
+        if not entries and os.path.relpath(current, root).count(os.sep) < 2:
+            leave_out(current, "empty (not mounted?)")
         for entry in entries:
             if entry.name.startswith("."):
                 continue
@@ -114,7 +132,7 @@ def walk_clip_files(root: str) -> Iterator[Tuple[str, str, Optional[str]]]:
                     with zipfile.ZipFile(entry.path) as archive:
                         names = archive.namelist()
                 except (OSError, zipfile.BadZipFile) as exc:
-                    print(f"  [WARN] cannot read {rel}: {exc}", file=sys.stderr)
+                    leave_out(entry.path, exc)
                     continue
                 for name in names:
                     inner = CLIP_FILE.match(os.path.basename(name))
@@ -135,8 +153,9 @@ def audit(root: str) -> Dict[str, object]:
     flagged: Dict[str, Dict[str, object]] = {}
     loose: List[Tuple[str, str]] = []          # (relative path, clip_id) to move or delete
     archives: Dict[str, int] = defaultdict(int)  # archive -> flagged members
+    unchecked: List[str] = []                  # what could not be read
 
-    for rel, clip_id, archive in walk_clip_files(root):
+    for rel, clip_id, archive in walk_clip_files(root, unchecked):
         group = groups[_group_of(os.path.dirname(archive or rel))]
         group["files"] += 1
         group["clips"].add(clip_id)
@@ -170,6 +189,12 @@ def audit(root: str) -> Dict[str, object]:
         group["flagged_bytes"] += size
         loose.append((rel, clip_id))
 
+    if not present:
+        unchecked.append(f"{root}: no file of any clip (are its directories mounted?)")
+    # A clip that was flagged earlier and not seen now may be in a place that could not be
+    # read. It stays flagged, unless the index lists it by now.
+    earlier = {c: row for c, row in earlier_list(root).items()
+               if c not in flagged and (c not in in_index or c in withdrawn)} if unchecked else {}
     kept = present - set(flagged)
     gaps = {name: len(kept - ids) for name, ids in index["metadata"].items()}  # type: ignore[union-attr]
     return {
@@ -181,6 +206,8 @@ def audit(root: str) -> Dict[str, object]:
         "flagged": flagged,
         "loose_files": loose,
         "archives": dict(archives),
+        "unchecked": unchecked,
+        "earlier": earlier,
         "invalid_on_disk": len(kept & index["invalid"]),  # type: ignore[operator]
         "metadata_gaps": gaps,
         "groups": {
@@ -192,20 +219,32 @@ def audit(root: str) -> Dict[str, object]:
     }
 
 
-def write_list(root: str, flagged: Dict[str, Dict[str, object]]) -> str:
+def earlier_list(root: str) -> Dict[str, Dict[str, str]]:
+    """clip_id -> row of the list that an earlier audit wrote; empty when there is none."""
+    try:
+        return read_clip_list(os.path.join(root, LOCAL_DIR, LIST_NAME))
+    except FileNotFoundError:
+        return {}
+
+
+def write_list(root: str, flagged: Dict[str, Dict[str, object]],
+               earlier: Optional[Dict[str, Dict[str, str]]] = None) -> str:
     """Write the ids of the flagged clips where the runners look for them. An audit
-    that finds nothing still rewrites the file, so an old list does not linger."""
+    that finds nothing still rewrites the file, so an old list does not linger. `earlier`:
+    rows of the old list that an incomplete audit could not check again, and keeps."""
+    rows = {clip_id: [row.get(name) or "" for name in LIST_COLUMNS[1:]]
+            for clip_id, row in (earlier or {}).items()}
+    rows.update({clip_id: [rec["reason"], rec["files"], rec["bytes"], rec["archive_members"],
+                           "yes" if rec["tracked"] else "no"] for clip_id, rec in flagged.items()})
     directory = os.path.join(root, LOCAL_DIR)
     os.makedirs(directory, exist_ok=True)
     path = os.path.join(directory, LIST_NAME)
     tmp = path + ".tmp"
     with open(tmp, "w", newline="") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["clip_id", "reason", "files", "bytes", "archive_members", "tracked"])
-        for clip_id in sorted(flagged):
-            rec = flagged[clip_id]
-            writer.writerow([clip_id, rec["reason"], rec["files"], rec["bytes"],
-                             rec["archive_members"], "yes" if rec["tracked"] else "no"])
+        writer.writerow(LIST_COLUMNS)
+        for clip_id in sorted(rows):
+            writer.writerow([clip_id, *rows[clip_id]])
     os.replace(tmp, path)
     return path
 
@@ -294,20 +333,36 @@ def main(argv: Optional[List[str]] = None) -> int:
     print_report(report)
     flagged: Dict[str, Dict[str, object]] = report["flagged"]  # type: ignore[assignment]
     loose: List[Tuple[str, str]] = report["loose_files"]  # type: ignore[assignment]
+    unchecked: List[str] = report["unchecked"]  # type: ignore[assignment]
+    earlier: Dict[str, Dict[str, str]] = report["earlier"]  # type: ignore[assignment]
 
     if not args.no_list:
-        print(f"\nWrote {len(flagged):,} clip id(s) to {write_list(args.root, flagged)}")
+        path = write_list(args.root, flagged, earlier)
+        print(f"\nWrote {len(flagged) + len(earlier):,} clip id(s) to {path}")
     if args.json:
         with open(args.json, "w") as handle:
             json.dump({k: v for k, v in report.items() if k != "loose_files"}, handle, indent=1)
+    if unchecked:
+        print(f"\nThis audit is INCOMPLETE. {len(unchecked):,} place(s) could not be checked:", file=sys.stderr)
+        for note in unchecked[:20]:
+            print(f"  {note}", file=sys.stderr)
+        if len(unchecked) > 20:
+            print(f"  ... and {len(unchecked) - 20:,} more", file=sys.stderr)
+        print(f"{len(earlier):,} clip(s) that an earlier audit flagged were not found again; they stay on the "
+              "list. Mount or repair these places (or remove a directory that is empty on purpose) and run "
+              "the audit again.", file=sys.stderr)
 
+    share = len(flagged) / max(int(report["clips_on_disk"]), 1)  # type: ignore[call-overload]
     if not args.apply:
+        if share > args.max_fraction:
+            print(f"\n[WARN] {share:.1%} of the clips on disk are flagged. Check that {report['index_path']} "
+                  "is the index of this copy: programs skip the clips on the list, and the extraction scripts "
+                  "delete their files together with the zip.", file=sys.stderr)
         if loose:
             print(f"\nNothing was changed. {len(loose):,} file(s) can be moved aside with "
                   "--apply quarantine or removed with --apply delete.")
-        return 0
+        return 1 if unchecked else 0
 
-    share = len(flagged) / max(int(report["clips_on_disk"]), 1)  # type: ignore[call-overload]
     if share > args.max_fraction and not args.force:
         print(f"\nRefusing to {args.apply}: {share:.1%} of the clips on disk are flagged, more than "
               f"--max-fraction {args.max_fraction:.0%}. Check that {report['index_path']} is the "
@@ -317,7 +372,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     verb = "deleted" if args.apply == "delete" else f"moved to {os.path.join(args.root, QUARANTINE_DIR)}"
     print(f"\n{done:,} file(s) {verb}; {failed:,} failed.")
     print("Bronze tables register files by path: run the Bronze stage again, then Silver.")
-    return 1 if failed else 0
+    return 1 if failed or unchecked else 0
 
 
 if __name__ == "__main__":

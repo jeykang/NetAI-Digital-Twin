@@ -25,16 +25,22 @@ Two lists, both CSV files with a ``clip_id`` column:
 Silver applies the tracked list through the quality report (check ``index``). The
 runners that read files directly (planning, BEVFusion, sky brightness, camera
 perception, the evaluation adapter) never see the catalog, so they call
-:func:`drop_withdrawn` or :func:`withdrawn_clip_ids` instead.
+:func:`drop_withdrawn` or :func:`withdrawn_clip_ids` instead. The extraction scripts
+(extract_zips.sh, extract_remaining.sh) do not unpack the files of these clips; they
+get the ids, one per line, from the command line::
+
+    python3 nvidia_ingestion/withdrawn.py [DATASET_ROOT]
 
 Plain Python on purpose: no pyspark and no pyarrow, so any host-side script can
 import it.
 """
 from __future__ import annotations
 
+import argparse
 import csv
-import glob
 import os
+import sys
+from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set
 
 TRACKED_LIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "withdrawn_clips.csv")
@@ -57,12 +63,19 @@ def tracked_withdrawn() -> Dict[str, Dict[str, str]]:
 
 
 def local_withdrawn(root: Optional[str]) -> Set[str]:
-    """Clip ids listed under ``<root>/.withdrawn``; empty when there is no such list."""
+    """Clip ids listed under ``<root>/.withdrawn``; empty when there is no such directory.
+    One that is there but cannot be read is an error, not an empty list."""
     ids: Set[str] = set()
     if not root:
         return ids
-    for path in sorted(glob.glob(os.path.join(root, LOCAL_DIR, "*.csv"))):
-        ids.update(read_clip_list(path))
+    directory = os.path.join(root, LOCAL_DIR)
+    try:
+        names = sorted(os.listdir(directory))
+    except FileNotFoundError:
+        return ids
+    for name in names:
+        if name.endswith(".csv") and not name.startswith("."):
+            ids.update(read_clip_list(os.path.join(directory, name)))
     return ids
 
 
@@ -85,3 +98,30 @@ def drop_withdrawn(clip_ids: Iterable[str], root: Optional[str] = None, label: s
         print(f"[{label or 'withdrawn'}] skipping {len(clip_ids) - len(kept)} clip(s) that were "
               "withdrawn upstream or are not in the local clip index", flush=True)
     return kept
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Print the ids of the clips that must not be read, one per line.")
+    parser.add_argument("root", nargs="?",
+                        help="dataset root, or a directory below it: the lists in the dataset's "
+                             ".withdrawn directory are read as well as the tracked list")
+    args = parser.parse_args(argv)
+    if args.root and not os.path.isdir(args.root):
+        parser.error(f"{args.root} is not a directory")
+    tracked = set(tracked_withdrawn())
+    local: Set[str] = set()
+    if args.root:
+        # An extraction can be limited to one sensor; the lists are then further up.
+        for path in (Path(os.path.abspath(args.root)), Path(args.root).resolve()):
+            for directory in (path, *path.parents):
+                local |= local_withdrawn(str(directory))
+    for clip_id in sorted(tracked | local):
+        print(clip_id)
+    print(f"[withdrawn] {len(tracked | local):,} clip(s): {len(tracked):,} on the tracked list, "
+          f"{len(local - tracked):,} more on the lists of the local copy", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

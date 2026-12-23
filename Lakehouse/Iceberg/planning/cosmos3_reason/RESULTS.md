@@ -85,6 +85,13 @@ with the full production perceptual leg `max(darkness, camera_gated)`:
 | OR(conflict, cosmos3) | 0.661 | **0.709** |
 | PRODUCTION + cosmos3 | 0.641 | **0.690** |
 
+> **Note, 2026-12-23.** The PRODUCTION rows, here and in the table on Gemma below, and the
+> intervals on them do not follow the production rule: `analyze_axis.py` ranked the camera values
+> before it took the maximum with darkness, while `edge_case_scorer` takes the maximum of the
+> measured values and ranks the result. The script is corrected, but the numbers have not been
+> computed again, neither here nor where they are quoted (`FEASIBILITY.md`,
+> `../alpamayo/FINDINGS.md`).
+
 95% CI on the AUC delta:
 
 | delta | cold | reasoned |

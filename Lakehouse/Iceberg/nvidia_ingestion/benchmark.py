@@ -105,16 +105,21 @@ class BenchmarkTracker:
         # Merge with existing results if the file already has data
         existing: List[Dict] = []
         if os.path.exists(self.output_path):
-            with open(self.output_path) as f:
-                try:
+            try:
+                with open(self.output_path) as f:
                     existing = json.load(f)
-                    if isinstance(existing, dict):
-                        existing = [existing]
-                except json.JSONDecodeError:
-                    existing = []
+                if isinstance(existing, dict):
+                    existing = [existing]
+            except ValueError as e:
+                # the results of earlier runs are still in it, up to where it is damaged
+                aside = f"{self.output_path}.unreadable-{time.strftime('%Y%m%dT%H%M%S')}"
+                os.replace(self.output_path, aside)
+                print(f"[BENCH] {self.output_path} is not valid JSON ({e}); moved it to {aside}")
         existing.append(payload)
-        with open(self.output_path, "w") as f:
+        tmp = self.output_path + ".tmp"      # an interrupted write leaves the old file
+        with open(tmp, "w") as f:
             json.dump(existing, f, indent=2)
+        os.replace(tmp, self.output_path)
         print(f"[BENCH] Results written to {self.output_path}")
 
     def print_summary(self):

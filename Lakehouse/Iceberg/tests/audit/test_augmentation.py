@@ -1,7 +1,12 @@
-"""Cosmos augmentation: what is selected, what the gate concludes, and what a
-failed or interrupted run keeps."""
+"""Cosmos augmentation: what is selected, what the gate concludes, what a failed or
+interrupted run keeps, and which baseline a Cosmos axis has to beat."""
 import base64
+import functools
+import importlib.util
 import json
+import os
+import random
+import shutil
 import socket
 import subprocess
 import sys
@@ -159,6 +164,102 @@ def test_restaging_keeps_finished_outputs(tmp_path, monkeypatch):
     expect(len(list((home / "batch_stamps").iterdir())) == 3, "inputs are not tracked after --fresh")
 
 
+@pytest.fixture
+def stage(tmp_path, monkeypatch):
+    """stage_batch.main() against a directory that plays the cluster: the remote commands run
+    in bash, `singularity` "trims" by noting the start second, and `sbatch` does what the job
+    does. stage(windows) returns the exit code or message; `.videos()` are the outputs."""
+    monkeypatch.syspath_prepend(str(LAKEHOUSE / "cosmos_augmentation"))
+    import stage_batch
+
+    here, home, tools = (tmp_path / name for name in ("cosmos_augmentation", "cluster", "bin"))
+    for folder in (here / "batch_specs", home, tools):
+        folder.mkdir(parents=True)
+    (tmp_path / "cosmos_batch.sbatch").write_text("the job")
+    (tools / "singularity").write_text("""#!/bin/bash
+while [ "$1" != ffmpeg ]; do shift; done        # ffmpeg -y -ss SECOND -i IN -frames:v 121 OUT
+grep -q damaged "$6" && { echo half > "$9"; exit 1; }
+echo "$(cat "$6") from second $4" > "$9"
+""")
+    (tools / "sbatch").write_text("""#!/bin/bash
+[ -f full ] && { echo "sbatch: error: the queue is full" >&2; exit 1; }
+for spec in batch_specs/*.json; do
+  name=$(basename "$spec" .json); mkdir -p "batch_out/$name"
+  [ -f "batch_out/$name/output.mp4" ] || cp "batch_inputs/${name%_*}_121.mp4" "batch_out/$name/output.mp4"
+done
+echo "Submitted batch job 7"
+""")
+    for tool in tools.iterdir():
+        tool.chmod(0o755)
+
+    def run(command, timeout=180):
+        done = subprocess.run(["bash", "-c", command], cwd=home, capture_output=True, text=True,
+                              env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"})
+        return done.stdout, done.stderr
+
+    monkeypatch.setitem(sys.modules, "cluster", types.SimpleNamespace(
+        run=run, put=lambda local, remote: shutil.copy(local, remote)))
+    monkeypatch.setattr(stage_batch, "HERE", str(here))
+    monkeypatch.setattr(stage_batch, "H", str(home))
+
+    def stage(windows, *options, damaged=()):
+        manifest = []
+        for short, start in windows.items():
+            (tmp_path / f"{short}.mp4").write_text("damaged" if short in damaged else short)
+            (here / "batch_specs" / f"{short}_fog.json").write_text('{"prompt": "fog"}')
+            manifest.append({"clip": f"{short}-uuid", "short": short, "cond": "fog", "fps": 30.0,
+                             "window_start": start, "local_mp4": str(tmp_path / f"{short}.mp4")})
+        (here / "batch_manifest.json").write_text(json.dumps(manifest))
+        try:
+            stage_batch.main(list(options))
+        except SystemExit as stopped:
+            return stopped.code
+        return 0
+
+    stage.videos = lambda: {p.parent.name: p.read_text().strip()
+                            for p in home.glob("batch_out/*/output.mp4")}
+    stage.queue_full = lambda full: (home / "full").touch() if full else (home / "full").unlink()
+    return stage
+
+
+def test_a_window_that_cannot_be_trimmed_stays_out_of_the_job(stage, capsys):
+    expect(stage({"aaaaaaaa": 0, "bbbbbbbb": 0}) == 0, "staging failed")
+    first = {f"{s}_fog": f"{s} from second 0.000" for s in ("aaaaaaaa", "bbbbbbbb")}
+    expect(stage.videos() == first, f"videos: {stage.videos()}")
+
+    # another window for both clips and a third clip; two uploads are damaged, one of them
+    # that of the clip which has no video yet
+    later = {"aaaaaaaa": 300, "bbbbbbbb": 300, "cccccccc": 300}
+    code = stage(later, damaged=["aaaaaaaa", "cccccccc"])
+    left_out = capsys.readouterr().out.split("NOT in the job")[-1]
+    expect(code == 1 and "aaaaaaaa_fog" in left_out and "cccccccc_fog" in left_out,
+           f"exit code {code} although two windows could not be trimmed: {left_out}")
+    expect(stage.videos() == {**first, "bbbbbbbb_fog": "bbbbbbbb from second 10.000"},
+           f"videos after the failed trims: {stage.videos()}")
+
+    # the clips are repaired: their videos must come from the window in the manifest
+    expect(stage(later) == 0, "staging the repaired clips failed")
+    expect(stage.videos() == {f"{s}_fog": f"{s} from second 10.000" for s in later},
+           f"a video of the earlier window is taken for the new one: {stage.videos()}")
+
+
+def test_nothing_is_discarded_or_submitted_when_no_window_can_be_trimmed(stage):
+    stage({"aaaaaaaa": 0})
+    videos = stage.videos()
+    for options in ([], ["--fresh"]):
+        code = stage({"aaaaaaaa": 300}, *options, damaged=["aaaaaaaa"])
+        expect("nothing was submitted" in str(code) and stage.videos() == videos,
+               f"exit {code!r}, videos {stage.videos()}")
+
+
+def test_a_job_that_the_cluster_refuses_is_reported(stage):
+    stage.queue_full(True)
+    code = stage({"aaaaaaaa": 0})
+    expect("the queue is full" in str(code) and stage.videos() == {}, f"exit {code!r}")
+    stage.queue_full(False)
+    expect(stage({"aaaaaaaa": 0}) == 0 and len(stage.videos()) == 1, "staging again did not work")
+
+
 # Review finding: the password was sent to whichever host answered
 def test_cluster_login_requires_a_known_host_key(tmp_path, monkeypatch):
     paramiko = pytest.importorskip("paramiko")
@@ -220,12 +321,15 @@ def test_cluster_login_requires_a_known_host_key(tmp_path, monkeypatch):
 
 @pytest.fixture
 def cosmos_backend(monkeypatch):
-    """A local HTTP server that answers each POST with the next queued (status, body)."""
-    queue, seen = [], []
+    """A local HTTP server that answers each request with the next queued (status, body)."""
+    queue, seen, sent = [], [], []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            sent.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            self.do_GET()
+
+        def do_GET(self):
             status, body = queue.pop(0)
             seen.append(status)
             payload = json.dumps(body).encode()
@@ -242,7 +346,8 @@ def cosmos_backend(monkeypatch):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
-    yield types.SimpleNamespace(url=f"http://127.0.0.1:{server.server_port}", queue=queue, seen=seen)
+    yield types.SimpleNamespace(url=f"http://127.0.0.1:{server.server_port}", queue=queue,
+                                seen=seen, sent=sent)
     server.shutdown()
     server.server_close()
 
@@ -281,6 +386,86 @@ def test_generation_retries_and_survives_a_reply_without_video(cosmos_backend):
     expect([(v.variation, v.video_bytes, v.source_table) for v in made]
            == [("rainy", b"mp4 bytes", "lake.gold.Clip")], f"variations generated: {made}")
     expect(cosmos_backend.seen == [200, 200, 200], "a failed variation stopped the others")
+
+
+@pytest.mark.parametrize("status", [502, 504])
+def test_a_generation_that_may_be_running_is_not_started_again(cosmos_backend, status):
+    pytest.importorskip("pyspark")
+    requests = pytest.importorskip("requests")
+    # a gateway answers 502 or 504 about a request that it has passed on
+    cosmos_backend.queue[:] = [(status, {}), (200, {"b64_video": "bXA0"})]
+    with pytest.raises(requests.HTTPError):
+        _cosmos_client(cosmos_backend.url).text2world("a road")
+    expect(cosmos_backend.seen == [status], f"requests made: {cosmos_backend.seen}")
+
+
+def test_only_a_request_that_was_never_sent_is_repeated_after_an_error():
+    pytest.importorskip("pyspark")
+    pytest.importorskip("requests")
+    from urllib3 import exceptions as errors
+
+    rules = _cosmos_client("https://cosmos").session.get_adapter("https://cosmos").max_retries
+    for error in (errors.NewConnectionError(None, "refused"), errors.ConnectTimeoutError("no answer")):
+        rules.increment("POST", "/v1/infer", error=error)       # returns: there is a next attempt
+    for error in (errors.ReadTimeoutError(None, None, "no answer in time"),
+                  errors.ProtocolError("connection closed"),
+                  errors.SSLError("the encrypted stream broke off")):
+        try:
+            rules.increment("POST", "/v1/infer", error=error)
+        except errors.MaxRetryError:
+            continue
+        expect(False, f"after '{error}' the generation is requested again")
+
+
+def test_a_backend_that_gives_no_usable_answer_is_not_ready(cosmos_backend):
+    pytest.importorskip("pyspark")
+    pytest.importorskip("requests")
+    client = _cosmos_client(cosmos_backend.url)
+    client.session = client._build_session(1)                   # one repeat, without a pause
+    cosmos_backend.queue[:] = [(503, {}), (200, {})]
+    expect(client.health_check() is True, "a backend that answers 200 is not ready")
+    cosmos_backend.queue[:] = [(503, {"detail": "loading"})] * 2
+    expect(client.health_check() is False, "a backend that is still loading is ready")
+    client.config.endpoint = "cosmos:8000"                      # http:// forgotten
+    expect(client.health_check() is False, "an address without http:// is ready")
+    with socket.socket() as silent:                             # accepts, never answers
+        silent.bind(("127.0.0.1", 0))
+        silent.listen()
+        client.config.endpoint = f"http://127.0.0.1:{silent.getsockname()[1]}"
+        get = client.session.get
+        client.session.get = lambda url, timeout: get(url, timeout=0.2)
+        expect(client.health_check() is False, "a backend that does not answer is ready")
+
+
+@pytest.mark.parametrize("name", ["transfer", "transfer2.5", "video2world"])
+def test_a_model_that_needs_a_video_never_gets_the_prompt_alone(cosmos_backend, monkeypatch, name):
+    pytest.importorskip("pyspark")
+    pytest.importorskip("requests")
+    pytest.importorskip("boto3")
+    from cosmos_augmentation import cosmos_runner as runner
+    from cosmos_augmentation.config import API_CATALOG_MODELS
+    from cosmos_augmentation.extract import ClipRecord
+    from cosmos_augmentation.generate import generate_variations
+
+    clip = ClipRecord(clip_id="clip-A", split="train")
+    client = _cosmos_client(cosmos_backend.url)
+    monkeypatch.setattr(runner, "build_spark_session", lambda cfg: pytest.fail("Spark was started"))
+    monkeypatch.setattr(sys, "argv", ["cosmos_runner", "generate"])
+    for model in (name, API_CATALOG_MODELS[name].rsplit("/", 1)[-1]):      # short and full name
+        client.config.model = model
+        cosmos_backend.queue[:] = [(200, {"b64_video": "bXA0"})] * 2
+        with pytest.raises(ValueError, match=f"'{model}' works on an input video"):
+            generate_variations(client, clip, None, ["foggy"])
+        expect(cosmos_backend.sent == [], f"sent for {model}: {cosmos_backend.sent}")
+        made = generate_variations(client, clip, "dmlkZW8=", ["foggy"])
+        expect([v.model for v in made] == [model] and cosmos_backend.sent.pop().get("video") == "dmlkZW8=",
+               f"{model} did not get the input video")
+
+        # the command has no input video to give, and says so before it starts Spark
+        monkeypatch.setenv("COSMOS_MODEL", model)
+        with pytest.raises(SystemExit) as stopped:
+            runner.main()
+        expect(stopped.value.code == 1, f"exit code {stopped.value.code} for {model}")
 
 
 # Review finding: nothing was stored until every clip had been generated
@@ -334,3 +519,77 @@ def test_each_clip_is_stored_as_soon_as_it_is_generated(monkeypatch):
     with pytest.raises(SystemExit) as stopped:
         runner.cmd_generate(cfg, tracker)
     expect(stopped.value.code == 1 and stored == ["A", "C"], f"exit {stopped.value.code}, stored {stored}")
+
+
+@pytest.mark.parametrize("failing, code", [([], 0), (["rainy"], 1), (["foggy", "rainy"], 1)])
+def test_the_exit_code_tells_whether_every_variation_was_made(tmp_path, monkeypatch, failing, code):
+    pytest.importorskip("pyspark")
+    pytest.importorskip("requests")
+    pytest.importorskip("boto3")
+    from cosmos_augmentation import cosmos_runner as runner
+    from cosmos_augmentation.extract import ClipRecord
+
+    ingester = types.SimpleNamespace(write_metadata=len, write_lineage=len)
+    monkeypatch.setattr(runner, "build_spark_session", lambda cfg: types.SimpleNamespace(stop=lambda: None))
+    monkeypatch.setattr(runner, "create_namespace", lambda spark, cfg: None)
+    monkeypatch.setattr(runner, "extract_clips", lambda spark, cfg: [ClipRecord(clip_id="A", split="train")])
+    monkeypatch.setattr(runner, "CosmosResultIngester", lambda spark, cfg: ingester)
+    monkeypatch.setattr(runner, "generate_variations", lambda client, clip, input_video_b64, variations, seed:
+                        [v for v in variations if v not in failing])
+    results = tmp_path / "benchmark.json"
+    monkeypatch.setattr(runner, "BenchmarkTracker",
+                        functools.partial(runner.BenchmarkTracker, output_path=str(results)))
+    monkeypatch.setattr(sys, "argv", ["cosmos_runner", "generate", "--backend", "api-catalog",
+                                      "--api-key", "key", "--model", "text2world",
+                                      "--variations", "foggy,rainy"])
+    try:
+        runner.main()
+        ended = 0
+    except SystemExit as stopped:
+        ended = stopped.code
+    expect(ended == code, f"exit code {ended} with failing variations {failing}")
+    steps = {step["step"]: step["rows_out"] for step in json.loads(results.read_text())[0]["steps"]}
+    expect(steps["generate_variations"] == 2 - len(failing), f"measurements recorded: {steps}")
+
+
+def test_the_production_baseline_is_the_difficulty_that_gold_uses(tmp_path, monkeypatch):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    pytest.importorskip("pyspark")
+    from nvidia_ingestion.edge_case_scorer import compute_scene_score, rank_normalize
+
+    rng = random.Random(0)
+    clips = [f"clip-{i:02d}" for i in range(80)]
+    conflict = rank_normalize([rng.random() for _ in clips])
+    camera, sky = [rng.random() for _ in clips], [rng.uniform(0, 255) for _ in clips]
+
+    def write(path, **columns):
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.table({"clip_id": clips, **columns}), tmp_path / path)
+
+    write(".conflict/part.parquet", conflict_score=conflict)
+    write(".camera_perception/camera_gated.parquet", low_conf=camera)
+    write(".sky/part.parquet", sky_value=sky)
+    write("metadata/data_collection.parquet", hour_of_day=[12] * 80, month=[6] * 80, country=["Germany"] * 80)
+    gate = tmp_path / "gate.json"
+    gate.write_text(json.dumps([{"clip": c, "score": rng.random(), "ood": i % 2 == 0}
+                                for i, c in enumerate(clips)]))
+
+    script = LAKEHOUSE / "planning" / "cosmos3_reason" / "analyze_axis.py"
+    spec = importlib.util.spec_from_file_location("analyze_axis_under_test", script)
+    analysis = importlib.util.module_from_spec(spec)
+    monkeypatch.syspath_prepend(str(LAKEHOUSE))
+    monkeypatch.setitem(sys.modules, "cosmos3_scorer", types.SimpleNamespace(ROOT=str(tmp_path)))
+    spec.loader.exec_module(analysis)
+    baselines = []
+    monkeypatch.setattr(analysis, "boot_delta", lambda axis, base, labels: baselines.append(base) or (0, 0))
+    monkeypatch.setattr(sys, "argv", ["analyze_axis.py", str(gate)])
+    analysis.main()
+
+    perceptual = rank_normalize([
+        compute_scene_score(12, "summer", "Germany", {}, conflict_score=c, camera_low_conf_score=low,
+                            month=6, sky_value=value)[1]["perceptual_camera_raw"]
+        for c, low, value in zip(conflict, camera, sky)])
+    gold = [1 - (1 - c) * (1 - p) for c, p in zip(conflict, perceptual)]
+    apart = max(abs(a - b) for a, b in zip(baselines[-1], gold))
+    expect(apart < 1e-9, f"the PRODUCTION baseline is up to {apart:.3f} away from Gold's difficulty")

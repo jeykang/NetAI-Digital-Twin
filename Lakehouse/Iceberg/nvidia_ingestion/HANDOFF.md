@@ -223,7 +223,7 @@ python -m cosmos_augmentation.cosmos_runner generate \
 
 ### Step 2: Enable Video-to-Video Transfer
 
-Currently, `generate_variations()` in `generate.py` passes `input_video_b64=None`, which means it always falls back to `text2world` (text-only generation). For higher-quality results:
+Currently, `cosmos_runner.py` does not pass on an input video. Its `generate` command therefore accepts only `text2world` (text-only generation) and refuses the other models. For higher-quality results:
 
 1. Extract camera frames from the source clip's MP4 file
 2. Encode as base64

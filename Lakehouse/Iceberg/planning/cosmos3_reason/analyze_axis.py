@@ -130,11 +130,14 @@ def main():
         y = [r["ood"] for r in rows]
         c3 = rank_norm([r["score"] for r in rows])
         cf = rank_norm([conflict[r["clip"]] for r in rows])
-        cam = rank_norm([camera[r["clip"]] for r in rows])
+        camera_raw = [camera[r["clip"]] for r in rows]
+        cam = rank_norm(camera_raw)
         dk = [darkness[r["clip"]] for r in rows]
         # Production: perceptual = max(darkness, camera_low_conf), then noisy-OR
-        # with behavioral. Rank-normed, as the production main loop does.
-        perc = rank_norm([max(a, b) for a, b in zip(dk, cam)])
+        # with behavioral. As in the production main loop, the maximum is taken of the
+        # two values as measured and only the result is rank-normed: a rank says how a
+        # clip compares with the others, not how dark or unsure it is.
+        perc = rank_norm([max(a, b) for a, b in zip(dk, camera_raw)])
         prod = [1 - (1 - a) * (1 - b) for a, b in zip(cf, perc)]
         combos = {
             "cosmos3 alone":                 c3,

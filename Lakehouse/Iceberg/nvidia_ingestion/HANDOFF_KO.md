@@ -223,7 +223,7 @@ python -m cosmos_augmentation.cosmos_runner generate \
 
 ### 2단계: 비디오-투-비디오 Transfer 활성화
 
-현재 `generate.py`의 `generate_variations()`는 `input_video_b64=None`을 전달하여 항상 `text2world` (텍스트 전용 생성)로 fallback됩니다. 더 높은 품질의 결과를 위해:
+현재 `cosmos_runner.py`는 입력 영상을 전달하지 않습니다. 따라서 `generate` 명령은 텍스트만으로 영상을 생성하는 `text2world`만 실행하고, 다른 모델을 지정하면 오류 메시지를 출력하고 종료합니다. 더 높은 품질의 결과를 얻으려면:
 
 1. 원본 클립의 MP4 파일에서 카메라 프레임 추출
 2. base64로 인코딩

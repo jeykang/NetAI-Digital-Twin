@@ -53,11 +53,15 @@ class CosmosClient:
         session = requests.Session()
         retries = Retry(
             total=max_retries,
-            # A request that reached the server and then timed out is not sent again:
-            # the generation may still be running, and a second one costs as much.
+            # A request is sent again only if it cannot have started a generation: the
+            # connection was never made, or the server answered 503 and turned it away.
+            # After a timeout or a broken connection (read, other), and after a 502 or 504
+            # from a gateway that had passed the request on, the generation may still be
+            # running, and a second one costs as much.
             read=0,
+            other=0,
             backoff_factor=backoff_factor,
-            status_forcelist=[502, 503, 504],
+            status_forcelist=[503],
             # urllib3 retries a status only for idempotent methods unless told otherwise,
             # and every inference call is a POST: without this, max_retries did nothing.
             allowed_methods=frozenset({"GET", "POST"}),
@@ -89,7 +93,9 @@ class CosmosClient:
         try:
             resp = self.session.get(self.config.health_url, timeout=10)
             return resp.status_code == 200
-        except requests.ConnectionError:
+        except requests.RequestException as exc:
+            # nobody there, no answer in time, or still 503 after the repeats: not ready
+            print(f"  [WARN] health check failed: {exc}")
             return False
 
     # ── generation endpoints ─────────────────────────────────────────────
@@ -161,6 +167,12 @@ class CosmosClient:
         return self._infer(payload)
 
 
+def needs_input_video(model: str) -> bool:
+    """True for the transfer and video2world models, which change or continue a given video.
+    COSMOS_MODEL accepts their full catalog names too, hence the search inside the name."""
+    return "transfer" in model or "video2world" in model
+
+
 def generate_variations(
     client: CosmosClient,
     clip: ClipRecord,
@@ -174,9 +186,17 @@ def generate_variations(
     in VARIATION_PROMPTS, calls the appropriate Cosmos model, and returns
     a list of GeneratedVideo results. A variation whose request fails, or whose
     response holds no video, is reported and left out; the others still run.
+
+    Raises ValueError if the model works on an input video and none is given.
     """
     results: List[GeneratedVideo] = []
     model_name = client.config.model
+    if needs_input_video(model_name) and not input_video_b64:
+        # A request with the prompt alone returns some video, which would then be stored as
+        # this model's version of the clip although it never saw the clip.
+        raise ValueError(
+            f"model '{model_name}' works on an input video, and none was given for clip "
+            f"{clip.clip_id}. Use 'text2world' to generate from the prompt alone.")
 
     for variation in variations:
         suffix = VARIATION_PROMPTS.get(variation, variation)
@@ -186,9 +206,9 @@ def generate_variations(
         t0 = time.perf_counter()
 
         try:
-            if model_name in ("transfer", "transfer2.5") and input_video_b64:
+            if "transfer" in model_name:
                 video_bytes = client.transfer(input_video_b64, prompt, seed=seed)
-            elif model_name == "video2world" and input_video_b64:
+            elif "video2world" in model_name:
                 video_bytes = client.video2world(input_video_b64, prompt, seed=seed)
             else:
                 video_bytes = client.text2world(prompt, seed=seed)

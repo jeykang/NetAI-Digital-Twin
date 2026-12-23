@@ -577,6 +577,53 @@ def test_trino_can_reach_the_tables_with_capitals_in_their_names():
            "Trino looks the canonical tables up by their lower-case names, which the catalog does not have")
 
 
+# Polaris 1.3.0 and 1.5.0, started with their defaults, answer "Unable to purge entity"
+# to every DROP VIEW, and the Gold stage drops the views of earlier runs that it no
+# longer rebuilds. Both servers were run with this setting, and with its other
+# spellings: the upper-case POLARIS_FEATURES_ form is ignored by 1.5.0 and keeps 1.3.0
+# from starting, and the quoted key of the Polaris documentation is no variable name
+# for Kubernetes 1.29 (its rule is the pattern below).
+VIEW_DROP = "polaris.features.PURGE_VIEW_METADATA_ON_DROP"
+
+
+@pytest.mark.parametrize("deployment", ["compose", "chart"])
+def test_polaris_is_started_so_that_it_drops_a_view(request, deployment):
+    builder = (LAKEHOUSE / "nvidia_ingestion/edge_case_scorer.py").read_text()
+    advised = re.search(r'^_VIEW_DROP_SETTING = "(.+)"$', builder, re.M)
+    expect(advised and advised.group(1) == VIEW_DROP + "=false",
+           f"the Gold stage advises {advised and advised.group(1)}, the stack sets {VIEW_DROP}=false")
+
+    yaml = pytest.importorskip("yaml")
+    if deployment == "compose":
+        services = yaml.safe_load((LAKEHOUSE / "docker-compose.yml").read_text())["services"]
+        settings = {}
+        for service, spec in services.items():
+            entries = spec.get("environment") or {}
+            if isinstance(entries, list):
+                entries = dict((str(entry).split("=", 1) + [None])[:2] for entry in entries)
+            settings[service] = {name: None if value is None else str(value) for name, value in entries.items()}
+        server = settings["polaris"]
+    else:
+        chart = request.getfixturevalue("chart")
+        settings = {}
+        for name, manifest in chart.items():
+            pod = manifest.get("spec", {}).get("template", {}).get("spec", {})
+            for group in ("initContainers", "containers"):
+                for part in pod.get(group, []):
+                    settings[f"{name}/{part['name']}"] = {e["name"]: e.get("value") for e in part.get("env", [])}
+        server = {e["name"]: e.get("value") for e in container(chart, "polaris")["env"]}
+        refused = sorted({name for names in settings.values() for name in names
+                          if not re.fullmatch(r"[-._a-zA-Z][-._a-zA-Z0-9]*", name)})
+        expect(len(settings) >= 8 and not refused, f"variable names Kubernetes 1.29 refuses: {refused}")
+
+    expect(server.get(VIEW_DROP) == "false", f"Polaris is started with {VIEW_DROP}={server.get(VIEW_DROP)!r}")
+    # the setting that Polaris's own message names would let it delete the files of a
+    # table too, and Bronze tables are registered over the dataset's own files
+    purging = sorted((where, name) for where, names in settings.items() for name in names
+                     if "PURGE" in name.upper())
+    expect(len(purging) == 1 and purging[0][1] == VIEW_DROP, f"settings about purging: {purging}")
+
+
 # Review finding: one metadata file that was never uploaded stopped the whole S3 registration
 def test_s3_registration_skips_tables_that_were_not_uploaded(config, monkeypatch):
     from nvidia_ingestion.register_bronze import BronzeRegistrar

@@ -309,6 +309,80 @@ def test_gold_views_of_earlier_runs_do_not_keep_their_threshold(view_catalog, ca
            "a view of somebody else broke")
 
 
+# Polaris 1.3.0 and 1.5.0, started with their defaults, answered this to every DROP
+# VIEW. The run then printed a Java stack trace for each view of an earlier run and
+# advised to run Gold scoring again, which could only end the same way.
+def polaris_refusal(spark, view):
+    from py4j.protocol import Py4JJavaError
+
+    arguments = spark.sparkContext._gateway.new_array(spark._jvm.java.lang.Object, 1)
+    arguments[0] = view
+    refusal = spark._jvm.org.apache.iceberg.exceptions.ForbiddenException(
+        "Forbidden: Unable to purge entity: %s. To enable this feature, set the Polaris configuration "
+        "DROP_WITH_PURGE_ENABLED or the catalog configuration polaris.config.drop-with-purge.enabled",
+        arguments)
+    return Py4JJavaError("An error occurred while calling o96.sql.\n", refusal)
+
+
+def test_a_catalog_that_drops_no_view_is_named_with_its_setting(view_catalog, capsys, monkeypatch):
+    from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, GoldViewError, MetadataBackend
+
+    spark, cfg = view_catalog
+    spark.createDataFrame([(f"clip-{i}",) for i in range(10)], "clip_id string").writeTo(
+        table_name(cfg, "silver", "Clip")).using("iceberg").create()
+    scores_table = table_name(cfg, "gold", "clip_scores")
+    scores = spark.createDataFrame(
+        [(f"clip-{i}", i / 10, i / 10, i / 10, 0.0, None, "metadata", "{}", "t", True) for i in range(10)],
+        "clip_id string, difficulty_score double, difficulty_camera double, difficulty_lidar double, "
+        "scene_score double, perception_score double, backend string, detail string, scored_at string, "
+        "sensor_covered boolean",
+    )
+    scores.writeTo(scores_table).using("iceberg").create()
+    # two of the views the June runs left in the catalog: mirrors of Bronze tables
+    for name in ("clip_index", "data_collection"):
+        source = table_name(cfg, "bronze", name)
+        spark.createDataFrame([(f"clip-{i}",) for i in range(10)], "clip_id string").writeTo(
+            source).using("iceberg").create()
+        spark.sql(
+            f"CREATE VIEW {table_name(cfg, 'gold', name)} AS SELECT s.* FROM {source} s "
+            f"WHERE s.clip_id IN (  SELECT clip_id FROM {scores_table}   "
+            "WHERE difficulty_score >= 0.5335526315789474)")
+
+    real_sql = spark.sql
+
+    def refusing(statement, *args, **kwargs):
+        if statement.startswith("DROP VIEW"):
+            raise polaris_refusal(spark, statement.rsplit(".", 1)[1])
+        return real_sql(statement, *args, **kwargs)
+
+    monkeypatch.setattr(spark, "sql", refusing)
+    with pytest.raises(GoldViewError) as failure:
+        EdgeCaseScorer(spark, cfg, MetadataBackend()).build_gold_subset(scores, top_pct=20.0)
+    expect(failure.value.results == {"Clip": 3, "clip_index": -1, "data_collection": -1},
+           f"reported {failure.value.results}")
+    setting = "polaris.features.PURGE_VIEW_METADATA_ON_DROP=false"
+    message = str(failure.value)
+    expect("2 of 3 Gold views" in message and "clip_index (stale, and the catalog drops no view)" in message
+           and message.endswith(f"Start Polaris with {setting}, then run Gold scoring again."),
+           f"the error does not say what to change: {message}")
+    printed = [line for line in capsys.readouterr().out.splitlines() if "[ERROR]" in line]
+    expect(len(printed) == 3 and all(len(line) < 500 for line in printed)
+           and sum("ForbiddenException: Forbidden: Unable to purge entity" in line for line in printed) == 2
+           and setting in printed[2] and "docker-compose.yml" in printed[2]
+           and "DROP_WITH_PURGE_ENABLED, which its message names, also lets it delete" in printed[2],
+           f"printed: {printed}")
+    # a refusal of another kind keeps its own words and the plain advice
+    monkeypatch.setattr(spark, "sql", lambda statement, *a, **k: (_ for _ in ()).throw(
+        RuntimeError("catalog request timed out")) if statement.startswith("DROP VIEW")
+        else real_sql(statement, *a, **k))
+    with pytest.raises(GoldViewError) as failure:
+        EdgeCaseScorer(spark, cfg, MetadataBackend()).build_gold_subset(scores, top_pct=20.0)
+    message = str(failure.value)
+    expect("stale and could not be dropped, RuntimeError: catalog request timed out" in message
+           and message.endswith(". Run Gold scoring again.") and "Polaris" not in message,
+           f"another failure is put down to the Polaris setting: {message}")
+
+
 # Audit regression M08
 def test_silver_excludes_all_failed_clips(spark_tables):
     from nvidia_ingestion.quality_checks import QualityChecker, SilverQualityBuilder

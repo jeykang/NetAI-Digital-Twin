@@ -106,6 +106,15 @@ You can verify the installed software versions using the following commands:
     JDBC schema version`. `.env.example` explains which release goes with which
     catalog (`POLARIS_VERSION`).
 
+    Polaris is started with `polaris.features.PURGE_VIEW_METADATA_ON_DROP=false`
+    (`docker-compose.yml`, and the Helm chart). With their defaults, Polaris 1.3.0
+    and 1.5.0 answer `Unable to purge entity` to every `DROP VIEW`, and the Gold
+    stage drops the score-selected views of earlier runs that it no longer rebuilds;
+    it ends with an error that names this setting when the catalog refuses. A stack
+    that is already running takes the setting when `./start.sh` runs again, which
+    recreates the `polaris` container. A dropped view leaves its metadata files in
+    the bucket.
+
 4. **Verify Spark can read the catalog**
 
     ```bash

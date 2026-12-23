@@ -66,7 +66,7 @@ from pyspark.sql.types import (
 
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
 from .daylight import clip_darkness, season_of
-from .trino_views import ViewWriter
+from .trino_views import ViewWriter, error_line
 
 log = logging.getLogger("nvidia.gold_scorer")
 
@@ -596,6 +596,15 @@ _GOLD_MIRROR = re.compile(
     r"SELECT\s+clip_id\s+FROM\s+(\S+)\s+WHERE\s+(\S+\s*>=\s*[-+.\w]+)",
     re.IGNORECASE,
 )
+
+
+# Polaris (1.3.0 and 1.5.0) deletes the metadata files of a view it drops unless
+# PURGE_VIEW_METADATA_ON_DROP is false, and deletes nothing unless
+# DROP_WITH_PURGE_ENABLED is true. With its defaults, true and false, it therefore
+# refuses every DROP VIEW. docker-compose.yml and the Helm chart start it with the
+# first setting off, which concerns views only; the second covers tables as well.
+_PURGE_REFUSED = "Unable to purge entity"
+_VIEW_DROP_SETTING = "polaris.features.PURGE_VIEW_METADATA_ON_DROP=false"
 
 
 def _last_name(qualified: str) -> str:
@@ -1415,15 +1424,29 @@ class EdgeCaseScorer:
         # keep that run's threshold: remove them, so that every score-selected view in
         # Gold describes the selection of this run.
         stale, other = self._views_not_rebuilt(results)
+        refused_by_catalog = False
         for name, condition in sorted(stale.items()):
             try:
                 self.spark.sql(f"DROP VIEW IF EXISTS {self._gold(name)}")
                 print(f"  [DROP] {self._gold(name)}: view of an earlier run ({condition}), "
                       f"and {self.cat}.{source_ns} has no {name} to rebuild it from")
             except Exception as e:
-                print(f"  [ERROR] {name}: {e}")
+                why = error_line(e)
+                print(f"  [ERROR] {self._gold(name)}: view of an earlier run ({condition}) "
+                      f"could not be dropped: {why}")
                 results[name] = -1
-                failed[name] = f"stale and could not be dropped, {type(e).__name__}: {e}"
+                if _PURGE_REFUSED in why:
+                    refused_by_catalog = True
+                    failed[name] = "stale, and the catalog drops no view"
+                else:
+                    failed[name] = f"stale and could not be dropped, {why}"
+        if refused_by_catalog:
+            print("  [ERROR] Polaris deletes the metadata files of a view it drops, and "
+                  "deletes nothing by default, so it drops no view. Start it with "
+                  f"{_VIEW_DROP_SETTING}, as docker-compose.yml and the Helm chart do "
+                  "(a dropped view then leaves its metadata files in the bucket), and run "
+                  "Gold scoring again. DROP_WITH_PURGE_ENABLED, which its message names, "
+                  "also lets it delete the files of tables.")
         if other:
             print(f"  [INFO] other views in {self.cat}.{self.ns_g}, not written by this "
                   f"builder as a score selection and left as they are: {', '.join(other)}")
@@ -1437,7 +1460,8 @@ class EdgeCaseScorer:
                 f"{len(failed)} of {len(results)} Gold views were not rebuilt and may "
                 f"still carry the previous threshold: "
                 + "; ".join(f"{t} ({m[:200]})" for t, m in sorted(failed.items()))
-                + ". Run Gold scoring again.",
+                + (f". Start Polaris with {_VIEW_DROP_SETTING}, then run Gold scoring again."
+                   if refused_by_catalog else ". Run Gold scoring again."),
                 results,
             )
 

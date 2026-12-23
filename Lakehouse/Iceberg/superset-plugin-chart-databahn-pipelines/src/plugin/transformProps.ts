@@ -17,8 +17,10 @@ import {
 import { generateSimulatedRuns, deriveSummaries } from '../simulatedData';
 
 export default function transformProps(chartProps: ChartProps): DatabannPipelinesChartProps {
-  const { width, height, formData, queriesData } = chartProps;
-  const fd = formData as unknown as DatabannPipelinesFormData;
+  // The controls keep their names only in rawFormData. In formData Superset has changed
+  // them to camelCase, so `lookback_hours` would be undefined there.
+  const { width, height, rawFormData, queriesData } = chartProps;
+  const fd = rawFormData as unknown as DatabannPipelinesFormData;
   const now = Date.now();
   const windowHours = fd.lookback_hours > 0 ? fd.lookback_hours : 24;
   const cutoff = now - windowHours * 3600_000;

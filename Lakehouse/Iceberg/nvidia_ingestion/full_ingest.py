@@ -2,9 +2,12 @@
 """
 Full zero-copy ingestion: mount zips via ratarmount, register via add_files().
 
-Runs INSIDE the spark-iceberg container with FUSE support.
+Runs INSIDE the spark-iceberg container with FUSE support. The archives are mounted under
+NVIDIA_FUSE_ROOT (default /mnt/nvidia-fuse), in the folders that fuse_mount uses as well
+(labels/egomotion, radar/<sensor>, ...); the tables keep the absolute paths, so the mounts
+have to stay where they are.
 
-Usage:
+Usage (in /opt/spark; with the full path of the file, from any directory):
     python nvidia_ingestion/full_ingest.py [--max-sensors N] [--max-chunks N]
 """
 
@@ -24,12 +27,18 @@ from typing import Dict, List, Optional
 os.environ.setdefault("PYSPARK_SUBMIT_ARGS", "--driver-memory 4g pyspark-shell")
 from pyspark.sql import SparkSession
 
-if __package__:
-    from .fuse_mount import mount_sensor as mount_recursive
-    from .parquet_registration import register_parquet_files
-else:
-    from fuse_mount import mount_sensor as mount_recursive
-    from parquet_registration import register_parquet_files
+# Started as a file (python nvidia_ingestion/full_ingest.py), only this folder is on
+# the import path, not the one above it, which holds the package.
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO not in sys.path:
+    sys.path.append(_REPO)
+from nvidia_ingestion.build_gold import named_columns, radar_union_sql, stores_clip_id
+from nvidia_ingestion.catalog_errors import is_absent
+from nvidia_ingestion.config import DEFAULT_FUSE_ROOT as FUSE_ROOT, NvidiaConfig, NvidiaPipelineConfig
+from nvidia_ingestion.fuse_mount import mount_sensor as mount_recursive
+from nvidia_ingestion.parquet_registration import register_parquet_files
+from nvidia_ingestion.register_bronze import check_catalog, metadata_path
+from kaist_ingestion.config import CatalogConfig, StorageConfig
 
 
 # ── Constants ────────────────────────────────────────────────────────
@@ -37,7 +46,6 @@ NFS_ROOT = (
     "/mnt/datax/hub/datasets--nvidia--PhysicalAI-Autonomous-Vehicles"
     "/snapshots/0c8e5b7813562ab6e907e55db6ead3351922073f"
 )
-FUSE_ROOT = os.environ.get("NVIDIA_FUSE_ROOT", "/tmp/nvidia-fuse")
 BENCHMARK_FILE = "/tmp/full_ingest_benchmark.json"
 
 
@@ -114,23 +122,35 @@ class Benchmark:
 
 # ── FUSE mount helpers ───────────────────────────────────────────────
 def mounted_sensor_files(sensor_dir: str, mount_point: str, max_chunks: int = 0) -> list[Path]:
-    """Return files below stable archive names, preserving duplicate member basenames."""
+    """Return files below stable archive names, preserving duplicate member basenames.
+
+    A chunk that is already extracted has no archive any more. The mount shows its folder,
+    and its files are part of the sensor like those of the others.
+    """
     root = Path(mount_point)
     archives = sorted(Path(sensor_dir).glob("*.zip"))
-    has_archive_dirs = any((root / z.name).is_dir() or (root / z.stem).is_dir() for z in archives)
-    if not has_archive_dirs and any(root.glob("*.parquet")):
+    has_chunk_dirs = (any((root / z.name).is_dir() or (root / z.stem).is_dir() for z in archives)
+                      or any(root.glob("*/*.parquet")))
+    loose = sorted(root.glob("*.parquet"))
+    if loose and not has_chunk_dirs:
         # Earlier releases could mount a union of files without archive names.
         if max_chunks and (not archives or len(archives) > max_chunks):
             raise ValueError("Archive sampling requires a recursive FUSE mount")
-        return sorted(root.glob("*.parquet"))
+        return loose
+    if loose:
+        print(f"  [WARN] {root}: the chunks are registered, {len(loose)} Parquet file(s) beside them "
+              f"are ignored: {', '.join(p.name for p in loose[:5])}" + (", ..." if len(loose) > 5 else ""))
 
+    zipped = {z.stem for z in archives}
+    extracted = [d for d in Path(sensor_dir).iterdir()
+                 if d.is_dir() and not d.name.startswith(".") and d.name not in zipped]
     files = []
-    for archive in archives[:max_chunks or None]:
-        directory = root / archive.name
+    for chunk in sorted(archives + extracted, key=lambda p: p.name.removesuffix(".zip"))[:max_chunks or None]:
+        directory = root / chunk.name
         if not directory.is_dir():
-            directory = root / archive.stem
+            directory = root / chunk.stem
         if not directory.is_dir():
-            raise FileNotFoundError(f"Archive {archive.name} is missing from {root}")
+            raise FileNotFoundError(f"{chunk.name} is missing from {root}")
         files.extend(sorted(directory.rglob("*.parquet")))
     return files
 
@@ -157,6 +177,7 @@ def unmount_all():
 
 # ── Spark session ────────────────────────────────────────────────────
 def build_spark():
+    storage, catalog = StorageConfig(), CatalogConfig()     # with the passwords of this installation
     return (
         SparkSession.builder.appName("nvidia-full-ingest")
         .config("spark.sql.defaultCatalog", "iceberg")
@@ -171,20 +192,20 @@ def build_spark():
                 "org.apache.iceberg.io.ResolvingFileIO")
         .config("spark.sql.catalog.iceberg.s3.endpoint", "http://minio:9000")
         .config("spark.sql.catalog.iceberg.s3.path-style-access", "true")
-        .config("spark.sql.catalog.iceberg.s3.access-key-id", "minioadmin")
-        .config("spark.sql.catalog.iceberg.s3.secret-access-key", "minioadmin")
+        .config("spark.sql.catalog.iceberg.s3.access-key-id", storage.access_key)
+        .config("spark.sql.catalog.iceberg.s3.secret-access-key", storage.secret_key)
         .config("spark.sql.catalog.iceberg.oauth2-server-uri",
                 "http://polaris:8181/api/catalog/v1/oauth/tokens")
-        .config("spark.sql.catalog.iceberg.credential", "root:s3cr3t")
+        .config("spark.sql.catalog.iceberg.credential", catalog.credential)
         .config("spark.sql.catalog.iceberg.scope", "PRINCIPAL_ROLE:ALL")
         .config("spark.sql.catalog.iceberg.oauth2.server-uri",
                 "http://polaris:8181/api/catalog/v1/oauth/tokens")
-        .config("spark.sql.catalog.iceberg.oauth2.credential", "root:s3cr3t")
+        .config("spark.sql.catalog.iceberg.oauth2.credential", catalog.credential)
         .config("spark.sql.catalog.iceberg.oauth2.scope", "PRINCIPAL_ROLE:ALL")
         # Hadoop S3A
         .config("spark.hadoop.fs.s3a.endpoint", "http://minio:9000")
-        .config("spark.hadoop.fs.s3a.access.key", "minioadmin")
-        .config("spark.hadoop.fs.s3a.secret.key", "minioadmin")
+        .config("spark.hadoop.fs.s3a.access.key", storage.access_key)
+        .config("spark.hadoop.fs.s3a.secret.key", storage.secret_key)
         .config("spark.hadoop.fs.s3a.path.style.access", "true")
         .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
         .config("spark.hadoop.fs.s3a.impl",
@@ -262,12 +283,11 @@ def create_silver_views(spark, bronze_tables: List[str]):
         bronze_full = f"{CAT}.{NS_BRONZE}.{table}"
         silver_full = f"{CAT}.{NS_SILVER}.{table}"
 
-        # Check if clip_id already exists
-        cols = [f.name for f in spark.table(bronze_full).schema.fields]
-        if "clip_id" in cols:
-            sql = f"SELECT * FROM {bronze_full}"
+        columns = named_columns(spark, bronze_full, "b")
+        if stores_clip_id(spark, bronze_full):
+            sql = f"SELECT {columns} FROM {bronze_full} b"
         else:
-            sql = f"SELECT *, {CLIP_RE} AS clip_id FROM {bronze_full}"
+            sql = f"SELECT {columns}, {CLIP_RE} AS clip_id FROM {bronze_full} b"
 
         spark.sql(f"CREATE OR REPLACE VIEW {silver_full} AS {sql}")
         count = spark.table(silver_full).count()
@@ -276,55 +296,61 @@ def create_silver_views(spark, bronze_tables: List[str]):
 
 # ── Gold views ───────────────────────────────────────────────────────
 def create_gold_views(spark, radar_tables: List[str]):
-    """Create Gold views for analytics (zero storage)."""
+    """Create Gold views for analytics (zero storage).
+
+    A view whose input was never registered (--max-sensors) is skipped; every other
+    failure stops the run.
+    """
+    lidar, ego, clip_index = (f"{CAT}.{NS_SILVER}.{t}" for t in ("lidar", "egomotion", "clip_index"))
+
     # 1. lidar_with_ego (if lidar and egomotion exist)
     try:
-        spark.table(f"{CAT}.{NS_SILVER}.lidar")
-        spark.table(f"{CAT}.{NS_SILVER}.egomotion")
+        spark.table(ego)
+        columns = named_columns(spark, lidar, "l")
         sql = (
-            f"SELECT l.*, e.ego_count "
-            f"FROM {CAT}.{NS_SILVER}.lidar l "
+            f"SELECT {columns}, e.ego_count "
+            f"FROM {lidar} l "
             f"LEFT JOIN ("
             f"  SELECT clip_id, count(*) AS ego_count "
-            f"  FROM {CAT}.{NS_SILVER}.egomotion GROUP BY clip_id"
+            f"  FROM {ego} GROUP BY clip_id"
             f") e ON l.clip_id = e.clip_id"
         )
         spark.sql(f"CREATE OR REPLACE VIEW {CAT}.{NS_GOLD}.lidar_with_ego AS {sql}")
         print(f"  [GOLD] lidar_with_ego view created")
     except Exception as e:
+        if not (is_absent(e, lidar) or is_absent(e, ego)):
+            raise
         print(f"  [GOLD] lidar_with_ego skipped: {e}")
 
     # 2. radar_ego_fusion
     if radar_tables:
-        unions = []
-        for rt in radar_tables:
-            sensor_name = rt.replace("radar_", "", 1)
-            unions.append(
-                f"SELECT *, '{sensor_name}' AS sensor_name "
-                f"FROM {CAT}.{NS_SILVER}.{rt}"
-            )
-        union_sql = " UNION ALL ".join(unions)
         try:
+            union_sql = radar_union_sql(spark, {
+                f"{CAT}.{NS_SILVER}.{rt}": rt.replace("radar_", "", 1) for rt in radar_tables})
             sql = (
                 f"SELECT r.*, e.ego_count "
                 f"FROM ({union_sql}) r "
                 f"LEFT JOIN ("
                 f"  SELECT clip_id, count(*) AS ego_count "
-                f"  FROM {CAT}.{NS_SILVER}.egomotion GROUP BY clip_id"
+                f"  FROM {ego} GROUP BY clip_id"
                 f") e ON r.clip_id = e.clip_id"
             )
             spark.sql(f"CREATE OR REPLACE VIEW {CAT}.{NS_GOLD}.radar_ego_fusion AS {sql}")
             print(f"  [GOLD] radar_ego_fusion view created ({len(radar_tables)} radar tables)")
         except Exception as e:
+            if not is_absent(e, ego):
+                raise
             print(f"  [GOLD] radar_ego_fusion skipped: {e}")
 
     # 3. sensor_fusion_clip (materialized — uses positional join)
     try:
-        spark.table(f"{CAT}.{NS_SILVER}.clip_index")
-        sql = f"SELECT * FROM {CAT}.{NS_SILVER}.clip_index"
+        columns = named_columns(spark, clip_index, "c")
+        sql = f"SELECT {columns} FROM {clip_index} c"
         spark.sql(f"CREATE OR REPLACE VIEW {CAT}.{NS_GOLD}.sensor_fusion_clip AS {sql}")
         print(f"  [GOLD] sensor_fusion_clip view created")
     except Exception as e:
+        if not is_absent(e, clip_index):
+            raise
         print(f"  [GOLD] sensor_fusion_clip skipped: {e}")
 
 
@@ -349,16 +375,18 @@ def benchmark_queries(spark, bench: Benchmark, all_tables: List[str]):
 
     # Add gold queries if tables exist
     for gold_table in ["lidar_with_ego", "radar_ego_fusion", "sensor_fusion_clip"]:
+        full = f"{CAT}.{NS_GOLD}.{gold_table}"
         try:
-            spark.table(f"{CAT}.{NS_GOLD}.{gold_table}")
+            spark.table(full)
             queries[f"gold_{gold_table}_count"] = (
                 f"SELECT count(*) FROM {CAT}.{NS_GOLD}.{gold_table}"
             )
             queries[f"gold_{gold_table}_sample"] = (
                 f"SELECT * FROM {CAT}.{NS_GOLD}.{gold_table} LIMIT 10"
             )
-        except Exception:
-            pass
+        except Exception as e:
+            if not is_absent(e, full):
+                print(f"  [WARN] {full} is left out, it cannot be opened: {e}")
 
     print(f"\n{'='*70}")
     print("QUERY LATENCY BENCHMARKS")
@@ -449,6 +477,9 @@ def main():
         entry = sensor_dirs[name]
         path = entry[0] if isinstance(entry, tuple) else entry
         print(f"  {name}: {path}")
+    if not sensor_dirs and not args.skip_register:
+        sys.exit(f"No sensor folders (radar, lidar, labels/egomotion, camera) under {NFS_ROOT}: "
+                 "nothing to ingest.")
 
     # ── Build Spark session ───────────────────────────────────────
     print("\n[SPARK] Building session...")
@@ -459,6 +490,7 @@ def main():
 
     all_bronze_tables = []
     radar_tables = []
+    without_rows = []
 
     if not args.skip_register:
         # ── Phase 1: Register bare Parquets (no FUSE needed) ──────
@@ -469,7 +501,7 @@ def main():
         bare_tables = {
             "clip_index": f"{NFS_ROOT}/clip_index.parquet",
             "data_collection": f"{NFS_ROOT}/metadata/data_collection.parquet",
-            "sensor_presence": f"{NFS_ROOT}/metadata/sensor_presence.parquet",
+            "sensor_presence": metadata_path(NFS_ROOT, "metadata/sensor_presence.parquet"),
         }
         cal_tables = {
             "camera_intrinsics": f"{NFS_ROOT}/calibration/camera_intrinsics",
@@ -488,6 +520,9 @@ def main():
                 uri = f"file://{nfs_path}"
                 rows = register_table(spark, table, uri)
                 bench.end(m, rows=rows)
+                if not rows:
+                    print(f"    [SKIP] no rows in {nfs_path}")
+                    continue
                 all_bronze_tables.append(table)
                 print(f"    [OK] {rows} rows in {m.elapsed:.1f}s")
             except Exception as e:
@@ -507,7 +542,8 @@ def main():
             entry = sensor_dirs[table]
             nfs_dir, suffix_filter = entry if isinstance(entry, tuple) else (entry, ".parquet")
             if nfs_dir not in sensor_files:
-                mount_point = os.path.join(FUSE_ROOT, os.path.basename(nfs_dir))
+                # the place where fuse_mount and register_bronze have it
+                mount_point = os.path.join(FUSE_ROOT, os.path.relpath(nfs_dir, NFS_ROOT))
                 m_mount = bench.begin("mount", os.path.basename(nfs_dir))
                 if not args.skip_fuse and not mount_recursive(nfs_dir, mount_point, "ratarmount"):
                     raise RuntimeError(f"Could not mount {nfs_dir} at {mount_point}")
@@ -522,6 +558,10 @@ def main():
             try:
                 rows = register_selected(spark, table, sensor_files[nfs_dir], suffix_filter)
                 bench.end(m_reg, rows=rows)
+                if not rows:
+                    print(f"    [SKIP] no rows in *{suffix_filter} files of {nfs_dir}")
+                    without_rows.append(table)
+                    continue
                 all_bronze_tables.append(table)
                 if table.startswith("radar_"):
                     radar_tables.append(table)
@@ -531,16 +571,18 @@ def main():
                 print(f"    [FAIL] {e}")
                 raise
     else:
-        # Discover existing bronze tables
-        try:
-            existing = [
-                r[1] for r in
-                spark.sql(f"SHOW TABLES IN {CAT}.{NS_BRONZE}").collect()
-            ]
-            all_bronze_tables = existing
-            radar_tables = [t for t in existing if t.startswith("radar_")]
-        except Exception:
-            pass
+        # Discover the raw bronze tables. The pipeline keeps its own tables in the same namespace,
+        # and its Silver views leave out the clips that failed its quality checks.
+        from nvidia_ingestion.canonical_bronze import CANONICAL_TABLES
+        existing = [
+            r[1] for r in
+            spark.sql(f"SHOW TABLES IN {CAT}.{NS_BRONZE}").collect()
+            if r[1] not in CANONICAL_TABLES
+        ]
+        if not existing:
+            sys.exit(f"No raw tables in {CAT}.{NS_BRONZE}: run once without --skip-register.")
+        all_bronze_tables = existing
+        radar_tables = [t for t in existing if t.startswith("radar_")]
 
     # ── Phase 3: Silver views ─────────────────────────────────────
     print(f"\n{'='*70}")
@@ -557,6 +599,8 @@ def main():
     m = bench.begin("gold", "all_views")
     create_gold_views(spark, radar_tables)
     bench.end(m)
+    check_catalog(spark, NvidiaPipelineConfig(spark_catalog_name=CAT, nvidia=NvidiaConfig(
+        namespace_bronze=NS_BRONZE, namespace_silver=NS_SILVER, namespace_gold=NS_GOLD)))
 
     # ── Phase 5: Query benchmarks ─────────────────────────────────
     print(f"\n{'='*70}")
@@ -573,6 +617,8 @@ def main():
     print(f"\nBenchmark saved to {BENCHMARK_FILE}")
 
     spark.stop()
+    if without_rows:
+        sys.exit(f"No data found, and nothing registered, for: {', '.join(without_rows)}")
 
 
 if __name__ == "__main__":

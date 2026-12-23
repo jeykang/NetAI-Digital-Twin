@@ -9,6 +9,7 @@ to JSON at the end of a run.
 import json
 import os
 import resource
+import sys
 import time
 from dataclasses import dataclass, field, asdict
 from typing import Any, Dict, List, Optional
@@ -141,3 +142,28 @@ class BenchmarkTracker:
             f"{'':>9} {'':>9} {'':>9} {self.total_rows_out():>10}"
         )
         print("=" * len(hdr))
+
+
+def end(*layers: Dict[str, int], problem: str = "") -> None:
+    """The end of a benchmark program, after its report is saved: status 1 if a table failed
+    (-1 in place of its rows), or if there is another `problem`. The other numbers stand."""
+    failed = [table for layer in layers for table, rows in layer.items() if rows < 0]
+    problems = [f"Failed, see the [ERROR] lines above: {', '.join(failed)}"] if failed else []
+    if problem:
+        problems.append(problem)
+    if problems:
+        sys.exit("\n".join(problems))
+
+
+def print_switch_to_views(gold: str, rows: Dict[str, int]) -> None:
+    """How to have the large ones of these Gold tables ({name: rows}) as views. No program does
+    it by itself: a view cannot take the name of a table, so the table has to be dropped."""
+    print("\n  Gold takes more than 20% of the size of the raw data. To use views instead, drop "
+          "the large tables in Spark and build Gold again:")
+    for table in ("lidar_with_ego", "radar_ego_fusion"):
+        if rows.get(table, 0) > 0:
+            print(f"    DROP TABLE {gold}.{table};")
+    print("    python -m nvidia_ingestion.nvidia_runner gold --gold-mode view\n"
+          "  Their files stay in the bucket after that and still take up space there. A table cannot "
+          "take the name of a view either: this benchmark, and nvidia_runner without --gold-mode "
+          "view, fail then until the views are dropped.")

@@ -25,14 +25,20 @@ Started like this, the raw tables go into the Bronze namespace itself, where
 transform_silver, canonical_bronze and the benchmark programs read them. The full pipeline
 (nvidia_ingestion.pipeline) keeps its raw tables apart, in <bronze namespace>_raw, because
 two of the names, lidar and egomotion, differ from the canonical Lidar and EgoMotion only
-in case. Spark can tell them apart, but Trino refuses both tables of such a pair ("Duplicate
-table names are not supported"). When nothing reads the raw tables any more, drop them, in
-Spark and without PURGE, for they refer to the dataset's own files:
+in case. Spark can tell them apart, but Trino refuses both of such a pair ("Duplicate
+table names are not supported"), and the same goes for the views over them in Silver and
+Gold. If you use only the pipeline now, drop the raw ones, in this order, in Spark and
+without PURGE, for the tables refer to the dataset's own files (the same for egomotion):
 
+    DROP VIEW iceberg.nvidia_gold.lidar_with_ego;   -- and radar_ego_fusion, if they are views
+    DROP VIEW iceberg.nvidia_gold.lidar;            -- if Gold scoring has made one
+    DROP VIEW iceberg.nvidia_silver.lidar;
     DROP TABLE iceberg.nvidia_bronze.lidar;
-    DROP TABLE iceberg.nvidia_bronze.egomotion;
 
-Do not do this from Trino: its DROP TABLE asks the catalog to purge the files.
+Do not do this from Trino: its DROP TABLE asks the catalog to purge the files. A load
+prints the statements for what is there, never one for a table in <bronze namespace>_raw:
+the pipeline reads those. While nvidia_runner is in use, keep the raw ones: its Gold tables
+are built from these Silver views.
 """
 
 import argparse
@@ -44,6 +50,7 @@ from typing import Dict, List, Optional
 from .parquet_registration import add_parquet_files, register_batches
 from .benchmark import BenchmarkTracker
 from .config import DEFAULT_FUSE_ROOT, NvidiaPipelineConfig, build_spark_session, create_namespaces
+from .trino_views import warn_of_misnamed_views
 
 
 # ---------------------------------------------------------------------------
@@ -64,6 +71,9 @@ CALIBRATION_TABLES = {
     "sensor_extrinsics": "calibration/sensor_extrinsics",
     "vehicle_dimensions": "calibration/vehicle_dimensions",
 }
+
+
+SET_SOURCE = "NVIDIA_SOURCE_PATH has to name the folder that holds clip_index.parquet."
 
 
 def metadata_path(source: str, rel_path: str) -> str:
@@ -93,27 +103,76 @@ def require_mounts(fuse_root: str, patterns=FUSE_CHUNKS) -> None:
             f"--fuse-root / NVIDIA_FUSE_ROOT.")
 
 
-def warn_of_name_clashes(spark, namespace: str) -> None:
-    """Print which tables of a namespace Trino refuses, because their names differ only in
-    case, and how to drop the raw ones (see the top of this file)."""
+def require_rows(results: Dict[str, int], source: str, advice: str) -> Dict[str, int]:
+    """`results`, or FileNotFoundError when nothing at all was loaded.
+
+    The tables of an earlier load are still there then, and a run that went on built
+    Silver and Gold from them as if the load had succeeded.
+    """
+    if not any(results.values()):
+        raise FileNotFoundError(f"no data of the dataset under {source}: nothing was loaded. {advice}")
+    return results
+
+
+def _objects(spark, namespace: str) -> Dict[str, str]:
+    """name -> TABLE or VIEW, for what a namespace holds. An Iceberg catalog leaves its
+    views out of SHOW TABLES."""
+    kinds = {row[1]: "TABLE" for row in spark.sql(f"SHOW TABLES IN {namespace}").collect()}
     try:
-        alike = {}
-        for row in spark.sql(f"SHOW TABLES IN {namespace}").collect():
-            alike.setdefault(row[1].lower(), []).append(row[1])
+        views = spark.sql(f"SHOW VIEWS IN {namespace}").collect()
     except Exception as exc:
-        print(f"  [WARN] {namespace} was not checked for names that differ only in case: "
-              f"{type(exc).__name__}: {str(exc).splitlines()[0][:160]}")
+        if "does not support views" not in str(exc):
+            raise
+        views = []
+    # (namespace, name, isTemporary)
+    kinds.update((row[1], "VIEW") for row in views if not (len(row) > 2 and row[2]))
+    return kinds
+
+
+def warn_of_name_clashes(spark, config: NvidiaPipelineConfig) -> None:
+    """Print which tables and views Trino refuses, because their names differ only in case,
+    and how to drop the raw ones (see the top of this file)."""
+    clashes, held = [], {}
+    for name in (config.nvidia.namespace_bronze, config.nvidia.namespace_silver,
+                 config.nvidia.namespace_gold):
+        namespace = f"{config.spark_catalog_name}.{name}"
+        try:
+            held[namespace] = _objects(spark, namespace)
+        except Exception as exc:
+            print(f"  [WARN] {namespace} was not checked for names that differ only in case: "
+                  f"{type(exc).__name__}: {str(exc).splitlines()[0][:160]}")
+            continue
+        clashes += [(namespace, other) for other in sorted(held[namespace])
+                    if other != other.lower() and other.lower() in held[namespace]]
+    if not clashes:
         return
-    clashes = {raw: names for raw, names in sorted(alike.items()) if len(names) > 1}
-    if clashes:
-        print(f"  [WARN] {namespace} has tables whose names differ only in case: "
-              f"{', '.join('/'.join(sorted(names)) for names in clashes.values())}. Spark can tell them "
-              f"apart, but Trino refuses them (\"Duplicate table names are not supported\"). The "
-              f"lower-case ones are raw tables. When nothing reads them any more, drop them in Spark, "
-              f"without PURGE (a registered table refers to the dataset's own files), and not from "
-              f"Trino, which purges:")
-        for raw in clashes:
-            print(f"           DROP TABLE {namespace}.{raw};")
+    print(f"  [WARN] Trino refuses these, because their names differ only in case (\"Duplicate table "
+          f"names are not supported\"): "
+          f"{', '.join(f'{namespace}.{name}/{name.lower()}' for namespace, name in clashes)}. "
+          f"Spark can tell them apart. The lower-case ones come from nvidia_runner, register_bronze or "
+          f"full_ingest. If you use only nvidia_ingestion.pipeline now, drop them and what reads them "
+          f"in this order, in Spark and without PURGE (a registered table refers to the dataset's own "
+          f"files), and not from Trino, which purges:")
+    # What reads a table goes before it: Gold scoring copies every view of Silver, and fails
+    # on one whose table is gone. The first two are views if build_gold made them as such.
+    gold = f"{config.spark_catalog_name}.{config.nvidia.namespace_gold}"
+    drops = [(gold, name) for name in ("lidar_with_ego", "radar_ego_fusion")
+             if held.get(gold, {}).get(name) == "VIEW"]
+    for raw in sorted({name.lower() for _, name in clashes}):
+        # A table goes only where it is one of such a pair. The pipeline registers its raw
+        # tables under these names too, in a Bronze namespace of their own.
+        drops += [(namespace, raw) for namespace in reversed(held)
+                  if held[namespace].get(raw) == "VIEW"
+                  or any(where == namespace and name.lower() == raw for where, name in clashes)]
+    for namespace, name in drops:
+        print(f"           DROP {held[namespace][name]} {namespace}.{name};")
+
+
+def check_catalog(spark, config: NvidiaPipelineConfig) -> None:
+    """What a load says about the catalog it leaves behind: names that Trino refuses, and
+    views that do not fit the new tables."""
+    warn_of_name_clashes(spark, config)
+    warn_of_misnamed_views(spark, config)
 
 
 # ---------------------------------------------------------------------------
@@ -398,7 +457,8 @@ class BronzeRegistrar:
         """Register all Bronze tables from extracted NFS directories.
 
         Uses source_path (config.nvidia.source_path) as the root for both
-        bare parquets and sensor chunk directories.
+        bare parquets and sensor chunk directories. Raises FileNotFoundError
+        when there is nothing to register.
         """
         results = {}
 
@@ -445,7 +505,7 @@ class BronzeRegistrar:
                         suffix_filter=".blurred_boxes.parquet",
                     )
 
-        return results
+        return require_rows(results, self.src, SET_SOURCE)
 
     # -- S3-based sensor registration ------------------------------------------
 
@@ -519,7 +579,7 @@ class BronzeRegistrar:
                         fuse_root=fuse_root,
                     )
 
-        return results
+        return require_rows(results, f"{self.src} and {fuse_root}", SET_SOURCE)
 
     def register_all_s3(self, s3_prefix: str = "nvidia_bronze") -> Dict[str, int]:
         """Register all Bronze tables from S3 paths (after upload).
@@ -548,12 +608,9 @@ class BronzeRegistrar:
                 table_dir, f"{s3_prefix}/{table_dir}/",
             )
 
-        if not any(results.values()):
-            raise FileNotFoundError(
-                f"no uploaded Parquet files under {s3_base}: nothing was registered. Upload them "
-                f"first (python -m nvidia_ingestion.nvidia_runner upload-s3), or pass the prefix "
-                f"they are under with --s3-prefix.")
-        return results
+        return require_rows(
+            results, s3_base, "Upload them first (python -m nvidia_ingestion.nvidia_runner upload-s3), "
+            "or pass the prefix they are under with --s3-prefix.")
 
 
 # ---------------------------------------------------------------------------
@@ -572,7 +629,7 @@ def run_nfs_registration(
         create_namespaces(spark, config)
         reg = BronzeRegistrar(spark, config, tracker=tracker)
         results = reg.register_all_nfs()
-        warn_of_name_clashes(spark, f"{reg.cat}.{reg.ns}")
+        check_catalog(spark, config)
         return results
     finally:
         spark.stop()
@@ -590,7 +647,7 @@ def run_fuse_registration(
         create_namespaces(spark, config)
         reg = BronzeRegistrar(spark, config, tracker=tracker)
         results = reg.register_all_fuse(fuse_root=fuse_root)
-        warn_of_name_clashes(spark, f"{reg.cat}.{reg.ns}")
+        check_catalog(spark, config)
         return results
     finally:
         spark.stop()
@@ -608,7 +665,7 @@ def run_s3_registration(
         create_namespaces(spark, config)
         reg = BronzeRegistrar(spark, config, tracker=tracker)
         results = reg.register_all_s3(s3_prefix=s3_prefix)
-        warn_of_name_clashes(spark, f"{reg.cat}.{reg.ns}")
+        check_catalog(spark, config)
         return results
     finally:
         spark.stop()

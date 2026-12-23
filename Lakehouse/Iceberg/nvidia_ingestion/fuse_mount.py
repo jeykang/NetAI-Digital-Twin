@@ -49,8 +49,8 @@ from typing import Dict, List, Optional, Tuple
 if __package__:
     from .config import DEFAULT_FUSE_ROOT
 else:
-    # full_ingest.py is started by its path and imports this file without the package.
-    # config.py needs its siblings, so the directory above the package goes on the path.
+    # started by its path. config.py needs its siblings, so the directory above the package
+    # goes on the import path.
     sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from nvidia_ingestion.config import DEFAULT_FUSE_ROOT
 

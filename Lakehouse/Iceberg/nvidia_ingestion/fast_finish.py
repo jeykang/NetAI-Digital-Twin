@@ -6,10 +6,10 @@ use whatever is already in Bronze.
 """
 
 import gc
-import glob as globmod
 import json
 import os
 import resource
+import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -17,7 +17,14 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 os.environ.setdefault("PYSPARK_SUBMIT_ARGS", "--driver-memory 32g pyspark-shell")
 
-FUSE_ROOT = "/tmp/nvidia-fuse"
+# Started as a file (python nvidia_ingestion/fast_finish.py), only this folder is on
+# the import path, not the one above it, which holds the package.
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO not in sys.path:
+    sys.path.append(_REPO)
+from nvidia_ingestion.benchmark import end
+from nvidia_ingestion.config import DEFAULT_FUSE_ROOT as FUSE_ROOT
+
 OUTPUT_PATH = "/tmp/nvidia_fast_benchmark.json"
 
 
@@ -84,10 +91,11 @@ def _time_query(spark, fn: Callable, warmup: int = 1, runs: int = 3,
 
 
 def main():
-    from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
-    from .benchmark import BenchmarkTracker
-    from .transform_silver import NvidiaSilverTransformer
-    from .build_gold import NvidiaGoldBuilder
+    from nvidia_ingestion.config import NvidiaPipelineConfig, build_spark_session, create_namespaces
+    from nvidia_ingestion.benchmark import BenchmarkTracker
+    from nvidia_ingestion.transform_silver import NvidiaSilverTransformer
+    from nvidia_ingestion.build_gold import NvidiaGoldBuilder
+    from nvidia_ingestion.register_bronze import BronzeRegistrar
 
     cfg = NvidiaPipelineConfig()
     cfg.nvidia.silver_mode = "view"
@@ -135,7 +143,7 @@ def main():
     silver_wall = time.time() - silver_t0
     report["silver_views"] = {k: v for k, v in silver_results.items()}
     report["timings_s"]["silver_s"] = round(silver_wall, 2)
-    ok = sum(1 for v in silver_results.values() if isinstance(v, int) and v >= 0)
+    ok = sum(1 for v in silver_results.values() if isinstance(v, int) and v > 0)
     print(f"\nSilver: {silver_wall:.1f}s — {ok} views created")
 
     gc.collect()
@@ -216,11 +224,10 @@ def main():
     print("BENCH 1: Raw FUSE vs Bronze vs Silver — egomotion count(*)")
     print("-" * 60)
     ego_fuse = os.path.join(FUSE_ROOT, "labels", "egomotion")
+    chunk_dirs = []
     if os.path.isdir(ego_fuse):
-        chunk_dirs = sorted(
-            d for d in globmod.glob(os.path.join(ego_fuse, "*.zip"))
-            if os.path.isdir(d)
-        )[:10]
+        # as registered: mounted archives, and the folders of chunks that are extracted
+        chunk_dirs = BronzeRegistrar(spark, cfg)._find_fuse_dirs("labels/egomotion", FUSE_ROOT)[:10]
         if chunk_dirs:
             uris = [f"file://{d}" for d in chunk_dirs]
             def raw_ego(): return spark.read.parquet(*uris)
@@ -233,6 +240,8 @@ def main():
                     "spark.read.parquet on FUSE", med, rows, 3, times, sm.peak_mb()))
             except Exception as e:
                 sm.stop(); print(f"  Raw FUSE: FAILED ({e})")
+    if not chunk_dirs:
+        print(f"  Raw FUSE:            not measured, no mounted archives under {ego_fuse}")
 
     for label, ns in [("Bronze", NS_B), ("Silver", NS_S)]:
         try:
@@ -425,6 +434,10 @@ def main():
     with open(OUTPUT_PATH, "w") as f:
         json.dump(report, f, indent=2, default=str)
     print(f"Report saved → {OUTPUT_PATH}")
+    end(silver_results, gold_results,
+        problem="" if chunk_dirs else
+        f"The raw files were not measured: no mounted egomotion archives under {ego_fuse} "
+        f"(NVIDIA_FUSE_ROOT, mounted by nvidia_ingestion.fuse_mount)")
 
 
 if __name__ == "__main__":

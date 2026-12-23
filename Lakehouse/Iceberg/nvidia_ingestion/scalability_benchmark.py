@@ -194,8 +194,9 @@ def _save_and_cleanup(results, output_file, spark, cfg):
 # Orchestrator: spawns subprocesses
 # ---------------------------------------------------------------------------
 
-def orchestrate(args):
-    """Main loop - spawns a fresh subprocess per scale level."""
+def orchestrate(args) -> bool:
+    """Main loop - spawns a fresh subprocess per scale level. Returns False when a level or a
+    table in it failed."""
     output = args.output
     all_results: List[dict] = []
 
@@ -280,6 +281,7 @@ def orchestrate(args):
               f"{r['rows_out']:>12} {r['tables_ok']:>3} {r['tables_fail']:>4}"
               f"{err}")
     print("=" * 100)
+    return not any(r.get("error") or r.get("tables_fail") for r in all_results)
 
 
 def main():
@@ -299,8 +301,8 @@ def main():
     if args.run_level is not None:
         run_single_level(args.run_level, args.driver_memory,
                          args.level_output or f"/tmp/_scale_level_{args.run_level}.json")
-    else:
-        orchestrate(args)
+    elif not orchestrate(args):
+        sys.exit("A level or a table failed, see the columns Fail and ERR above.")
 
 
 if __name__ == "__main__":

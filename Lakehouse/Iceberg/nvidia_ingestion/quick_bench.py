@@ -6,10 +6,10 @@ All Gold tables are created as VIEWS to avoid multi-hour materializations.
 """
 
 import gc
-import glob as globmod
 import json
 import os
 import resource
+import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -17,7 +17,14 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 os.environ.setdefault("PYSPARK_SUBMIT_ARGS", "--driver-memory 32g pyspark-shell")
 
-FUSE_ROOT = "/tmp/nvidia-fuse"
+# Started as a file (python nvidia_ingestion/quick_bench.py), only this folder is on
+# the import path, not the one above it, which holds the package.
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO not in sys.path:
+    sys.path.append(_REPO)
+from nvidia_ingestion.benchmark import end
+from nvidia_ingestion.config import DEFAULT_FUSE_ROOT as FUSE_ROOT
+
 OUTPUT_PATH = "/tmp/nvidia_fast_benchmark.json"
 
 
@@ -84,7 +91,10 @@ def _time_query(spark, fn: Callable, warmup: int = 1, runs: int = 3,
 
 
 def main():
-    from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
+    from nvidia_ingestion.build_gold import named_columns, radar_union_sql
+    from nvidia_ingestion.trino_views import CatalogViews
+    from nvidia_ingestion.register_bronze import BronzeRegistrar
+    from nvidia_ingestion.config import NvidiaPipelineConfig, build_spark_session, create_namespaces
 
     cfg = NvidiaPipelineConfig()
     cfg.nvidia.silver_mode = "view"
@@ -120,6 +130,9 @@ def main():
     # so derive the list from Bronze tables (Silver is 1:1 with Bronze)
     existing_silver = existing_bronze  # Silver views mirror Bronze tables
     print(f"Silver views: {len(existing_silver)} (derived from Bronze, created in prior run)")
+
+    def silver(table: str) -> str:
+        return CatalogViews(spark).rightly_named(f"{CAT}.{NS_S}.{table}")
 
     # ── GOLD VIEWS ────────────────────────────────────────────────────
     print(f"\n[PHASE 1] GOLD VIEWS — all 3 as zero-copy SQL views")
@@ -175,58 +188,58 @@ def main():
     print("[GOLD] lidar_with_ego (view)")
     try:
         lidar_tbl = "lidar_decoded" if "lidar_decoded" in existing_bronze else "lidar"
-        sql = (
-            f"SELECT l.*, e.ego_sample_count, e.ego_trajectory "
-            f"FROM {CAT}.{NS_S}.{lidar_tbl} l "
-            f"LEFT JOIN ("
-            f"  SELECT clip_id, "
-            f"    count(*) AS ego_sample_count, "
-            f"    collect_list(struct(timestamp, x, y, z, qw, qx, qy, qz)) AS ego_trajectory "
-            f"  FROM {CAT}.{NS_S}.egomotion "
-            f"  GROUP BY clip_id"
-            f") e ON l.clip_id = e.clip_id"
-        )
-        full = f"{CAT}.{NS_G}.lidar_with_ego"
-        spark.sql(f"CREATE OR REPLACE VIEW {full} AS {sql}")
-        rows = spark.table(full).count()
+        rows = 0
+        if lidar_tbl not in existing_bronze:
+            print("  [SKIP] Bronze has no lidar table")
+        else:
+            columns = named_columns(spark, silver(lidar_tbl), "l")
+            sql = (
+                f"SELECT {columns}, e.ego_sample_count, e.ego_trajectory "
+                f"FROM {CAT}.{NS_S}.{lidar_tbl} l "
+                f"LEFT JOIN ("
+                f"  SELECT clip_id, "
+                f"    count(*) AS ego_sample_count, "
+                f"    collect_list(struct(timestamp, x, y, z, qw, qx, qy, qz)) AS ego_trajectory "
+                f"  FROM {silver('egomotion')} "
+                f"  GROUP BY clip_id"
+                f") e ON l.clip_id = e.clip_id"
+            )
+            full = f"{CAT}.{NS_G}.lidar_with_ego"
+            spark.sql(f"CREATE OR REPLACE VIEW {full} AS {sql}")
+            rows = spark.table(full).count()
+            print(f"  [VIEW] {full}: {rows:,} rows")
         gold_results["lidar_with_ego"] = rows
-        print(f"  [VIEW] {full}: {rows:,} rows")
     except Exception as e:
         print(f"  [ERROR] lidar_with_ego: {e}")
         gold_results["lidar_with_ego"] = -1
 
     # 3. radar_ego_fusion: UNION ALL of all radar sensors + ego count
     print("[GOLD] radar_ego_fusion (view)")
+    # Derive radar tables from Bronze (Silver views mirror Bronze 1:1)
+    radar_tables = sorted(t for t in existing_bronze if t.startswith("radar_"))
+    print(f"  Found {len(radar_tables)} radar tables in silver")
+    radar_view = False
+    gold_results["radar_ego_fusion"] = 0  # of a view that was created, the rows are not counted
     try:
-        # Derive radar tables from Bronze (Silver views mirror Bronze 1:1)
-        radar_tables = sorted(t for t in existing_bronze if t.startswith("radar_"))
-        print(f"  Found {len(radar_tables)} radar tables in silver")
-
-        unions = []
-        for rt in radar_tables:
-            cols = [f.name for f in spark.table(f"{CAT}.{NS_S}.{rt}").schema]
-            has_sensor = "sensor_name" in cols
-            if has_sensor:
-                unions.append(f"SELECT * FROM {CAT}.{NS_S}.{rt}")
-            else:
-                sensor_name = rt.replace("radar_", "", 1)
-                unions.append(f"SELECT *, '{sensor_name}' AS sensor_name FROM {CAT}.{NS_S}.{rt}")
-        union_sql = " UNION ALL ".join(unions)
-
-        sql = (
-            f"SELECT r.*, e.ego_sample_count "
-            f"FROM ({union_sql}) r "
-            f"LEFT JOIN ("
-            f"  SELECT clip_id, count(*) AS ego_sample_count "
-            f"  FROM {CAT}.{NS_S}.egomotion "
-            f"  GROUP BY clip_id"
-            f") e ON r.clip_id = e.clip_id"
-        )
-        full = f"{CAT}.{NS_G}.radar_ego_fusion"
-        spark.sql(f"CREATE OR REPLACE VIEW {full} AS {sql}")
-        # Don't count — 11.3B rows would take too long
-        gold_results["radar_ego_fusion"] = 0  # view created, count skipped
-        print(f"  [VIEW] {full}: created (count skipped — 11.3B rows)")
+        if not radar_tables:
+            print("  [SKIP] Bronze has no radar table")
+        else:
+            union_sql = radar_union_sql(spark, {
+                silver(rt): rt.replace("radar_", "", 1) for rt in radar_tables})
+            sql = (
+                f"SELECT r.*, e.ego_sample_count "
+                f"FROM ({union_sql}) r "
+                f"LEFT JOIN ("
+                f"  SELECT clip_id, count(*) AS ego_sample_count "
+                f"  FROM {silver('egomotion')} "
+                f"  GROUP BY clip_id"
+                f") e ON r.clip_id = e.clip_id"
+            )
+            full = f"{CAT}.{NS_G}.radar_ego_fusion"
+            spark.sql(f"CREATE OR REPLACE VIEW {full} AS {sql}")
+            # Don't count — 11.3B rows would take too long
+            radar_view = True
+            print(f"  [VIEW] {full}: created (count skipped — 11.3B rows)")
     except Exception as e:
         print(f"  [ERROR] radar_ego_fusion: {e}")
         gold_results["radar_ego_fusion"] = -1
@@ -256,11 +269,10 @@ def main():
     print("BENCH 1: Raw FUSE vs Bronze vs Silver — egomotion count(*)")
     print("-" * 60)
     ego_fuse = os.path.join(FUSE_ROOT, "labels", "egomotion")
+    chunk_dirs = []
     if os.path.isdir(ego_fuse):
-        chunk_dirs = sorted(
-            d for d in globmod.glob(os.path.join(ego_fuse, "*.zip"))
-            if os.path.isdir(d)
-        )[:10]
+        # as registered: mounted archives, and the folders of chunks that are extracted
+        chunk_dirs = BronzeRegistrar(spark, cfg)._find_fuse_dirs("labels/egomotion", FUSE_ROOT)[:10]
         if chunk_dirs:
             uris = [f"file://{d}" for d in chunk_dirs]
             def raw_ego(): return spark.read.parquet(*uris)
@@ -273,6 +285,8 @@ def main():
                     "spark.read.parquet on FUSE", med, rows, 3, times, sm.peak_mb()))
             except Exception as e:
                 sm.stop(); print(f"  Raw FUSE: FAILED ({e})")
+    if not chunk_dirs:
+        print(f"  Raw FUSE:            not measured, no mounted archives under {ego_fuse}")
 
     for label, ns in [("Bronze", NS_B), ("Silver", NS_S)]:
         try:
@@ -324,11 +338,11 @@ def main():
     # ── BENCH 3: Radar single-sensor filter vs full count ────────────
     print(f"\nBENCH 3: Radar View — single sensor filter vs full scan")
     print("-" * 60)
-    if gold_results.get("radar_ego_fusion", 0) >= 0:
+    if radar_view:
         try:
             tbl = f"{CAT}.{NS_G}.radar_ego_fusion"
             # Get a sample sensor name from bronze (mirrors silver)
-            first_radar = next(t for t in existing_bronze if t.startswith("radar_"))
+            first_radar = radar_tables[0]
             sample_sensor = first_radar.replace("radar_", "", 1)
 
             # Single sensor via Gold view
@@ -372,7 +386,7 @@ def main():
                 ("Bronze", f"SELECT count(*) FROM {CAT}.{NS_B}.{radar_t}"),
                 ("Silver", f"SELECT count(*) FROM {CAT}.{NS_S}.{radar_t}"),
             ]
-            if gold_results.get("radar_ego_fusion", 0) >= 0:
+            if radar_view:
                 tier_q.append(
                     ("Gold (view+filter)", f"SELECT count(*) FROM {CAT}.{NS_G}.radar_ego_fusion WHERE sensor_name = '{sensor_name}'")
                 )
@@ -414,7 +428,7 @@ def main():
     # ── BENCH 6: Aggregation on Gold view ─────────────────────────────
     print(f"\nBENCH 6: Aggregation on Gold Views")
     print("-" * 60)
-    if gold_results.get("radar_ego_fusion", 0) >= 0:
+    if radar_view:
         try:
             agg_sql = f"SELECT sensor_name, count(*) AS cnt FROM {CAT}.{NS_G}.radar_ego_fusion GROUP BY sensor_name ORDER BY cnt DESC"
             def agg_fn(): return spark.sql(agg_sql)
@@ -465,6 +479,11 @@ def main():
     with open(OUTPUT_PATH, "w") as f:
         json.dump(report, f, indent=2, default=str)
     print(f"Report saved → {OUTPUT_PATH}")
+    # sensor_fusion_clip has the -1 of a table that this program never builds
+    end({k: v for k, v in gold_results.items() if k != "sensor_fusion_clip"},
+        problem="" if chunk_dirs else
+        f"The raw files were not measured: no mounted egomotion archives under {ego_fuse} "
+        f"(NVIDIA_FUSE_ROOT, mounted by nvidia_ingestion.fuse_mount)")
 
 
 if __name__ == "__main__":

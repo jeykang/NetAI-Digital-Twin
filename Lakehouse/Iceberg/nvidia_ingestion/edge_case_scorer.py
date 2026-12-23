@@ -67,7 +67,7 @@ from pyspark.sql.types import (
 from .catalog_errors import is_absent
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
 from .daylight import clip_darkness, season_of
-from .trino_views import ViewWriter, error_line
+from .trino_views import CatalogViews, ViewWriter, error_line
 
 log = logging.getLogger("nvidia.gold_scorer")
 
@@ -590,12 +590,13 @@ class GoldViewError(RuntimeError):
 
 
 # The text of every Gold view this builder has written, whichever axis and release
-# built it: a mirror `s` of one source object, cut down to the clips that clip_scores
-# holds above a literal lower bound. Groups: the source, the scores table, the bound.
+# built it: a mirror `s` of one source object (s.* once, the columns by name now), cut
+# down to the clips that clip_scores holds above a literal lower bound. Groups: the
+# source, the scores table, the bound.
 _GOLD_MIRROR = re.compile(
-    r"SELECT\s+s\.\*\s+FROM\s+(\S+)\s+s\s+WHERE\s+s\.clip_id\s+IN\s*\(\s*"
+    r"SELECT\s+s\.(?:\*|`.+?`)\s+FROM\s+(\S+)\s+s\s+WHERE\s+s\.clip_id\s+IN\s*\(\s*"
     r"SELECT\s+clip_id\s+FROM\s+(\S+)\s+WHERE\s+(\S+\s*>=\s*[-+.\w]+)",
-    re.IGNORECASE,
+    re.IGNORECASE | re.DOTALL,
 )
 
 
@@ -884,10 +885,11 @@ class EdgeCaseScorer:
         Bronze is read instead only when the Silver object does not exist AND
         NVIDIA_GOLD_ALLOW_BRONZE is set. Any other failure (a catalog timeout,
         a permission error, a Silver view that misses a table it reads) is raised:
-        falling back to Bronze on it would score clips that Silver had excluded.
+        falling back to Bronze on it would score clips that Silver had excluded. So is
+        a Silver view that shows values under the wrong names.
         """
         try:
-            return self.spark.table(self._silver(name))
+            return self.spark.table(CatalogViews(self.spark).rightly_named(self._silver(name)))
         except AnalysisException as e:
             if not is_absent(e, self._silver(name)):
                 raise
@@ -1437,12 +1439,12 @@ class EdgeCaseScorer:
         failed: Dict[str, str] = {}
         for tbl in source_tables:
             try:
-                source = f"{self.cat}.{source_ns}.{tbl}"
-                cols = [f.name for f in self.spark.table(source).schema]
+                source = views.rightly_named(f"{self.cat}.{source_ns}.{tbl}")
+                cols = self.spark.table(source).columns
                 if "clip_id" in cols:
-                    def select(d, source=source):
+                    def select(d, source=source, cols=cols):
                         return (
-                            f"SELECT s.* "
+                            f"SELECT {', '.join('s.' + d.column(c) for c in cols)} "
                             f"FROM {d.table(source)} s "
                             f"WHERE s.clip_id IN ("
                             f"  SELECT clip_id FROM {d.table(scores_table)} "
@@ -1452,8 +1454,8 @@ class EdgeCaseScorer:
                             f")"
                         )
                 else:
-                    def select(d, source=source):
-                        return f"SELECT * FROM {d.table(source)}"
+                    def select(d, source=source, cols=cols):
+                        return f"SELECT {', '.join(map(d.column, cols))} FROM {d.table(source)}"
                 views.create_or_replace(self._gold(tbl), select)
                 count = self.spark.table(self._gold(tbl)).count()
                 results[tbl] = count

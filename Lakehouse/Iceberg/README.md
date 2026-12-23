@@ -179,10 +179,20 @@ You can verify the installed software versions using the following commands:
     - Other views created from Spark (the legacy `transform_silver.py`, `build_gold.py`
       and `full_ingest.py`, the benchmark scripts) carry a Spark text only. From Trino,
       query the tables behind them.
-    - Trino refuses two tables whose names differ only in case (`Duplicate table names
-      are not supported`). `register_bronze`, `nvidia_runner` and `full_ingest.py` put raw
-      tables such as `lidar` and `egomotion` into `nvidia_bronze`, next to the `Lidar` and
+    - A view finds its columns by position. One that an earlier release wrote with
+      `SELECT *` shows values under the wrong names once the table below it was loaded
+      with other columns; Trino refuses it then. A Silver view over registered files
+      takes `clip_id` from their names, and shows other ids once `nvidia_runner bronze`
+      has copied the data into files of its own. The loads and the Silver builds name
+      such views in a `[WARN]` line, and the Gold builders stop at them. Build Silver
+      again, then Gold.
+    - Trino refuses two names that differ only in case (`Duplicate table names are not
+      supported`). `register_bronze`, `nvidia_runner` and `full_ingest.py` put raw tables
+      such as `lidar` and `egomotion` into `nvidia_bronze`, next to the `Lidar` and
       `EgoMotion` of the pipeline, which keeps its own raw tables in `nvidia_bronze_raw`.
-      When nothing reads the raw ones in `nvidia_bronze` any more, drop them in Spark with
-      `DROP TABLE iceberg.nvidia_bronze.lidar` and the same for `egomotion`. Do not add
-      `PURGE` and do not drop them from Trino: they refer to the dataset's own files.
+      Their Silver views have the raw names too, and Gold scoring copies these. If you use
+      only the pipeline now, drop the raw ones in Spark, the views in `nvidia_gold` first,
+      then those in `nvidia_silver`, then the tables in `nvidia_bronze`: every load prints
+      the statements. Do not add `PURGE` and do not drop them from Trino, for the tables
+      refer to the dataset's own files. While `nvidia_runner` is in use, keep them: its
+      Gold tables are built from these Silver views.

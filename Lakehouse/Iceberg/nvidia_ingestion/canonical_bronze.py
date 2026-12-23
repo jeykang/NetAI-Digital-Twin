@@ -43,7 +43,7 @@ from pyspark.sql.types import (
 )
 
 from .catalog_errors import is_absent
-from .register_bronze import warn_of_name_clashes
+from .register_bronze import check_catalog
 from .table_updates import ensure_table, replace_groups
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
 
@@ -703,7 +703,7 @@ def run_canonical_build(
             print("\n[FINALIZE] dropping old Bronze tables ...", flush=True)
             dropped = b.drop_old_tables()
             print(f"  dropped {len(dropped)} old tables", flush=True)
-        warn_of_name_clashes(spark, f"{b.cat}.{b.ns}")
+        check_catalog(spark, config)
         return results
     finally:
         spark.stop()

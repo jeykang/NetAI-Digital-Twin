@@ -5,7 +5,8 @@ Comprehensive Benchmark Suite for Nvidia PhysicalAI Lakehouse Ingestion.
 Pipeline (FUSE-based zero-copy):
   1. Bronze — register FUSE-exposed parquets via add_files() (zero-copy, metadata only)
   2. Silver — create SQL views over Bronze (clip_id derived at query time)
-  3. Gold — pre-joined tables (materialized if overhead <20%, else views)
+  3. Gold — pre-joined tables (materialized; how to use views instead is printed when
+     they take more than 20% of the size of the raw data)
   4. Query benchmarks across tiers (raw NFS vs Bronze/Silver vs Gold)
 
 Measures:
@@ -15,7 +16,8 @@ Measures:
   - Partition pruning and predicate pushdown effectiveness
 
 Prerequisites:
-  - ratarmount FUSE mounts active at /tmp/nvidia-fuse
+  - ratarmount FUSE mounts active under NVIDIA_FUSE_ROOT (default /mnt/nvidia-fuse),
+    as `python -m nvidia_ingestion.fuse_mount mount --all` makes them
   - NFS dataset at /mnt/netai-e2e/nvidia-physicalai-av-subset
 
 Usage (inside spark-iceberg container):
@@ -23,10 +25,10 @@ Usage (inside spark-iceberg container):
 """
 
 import gc
-import glob as globmod
 import json
 import os
 import resource
+import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -36,7 +38,13 @@ os.environ.setdefault(
     "PYSPARK_SUBMIT_ARGS", "--driver-memory 32g pyspark-shell"
 )
 
-FUSE_ROOT = "/tmp/nvidia-fuse"
+# Started as a file (python nvidia_ingestion/full_benchmark.py), only this folder is on
+# the import path, not the one above it, which holds the package.
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO not in sys.path:
+    sys.path.append(_REPO)
+from nvidia_ingestion.benchmark import end
+from nvidia_ingestion.config import DEFAULT_FUSE_ROOT as FUSE_ROOT
 
 
 # ── Memory Sampler ─────────────────────────────────────────────────────
@@ -104,9 +112,11 @@ def run_ingestion_with_benchmarks(
     fuse_root: str = FUSE_ROOT,
 ) -> Tuple[List[PhaseResult], Dict]:
     """Run Bronze-register → Silver-views → Gold with benchmarking."""
-    from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
-    from .benchmark import BenchmarkTracker
+    from nvidia_ingestion.config import NvidiaPipelineConfig, build_spark_session, create_namespaces
+    from nvidia_ingestion.benchmark import BenchmarkTracker, print_switch_to_views
+    from nvidia_ingestion.register_bronze import BronzeRegistrar, require_mounts
 
+    require_mounts(fuse_root)
     cfg = NvidiaPipelineConfig()
     cfg.nvidia.silver_mode = "view"
     cfg.nvidia.gold_mode = "materialized"
@@ -134,8 +144,6 @@ def run_ingestion_with_benchmarks(
     bronze_sampler = MemorySampler(interval=5.0)
     bronze_sampler.start()
     bronze_t0 = time.time()
-
-    from .register_bronze import BronzeRegistrar
 
     registrar = BronzeRegistrar(spark, cfg, tracker=tracker_b)
     bronze_results: Dict[str, int] = {}
@@ -213,7 +221,7 @@ def run_ingestion_with_benchmarks(
     silver_sampler.start()
     silver_t0 = time.time()
 
-    from .transform_silver import NvidiaSilverTransformer
+    from nvidia_ingestion.transform_silver import NvidiaSilverTransformer
     cfg.nvidia.silver_mode = "view"
     view_transformer = NvidiaSilverTransformer(spark, cfg)
     silver_results = view_transformer.transform_all()
@@ -244,7 +252,7 @@ def run_ingestion_with_benchmarks(
     gold_sampler.start()
     gold_t0 = time.time()
 
-    from .build_gold import NvidiaGoldBuilder
+    from nvidia_ingestion.build_gold import NvidiaGoldBuilder
     cfg.nvidia.gold_mode = "materialized"
     builder = NvidiaGoldBuilder(spark, cfg, tracker=tracker_g)
     gold_results = builder.build_all()
@@ -304,15 +312,7 @@ def run_ingestion_with_benchmarks(
             print(f"  Overhead:     {overhead_pct:.1f}%")
 
             if overhead_pct > 20:
-                print(f"\n  [PIVOT] Overhead ({overhead_pct:.1f}%) > 20% — rebuilding Gold as VIEWS")
-                cfg.nvidia.gold_mode = "view"
-                builder_v = NvidiaGoldBuilder(spark, cfg)
-                gold_results_v = builder_v.build_all()
-                print(f"  Gold views created: {gold_results_v}")
-                results.append(PhaseResult(
-                    phase="gold_pivot_to_views", table="ALL",
-                    wall_s=0, rows=sum(v for v in gold_results_v.values() if v > 0),
-                ))
+                print_switch_to_views(f"{cfg.spark_catalog_name}.{cfg.nvidia.namespace_gold}", gold_results)
             else:
                 print(f"  [OK] Overhead {overhead_pct:.1f}% <= 20% — keeping materialized Gold")
         else:
@@ -336,6 +336,7 @@ def run_ingestion_with_benchmarks(
             gold_sampler.peak_mb(),
         ),
         "overall_memory_samples": overall_mem,
+        "tables": {"bronze": bronze_results, "silver": silver_results, "gold": gold_results},
     }
 
     print(f"\n{'='*70}")
@@ -372,7 +373,8 @@ def _time_query(spark, fn: Callable, warmup: int = 1, runs: int = 5,
 
 def run_query_benchmarks(fuse_root: str = FUSE_ROOT) -> List[QueryBenchResult]:
     """Run query latency benchmarks across all tiers."""
-    from .config import NvidiaPipelineConfig, build_spark_session
+    from nvidia_ingestion.config import NvidiaPipelineConfig, build_spark_session
+    from nvidia_ingestion.register_bronze import BronzeRegistrar
 
     cfg = NvidiaPipelineConfig()
     spark = build_spark_session(cfg, "nvidia-query-benchmark")
@@ -399,11 +401,11 @@ def run_query_benchmarks(fuse_root: str = FUSE_ROOT) -> List[QueryBenchResult]:
 
     # 1a: Raw NFS — Spark reads parquets directly from FUSE mount
     ego_fuse = os.path.join(fuse_root, "labels", "egomotion")
+    chunk_dirs = []
     if os.path.isdir(ego_fuse):
-        chunk_dirs = sorted(
-            d for d in globmod.glob(os.path.join(ego_fuse, "*.zip"))
-            if os.path.isdir(d)
-        )[:10]  # Sample 10 chunks for raw NFS test
+        # A sample of 10 chunks, as registered: mounted archives, and the folders of chunks
+        # that are extracted
+        chunk_dirs = BronzeRegistrar(spark, cfg)._find_fuse_dirs("labels/egomotion", fuse_root)[:10]
         if chunk_dirs:
             def raw_ego():
                 return spark.read.parquet(*[f"file://{d}" for d in chunk_dirs])
@@ -421,6 +423,8 @@ def run_query_benchmarks(fuse_root: str = FUSE_ROOT) -> List[QueryBenchResult]:
             except Exception as e:
                 sampler.stop()
                 print(f"  Raw NFS: FAILED ({e})")
+    if not chunk_dirs:
+        print(f"  Raw NFS: not measured, no mounted archives under {ego_fuse}")
 
     # 1b: Bronze (Iceberg via add_files)
     def bronze_ego():
@@ -614,8 +618,8 @@ def run_query_benchmarks(fuse_root: str = FUSE_ROOT) -> List[QueryBenchResult]:
 def main():
     output_path = os.environ.get("BENCHMARK_OUTPUT", "/tmp/nvidia_full_benchmark.json")
 
-    ingestion_results, pipeline_summary = run_ingestion_with_benchmarks()
-    query_results = run_query_benchmarks()
+    ingestion_results, pipeline_summary = run_ingestion_with_benchmarks(FUSE_ROOT)
+    query_results = run_query_benchmarks(FUSE_ROOT)
 
     report = {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -651,6 +655,7 @@ def main():
     with open(output_path, "w") as f:
         json.dump(report, f, indent=2, default=str)
     print(f"\nFull report saved to {output_path}")
+    end(*pipeline_summary["tables"].values())
 
 
 if __name__ == "__main__":

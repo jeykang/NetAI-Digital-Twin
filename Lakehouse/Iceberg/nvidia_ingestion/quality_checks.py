@@ -37,7 +37,7 @@ from pyspark.sql.window import Window
 
 from .table_updates import replace_groups
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
-from .trino_views import ViewWriter
+from .trino_views import ViewWriter, warn_of_misnamed_views
 from .withdrawn import tracked_withdrawn
 
 log = logging.getLogger("nvidia.quality")
@@ -529,8 +529,9 @@ class SilverQualityBuilder:
         for tbl in SILVER_VIEW_TABLES:
             silver_view = f"{self.cat}.{self.ns_s}.{tbl}"
             bronze_tbl = f"{self.cat}.{self.ns_b}.{tbl}"
-            views.create_or_replace(silver_view, lambda d, bronze_tbl=bronze_tbl: (
-                f"SELECT * FROM {d.table(bronze_tbl)} "
+            columns = self.spark.table(bronze_tbl).columns
+            views.create_or_replace(silver_view, lambda d, bronze_tbl=bronze_tbl, columns=columns: (
+                f"SELECT {', '.join(map(d.column, columns))} FROM {d.table(bronze_tbl)} "
                 f"WHERE clip_id NOT IN (SELECT clip_id FROM {d.table(failed_view)})"
             ))
             try:
@@ -598,6 +599,7 @@ def run_quality_pipeline(
         if build_views:
             print(f"\n[SILVER VIEWS] Building quality-filtered views ...")
             view_counts = SilverQualityBuilder(spark, config).build_silver_views()
+            warn_of_misnamed_views(spark, config, silver=False)
         return report_df, view_counts
     finally:
         spark.stop()

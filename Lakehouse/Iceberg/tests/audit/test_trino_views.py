@@ -5,6 +5,9 @@ text of its own, so the query layer of the stack could not read Silver or Gold. 
 these tests cannot show is that Trino accepts the text: that takes a running Trino.
 They pin the text, so that a change to it is a decision.
 """
+import copy
+import zipfile
+
 import pytest
 
 from .contracts import LAKEHOUSE, expect
@@ -57,14 +60,16 @@ def test_one_query_is_written_for_each_engine():
     from nvidia_ingestion.trino_views import NotForTrino, SparkText, TrinoText
 
     def select(d):
-        return (f"SELECT * FROM {d.table('iceberg.nvidia_gold.clip_scores')} "
+        return (f"SELECT {d.column('snr (dB)')} FROM {d.table('iceberg.nvidia_gold.clip_scores')} "
                 f"WHERE difficulty_camera >= {d.double(0.9740000418957325)}")
 
     trino = TrinoText("iceberg", "lake")
-    expect(select(SparkText()) == "SELECT * FROM iceberg.nvidia_gold.clip_scores "
+    expect(select(SparkText()) == "SELECT `snr (dB)` FROM iceberg.nvidia_gold.clip_scores "
            "WHERE difficulty_camera >= 0.9740000418957325", f"Spark text: {select(SparkText())}")
-    expect(select(trino) == 'SELECT * FROM "lake"."nvidia_gold"."clip_scores" '
+    expect(select(trino) == 'SELECT "snr (dB)" FROM "lake"."nvidia_gold"."clip_scores" '
            "WHERE difficulty_camera >= DOUBLE '0.9740000418957325'", f"Trino text: {select(trino)}")
+    expect((SparkText().column("a`b"), trino.column('a"b')) == ("`a``b`", '"a""b"'),
+           "a quote in the name of a column is doubled")
     expect(SparkText().double(None) == "NULL" and trino.double(None) == "NULL",
            "a run without eligible clips has no threshold: both texts compare with NULL")
     expect(trino.double(1e-05) == "DOUBLE '1e-05'" and trino.double(1) == "DOUBLE '1.0'",
@@ -159,18 +164,18 @@ def test_silver_and_gold_views_carry_their_query_for_trino(view_catalog, capsys)
         for name in SILVER_VIEW_TABLES:
             texts = stored(f"{cat}.{silver}.{name}")
             expect(texts == {
-                "spark": f"SELECT * FROM {cat}.{bronze}.{name} "
+                "spark": f"SELECT `clip_id`, `n` FROM {cat}.{bronze}.{name} "
                          f"WHERE clip_id NOT IN (SELECT clip_id FROM {cat}.{silver}._failed_clips)",
-                "trino": f'SELECT * FROM "lake"."{bronze}"."{name}" '
+                "trino": f'SELECT "clip_id", "n" FROM "lake"."{bronze}"."{name}" '
                          f'WHERE clip_id NOT IN (SELECT clip_id FROM "lake"."{silver}"."_failed_clips")',
             }, f"Silver {name}: {texts}")
             texts = stored(f"{cat}.{gold}.{name}")
             expect(texts == {
-                "spark": f"SELECT s.* FROM {cat}.{silver}.{name} s WHERE s.clip_id IN ("
+                "spark": f"SELECT s.`clip_id`, s.`n` FROM {cat}.{silver}.{name} s WHERE s.clip_id IN ("
                          f"  SELECT clip_id FROM {cat}.{gold}.clip_scores "
                          f"  WHERE difficulty_camera >= {threshold!r}   AND difficulty_camera >= 0 "
                          "  AND sensor_covered)",
-                "trino": f'SELECT s.* FROM "lake"."{silver}"."{name}" s WHERE s.clip_id IN ('
+                "trino": f'SELECT s."clip_id", s."n" FROM "lake"."{silver}"."{name}" s WHERE s.clip_id IN ('
                          f'  SELECT clip_id FROM "lake"."{gold}"."clip_scores" '
                          f"  WHERE difficulty_camera >= DOUBLE '{threshold!r}'   AND difficulty_camera >= 0 "
                          "  AND sensor_covered)",
@@ -193,6 +198,184 @@ def test_silver_and_gold_views_carry_their_query_for_trino(view_catalog, capsys)
     results, _, _ = build(50.0)
     expect(results == {name: 5 for name in SILVER_VIEW_TABLES}, f"Gold views of the second run: {results}")
     expect_texts(0.4, ["clip-4", "clip-5", "clip-6", "clip-7", "clip-8"])
+
+
+def _change_columns(spark, cfg, name):
+    """A Bronze table of `_layers` again, with a column more and in another order."""
+    spark.sql(f"SELECT n AS added, n + 100 AS n, clip_id FROM {full_name(cfg, 'bronze', name)}").writeTo(
+        full_name(cfg, "bronze", name)).using("iceberg").createOrReplace()
+
+
+# An Iceberg view runs its text again on every read and names the results by position. With
+# SELECT * in the text, a Bronze table that was built with other columns showed their values
+# under the old names. Trino refuses such a view.
+def test_silver_and_gold_views_keep_their_columns_when_bronze_is_built_again(view_catalog):
+    from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, MetadataBackend
+    from nvidia_ingestion.quality_checks import SilverQualityBuilder
+
+    spark, cfg = view_catalog
+    scores = _layers(spark, cfg)
+    SilverQualityBuilder(spark, cfg).build_silver_views()
+    EdgeCaseScorer(spark, cfg, MetadataBackend()).build_gold_subset(scores, top_pct=20.0)
+    _change_columns(spark, cfg, "Camera")
+    for layer, clips in (("silver", 9), ("gold", 2)):
+        rows = [(r.clip_id, r.n) for r in spark.table(full_name(cfg, layer, "Camera")).collect()]
+        expect(len(rows) == clips and all(r[1] == 100 + int(r[0].removeprefix("clip-")) for r in rows),
+               f"{layer} shows other values under the names clip_id and n: {rows}")
+
+
+def test_views_of_earlier_releases_that_no_longer_fit_are_named_and_not_used(view_catalog, capsys):
+    from nvidia_ingestion.build_gold import NvidiaGoldBuilder
+    from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, GoldViewError, MetadataBackend
+    from nvidia_ingestion.quality_checks import SilverQualityBuilder
+    from nvidia_ingestion.trino_views import warn_of_misnamed_views
+
+    spark, cfg = view_catalog
+    scores = _layers(spark, cfg)
+    SilverQualityBuilder(spark, cfg).build_silver_views()
+    views = {"Camera": "Camera", "radar_front": "Camera", "Clip": "Clip", "egomotion": "EgoMotion"}
+    camera, sensor, clip, _ = (full_name(cfg, "silver", name) for name in views)
+    for name, table in views.items():               # as an earlier release wrote them
+        spark.sql(f"CREATE OR REPLACE VIEW {full_name(cfg, 'silver', name)} AS "
+                  f"SELECT * FROM {full_name(cfg, 'bronze', table)}")
+    cfg.nvidia.gold_mode = "view"
+    spark.sql(f"CREATE VIEW {full_name(cfg, 'gold', 'own')} AS SELECT * FROM {camera}")
+
+    def warned():
+        capsys.readouterr()
+        warn_of_misnamed_views(spark, cfg)
+        return capsys.readouterr().out
+
+    scorer, legacy = EdgeCaseScorer(spark, cfg, MetadataBackend()), NvidiaGoldBuilder(spark, cfg)
+    expect(warned() == "" and scorer.build_gold_subset(scores)["Camera"] >= 0
+           and legacy.build_radar_ego_fusion() == 10, "a view that fits its table is no reason for a warning")
+
+    _change_columns(spark, cfg, "Camera")
+    row = spark.table(camera).first()
+    expect(str(row.clip_id).isdigit(), f"the premise: the old view shows the new column as clip_id: {row}")
+    said = warned()
+    expect(all(f"{view}: its column clip_id shows the values of added" in said for view in (camera, sensor))
+           and clip not in said and "Build Silver again" in said,
+           f"the two views with wrong names have to be named, and what to do: {said}")
+    with pytest.raises(GoldViewError) as failure:
+        scorer.build_gold_subset(scores)
+    expect(failure.value.results["Camera"] == failure.value.results["radar_front"] == -1
+           and failure.value.results["Clip"] >= 0, f"Gold views over Silver: {failure.value.results}")
+    with pytest.raises(RuntimeError, match="shows the values of added.*Build Silver again"):
+        legacy.build_radar_ego_fusion()
+    expect(scorer._layer_table("Clip").count() == 10, "a view that fits is refused")
+    with pytest.raises(RuntimeError, match="shows the values of added"):
+        scorer._layer_table("Camera")
+
+    # Gold views come after Silver; once Silver is right they are the ones to build again
+    for view in (camera, sensor):
+        spark.sql(f"CREATE OR REPLACE VIEW {view} AS SELECT added, n, clip_id "
+                  f"FROM {full_name(cfg, 'bronze', 'Camera')}")
+    said = warned()
+    expect(full_name(cfg, "gold", "own") in said and "Build Gold again." in said and camera not in said,
+           f"the view over the new Silver view shows wrong names, and the output says: {said}")
+
+
+def test_a_silver_view_that_shows_ids_of_copied_files_as_clips_is_named_and_not_used(
+        iceberg, view_catalog, tmp_path, capsys):
+    """Registered files are named after their clip, and Silver takes the clip from there. A load
+    that copies writes files of its own, named after nothing, and stores the clip in the table."""
+    pa, pq = pytest.importorskip("pyarrow"), pytest.importorskip("pyarrow.parquet")
+    from nvidia_ingestion.ingest_bronze import NvidiaBronzeIngester
+    from nvidia_ingestion.register_bronze import BronzeRegistrar
+    from nvidia_ingestion.transform_silver import _CLIP_ID_EXPR, NvidiaSilverTransformer
+    from nvidia_ingestion.trino_views import CatalogViews, warn_of_misnamed_views
+
+    # Only one of the two local catalogs has views, and only the other one reads registered files
+    spark, cfg = view_catalog
+    bronze = copy.deepcopy(cfg)
+    bronze.spark_catalog_name = "audit"
+    silver, table = NvidiaSilverTransformer(spark, cfg), full_name(bronze, "bronze", "egomotion")
+    silver._bronze = lambda name: full_name(bronze, "bronze", name)
+    view, older = (full_name(cfg, "silver", name) for name in ("egomotion", "older"))
+    clip = "11111111-1111-1111-1111-111111111111"
+    unpacked = tmp_path / f"labels/egomotion/egomotion.chunk_0000/{clip}.egomotion.parquet"
+    unpacked.parent.mkdir(parents=True)
+
+    def register(columns):
+        pq.write_table(pa.table(columns), unpacked)
+        assert BronzeRegistrar(spark, bronze).register_nfs_sensor("egomotion", "labels/egomotion") == 1
+
+    def clips(of=view):
+        return [r.clip_id for r in spark.table(of).collect()]
+
+    def warned():
+        capsys.readouterr()
+        warn_of_misnamed_views(spark, cfg)
+        return capsys.readouterr().out
+
+    register({"timestamp": [0]})
+    assert silver._transform_auto("egomotion") == 1
+    spark.sql(f"CREATE VIEW {older} AS SELECT *, {_CLIP_ID_EXPR} AS clip_id FROM {table}")  # up to 2026-12
+    expect(clips() == clips(older) == [clip] and not warned(), "the premise: both views show the clip")
+
+    spark.sql(f"ALTER TABLE {table} ADD COLUMN clip_id string")
+    expect(clips() == [clip] and not warned(), "the column of a load that was killed is empty, the view is right")
+    with pytest.raises(RuntimeError, match="without a single value"):
+        silver._transform_auto("egomotion")
+        expect(False, f"Silver was built from an empty clip_id column and shows the clips {clips()}")
+
+    register({"timestamp": [0], "clip_id": [clip]})
+    expect(clips() == clips(older) == [clip] and not warned(),
+           "files that store their clip and are named after it are no reason for a warning")
+
+    with zipfile.ZipFile(tmp_path / "labels/egomotion/egomotion.chunk_0000.zip", "w") as archive:
+        archive.write(unpacked, unpacked.name)
+    assert NvidiaBronzeIngester(spark, bronze)._ingest_zipped_parquets("egomotion", "labels/egomotion") == 1
+    expect(clips() != [clip] and clips(older) == [clip], f"the premise: {clips()}, {clips(older)}")
+    said = warned()
+    expect(f"{view}: its column clip_id shows ids from the names" in said and older not in said,
+           f"the view with wrong clips has to be named, and only that one: {said}")
+    with pytest.raises(RuntimeError, match="not named after clips.*Build Silver again"):
+        CatalogViews(spark).rightly_named(view)
+    assert silver._transform_auto("egomotion") == 1
+    expect(clips() == [clip] and not warned(), "Silver was built again and is still wrong")
+
+
+def test_the_statements_against_equal_names_leave_a_catalog_that_works(view_catalog, capsys):
+    """Trino refuses lidar and Lidar. Without the Bronze table lidar, its Silver view is broken,
+    and Gold scoring, which copies every view of Silver, fails from then on."""
+    from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, MetadataBackend
+    from nvidia_ingestion.quality_checks import SILVER_VIEW_TABLES, SilverQualityBuilder
+    from nvidia_ingestion.register_bronze import warn_of_name_clashes
+
+    spark, cfg = view_catalog
+    scores = _layers(spark, cfg)
+    names = [full_name(cfg, layer, "lidar") for layer in ("bronze", "silver", "gold")]
+    spark.sql(f"CREATE TABLE {names[0]} USING iceberg AS SELECT 'clip-8' AS clip_id")
+    spark.sql(f"CREATE VIEW {names[1]} AS SELECT clip_id FROM {names[0]}")
+    fusion, radar = (full_name(cfg, "gold", name) for name in ("lidar_with_ego", "radar_ego_fusion"))
+    spark.sql(f"CREATE VIEW {fusion} AS SELECT clip_id FROM {names[1]}")        # nvidia_runner gold
+    spark.sql(f"CREATE TABLE {radar} USING iceberg AS SELECT 'clip-8' AS clip_id")
+    # The pipeline reads the raw tables from a namespace of its own, whose names are the same
+    raw = copy.deepcopy(cfg)
+    raw.nvidia.namespace_bronze += "_raw"
+    spark.sql(f"CREATE NAMESPACE {cfg.spark_catalog_name}.{raw.nvidia.namespace_bronze}")
+    spark.sql(f"CREATE TABLE {full_name(raw, 'bronze', 'lidar')} USING iceberg AS SELECT 'clip-8' AS clip_id")
+    SilverQualityBuilder(spark, cfg).build_silver_views()
+    scorer = EdgeCaseScorer(spark, cfg, MetadataBackend())
+    expect("lidar" in scorer.build_gold_subset(scores), "the premise: Gold copies the raw view as well")
+
+    def statements(config=cfg):
+        capsys.readouterr()
+        warn_of_name_clashes(spark, config)
+        return [line.strip().removesuffix(";") for line in capsys.readouterr().out.splitlines()
+                if line.strip().startswith("DROP ")]
+
+    drops = statements()
+    views = [f"DROP VIEW {fusion}", f"DROP VIEW {names[2]}", f"DROP VIEW {names[1]}"]
+    expect(drops == [*views, f"DROP TABLE {names[0]}"], f"{drops}")
+    expect(statements(raw) == views, f"a raw table of the pipeline is to be dropped: {statements(raw)}")
+    for statement in drops:
+        spark.sql(statement)
+    results = scorer.build_gold_subset(scores)
+    expect(set(results) == set(SILVER_VIEW_TABLES) and min(results.values()) >= 0 and not statements(),
+           f"after the statements: {results}")
 
 
 def test_a_run_of_an_older_version_can_still_replace_the_views(view_catalog):

@@ -17,7 +17,8 @@ dialect, because they are not the same text:
 
 * the catalog has one name in Spark (``SPARK_CATALOG_NAME``) and one in Trino (the
   file name of its properties file, ``TRINO_CATALOG_NAME``);
-* Trino quotes a name with double quotes;
+* Trino quotes a name with double quotes. Both texts name every column, because a view
+  finds its columns by position (see ``CatalogViews.wrong_name``);
 * a bare ``0.9740000418957325`` is a DECIMAL in both engines. Spark converts it to
   the DOUBLE it is compared with exactly. Trino 479 divides two rounded numbers
   (``DecimalConversions.shortDecimalToDouble``) and arrives at
@@ -38,10 +39,14 @@ Nothing here imports Spark: the module is read by tests that run without it.
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Callable, Dict, List, Optional, Set
 
 # View property (Iceberg ``ViewProperties.REPLACE_DROP_DIALECT_ALLOWED``, default false).
 DROP_DIALECT_ALLOWED = "replace.drop-dialect.allowed"
+# The two programs that make Silver views
+REBUILD_SILVER = ("python -m nvidia_ingestion.nvidia_runner silver, or python -m nvidia_ingestion.pipeline "
+                  "--silver for the views with a capital letter")
 
 
 class NotForTrino(ValueError):
@@ -60,6 +65,9 @@ class SparkText:
 
     def table(self, name: str) -> str:
         return name
+
+    def column(self, name: str) -> str:
+        return "`" + name.replace("`", "``") + "`"
 
     def double(self, value: Optional[float]) -> str:
         return "NULL" if value is None else str(value)
@@ -83,7 +91,10 @@ class TrinoText:
             raise NotForTrino(
                 f"{name} is outside {self.spark_catalog}, the catalog shared with Trino")
         parts[0] = self.trino_catalog
-        return ".".join('"' + part.replace('"', '""') + '"' for part in parts)
+        return ".".join(self.column(part) for part in parts)
+
+    def column(self, name: str) -> str:
+        return '"' + name.replace('"', '""') + '"'
 
     def double(self, value: Optional[float]) -> str:
         if value is None:
@@ -101,30 +112,13 @@ def error_line(error: BaseException) -> str:
     return " ".join(str(text).split())[:300]
 
 
-class ViewWriter:
-    """Creates or replaces views of one Spark catalog so that Trino reads them too.
+class CatalogViews:
+    """The Iceberg views that the catalogs of a Spark session keep."""
 
-    ``select`` describes the query once, as a function of the dialect it is written
-    for: ``dialect.table("cat.ns.Name")`` gives the name of a table or view, and
-    ``dialect.double(x)`` a number to compare a DOUBLE column with.
-
-    A view gets its Spark text first, in the statement that has always created it,
-    and nothing that goes wrong after that statement is an error of the run: Spark
-    reads the view either way. A view that could not be given its Trino text is named
-    in ``spark_only`` with the reason, and in the output.
-    """
-
-    def __init__(self, spark, config):
+    def __init__(self, spark):
         self.spark = spark
-        self.spark_catalog: str = config.spark_catalog_name
-        self.trino_catalog: str = config.trino_catalog      # "" when switched off
-        self.written: List[str] = []                        # views with both texts
-        self.spark_only: Dict[str, str] = {}                # view -> why Trino cannot read it
         self._plugins: Dict[str, Any] = {}
         self._no_view_api: Dict[str, str] = {}              # catalog -> why it has none
-        self._told: Set[str] = set()                        # catalogs whose reason is printed
-
-    # -- the catalog's view API ------------------------------------------------
 
     def _plugin(self, catalog: str):
         """The Spark plugin of `catalog` if it keeps Iceberg views, else None.
@@ -149,19 +143,108 @@ class ViewWriter:
             self._plugins[catalog] = plugin
         return self._plugins[catalog]
 
-    def _load(self, view: str):
-        """The Iceberg view object (org.apache.iceberg.view.View) behind `view`."""
+    def _identifier(self, view: str):
+        """(Spark's plugin of the catalog, the name of the view in it)"""
         catalog, namespace, name = _parts(view)
         jvm = self.spark._jvm
         levels = self.spark.sparkContext._gateway.new_array(jvm.java.lang.String, 1)
         levels[0] = namespace
-        ident = jvm.org.apache.spark.sql.connector.catalog.Identifier.of(levels, name)
-        return self._plugin(catalog).loadView(ident).view()
+        return self._plugin(catalog), jvm.org.apache.spark.sql.connector.catalog.Identifier.of(levels, name)
+
+    def _load(self, view: str):
+        """The Iceberg view object (org.apache.iceberg.view.View) behind `view`."""
+        plugin, identifier = self._identifier(view)
+        return plugin.loadView(identifier).view()
 
     def dialects(self, view: str) -> Dict[str, str]:
         """dialect -> SQL text of the current version of `view`."""
         return {r.dialect(): r.sql()
                 for r in self._load(view).currentVersion().representations()}
+
+    def wrong_name(self, view: str) -> Optional[str]:
+        """Which column of `view` shows the values of another one, or None. A name that
+        belongs to a table, or to nothing, gives None as well.
+
+        A view runs its text again on every read, and Spark gives the results the names of
+        its columns by position. Views of earlier releases were written with SELECT *. When
+        the table behind such a view gets another column, or its columns in another order,
+        the names move to other values, without an error in Spark. (Trino compares the
+        names and refuses the view.)
+        """
+        if self._plugin(_parts(view)[0]) is None:
+            return None
+        plugin, identifier = self._identifier(view)
+        if not plugin.viewExists(identifier):
+            return None
+        stored = plugin.loadView(identifier).view()
+        text = stored.sqlFor(SparkText.dialect)
+        # the names that the query returned when the view was made (Iceberg, SparkView)
+        names = stored.properties().get("spark.query-column-names")
+        if text.dialect() != SparkText.dialect or names is None:
+            return None
+        query, width, clip = text.sql(), stored.schema().columns().size(), None
+        try:
+            now = self.spark.sql(f"SELECT * FROM ({query})").columns
+            if "input_file_name()" in query and len(now) == width:
+                clip = self._stored_clip(query)
+        except Exception:
+            return None                 # reading the view fails as well, and says why
+        if len(now) < width:
+            return None
+        if ",".join(now[:width]).lower() != names.lower():
+            was, shown = next(((a, b) for a, b in zip(names.split(","), now) if a.lower() != b.lower()),
+                              (names, ",".join(now)))
+            return f"its column {was} shows the values of {shown}"
+        if clip and clip.stored not in clip.file:
+            return "its column clip_id shows ids from the names of files that are not named after clips"
+        return None
+
+    def _stored_clip(self, query: str):
+        """One row of the table below a Silver view that takes clip_id from the names of the
+        files: the clip that the table stores itself, if it does, and the name of the row's file.
+
+        Registered files are named after their clip. A copying load stores the clip and writes
+        files of its own, with other ids in their names. (An older text, with SELECT *, returns
+        the stored clip as well then, and that is the one its view shows.)
+        """
+        rows = self.spark.table(re.search(r"\bFROM\s+(\S+)", query)[1])
+        if "clip_id" not in rows.columns:
+            return None
+        return rows.where("clip_id IS NOT NULL").selectExpr(
+            "clip_id AS stored", "input_file_name() AS file").first()
+
+    def rightly_named(self, view: str) -> str:
+        """`view` itself, for a program that is about to read it. Raises RuntimeError when it
+        shows the values of one column under the name of another."""
+        why = self.wrong_name(view)
+        if why:
+            raise RuntimeError(
+                f"{view} was made when the table below it had other columns: {why}. "
+                f"Build Silver again first ({REBUILD_SILVER})")
+        return view
+
+
+class ViewWriter(CatalogViews):
+    """Creates or replaces views of one Spark catalog so that Trino reads them too.
+
+    ``select`` describes the query once, as a function of the dialect it is written
+    for: ``dialect.table("cat.ns.Name")`` gives the name of a table or view,
+    ``dialect.column("name")`` that of a column, and ``dialect.double(x)`` a number to
+    compare a DOUBLE column with.
+
+    A view gets its Spark text first, in the statement that has always created it,
+    and nothing that goes wrong after that statement is an error of the run: Spark
+    reads the view either way. A view that could not be given its Trino text is named
+    in ``spark_only`` with the reason, and in the output.
+    """
+
+    def __init__(self, spark, config):
+        super().__init__(spark)
+        self.spark_catalog: str = config.spark_catalog_name
+        self.trino_catalog: str = config.trino_catalog      # "" when switched off
+        self.written: List[str] = []                        # views with both texts
+        self.spark_only: Dict[str, str] = {}                # view -> why Trino cannot read it
+        self._told: Set[str] = set()                        # catalogs whose reason is printed
 
     def _add_text(self, view: str, dialect: str, sql: str) -> None:
         """Commit a version of `view` that has `sql` for `dialect` next to its Spark text."""
@@ -244,3 +327,34 @@ class ViewWriter:
         if self.spark_only:
             line += "; Trino cannot read " + ", ".join(sorted(self.spark_only))
         print(line)
+
+
+def warn_of_misnamed_views(spark, config, silver: bool = True) -> None:
+    """Name the Silver and Gold views that have to be built again after the tables below
+    them changed. For the end of a load; `silver=False` at the end of a Silver build."""
+    views, layers = CatalogViews(spark), {"Gold": config.nvidia.namespace_gold}
+    if silver:
+        layers = {"Silver": config.nvidia.namespace_silver, **layers}
+    if views._plugin(config.spark_catalog_name) is None:
+        return
+    found = {}
+    for layer, name in layers.items():
+        namespace = f"{config.spark_catalog_name}.{name}"
+        try:
+            # (namespace, name, isTemporary)
+            for row in spark.sql(f"SHOW VIEWS IN {namespace}").collect():
+                view = f"{namespace}.{row[1]}"
+                why = None if len(row) > 2 and row[2] else views.wrong_name(view)
+                if why:
+                    found[view] = why
+        except Exception as e:
+            print(f"  [WARN] the views in {namespace} were not compared with their tables: {error_line(e)}")
+        if found:
+            break                       # Gold is built again after Silver in any case
+    if found:
+        again = f"Silver again ({REBUILD_SILVER}), then Gold" if layer == "Silver" else "Gold again"
+        print("  [WARN] The tables below these views have other columns than when the views were made. "
+              "Spark now shows values under the wrong names:")
+        for view, why in sorted(found.items()):
+            print(f"           {view}: {why}")
+        print(f"         Build {again}.")

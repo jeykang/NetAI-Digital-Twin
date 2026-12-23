@@ -32,7 +32,8 @@ import pyarrow.parquet as pq
 
 from .benchmark import BenchmarkTracker
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
-from .register_bronze import metadata_path, warn_of_name_clashes
+from .parquet_registration import read_parquet_files
+from .register_bronze import SET_SOURCE, check_catalog, metadata_path, require_rows
 from .table_updates import StagedLoad
 
 try:
@@ -174,10 +175,10 @@ class NvidiaBronzeIngester:
         bytes_in = sum(os.path.getsize(p) for p in paths)
 
         # Let Spark read the parquets directly (parallel across cores)
-        df = self.spark.read.parquet(*(f"file://{p}" for p in paths))
+        full = self._full(table)
+        df = read_parquet_files(self.spark, full, paths)
         rows_in = df.count()
 
-        full = self._full(table)
         df.writeTo(full).using("iceberg").tableProperty(
             "format-version", "2"
         ).createOrReplace()
@@ -436,7 +437,8 @@ class NvidiaBronzeIngester:
     # -- orchestrator -------------------------------------------------------
 
     def ingest_all(self) -> Dict[str, int]:
-        """Run full Bronze ingestion and return table → row-count map."""
+        """Run full Bronze ingestion and return table → row-count map. Raises
+        FileNotFoundError when there is nothing to ingest."""
         import gc
         results: Dict[str, int] = {}
 
@@ -466,7 +468,7 @@ class NvidiaBronzeIngester:
         print("[BRONZE] camera metadata (timestamps + blurred boxes)")
         results.update(self.ingest_camera_metadata())
 
-        return results
+        return require_rows(results, self.src, SET_SOURCE)
 
 
 # ---------------------------------------------------------------------------
@@ -484,7 +486,7 @@ def run_bronze_ingestion(
         create_namespaces(spark, config)
         ingester = NvidiaBronzeIngester(spark, config, tracker=tracker)
         results = ingester.ingest_all()
-        warn_of_name_clashes(spark, f"{ingester.cat}.{ingester.ns}")
+        check_catalog(spark, config)
         return results
     finally:
         spark.stop()

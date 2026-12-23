@@ -13,6 +13,9 @@ largest Parquet file (~200 MB for lidar).
 Can also ingest bare Parquet files (not in zips) for new data that arrives
 as plain files rather than archives.
 
+--all and --sensor read the zips only. Chunks that the extraction scripts have unpacked
+have no zip any more: they are reported, and the exit code is 1. Upload them with --path.
+
 Usage:
     # Upload all sensor data from NFS zips to MinIO
     python -m nvidia_ingestion.stream_to_s3 --all
@@ -21,7 +24,7 @@ Usage:
     python -m nvidia_ingestion.stream_to_s3 --sensor radar --max-chunks 2
 
     # Upload bare Parquet files (for incoming real-world data)
-    python -m nvidia_ingestion.stream_to_s3 --path /data/incoming/radar_new/*.parquet --table radar_new
+    python -m nvidia_ingestion.stream_to_s3 --path '/data/incoming/radar_new/*.parquet' --table radar_new
 
     # Dry run (show what would be uploaded)
     python -m nvidia_ingestion.stream_to_s3 --all --dry-run
@@ -168,10 +171,13 @@ def upload_all(
     bucket: str = DEFAULT_BUCKET,
     prefix: str = DEFAULT_PREFIX,
     dry_run: bool = False,
+    skipped: Optional[List[str]] = None,
 ) -> Dict[str, Tuple[int, int]]:
     """Upload all (or filtered) sensor data from NFS to S3.
 
-    Returns dict of table_name → (total_files, total_bytes).
+    Returns dict of table_name → (total_files, total_bytes). A table whose directory
+    holds no zip is in it with (0, 0). `skipped` receives a line for everything that is
+    there but was not uploaded because it is not in a zip.
     """
     s3 = _s3_client(endpoint)
     results: Dict[str, Tuple[int, int]] = {}
@@ -209,14 +215,14 @@ def upload_all(
     if sensor is None or sensor == "labels":
         _upload_zipped_sensor(
             source, "labels/egomotion", "egomotion",
-            s3, bucket, prefix, max_chunks, max_clips, dry_run, results
+            s3, bucket, prefix, max_chunks, max_clips, dry_run, results, skipped
         )
 
     # 4. Lidar
     if sensor is None or sensor == "lidar":
         _upload_zipped_sensor(
             source, "lidar/lidar_top_360fov", "lidar",
-            s3, bucket, prefix, max_chunks, max_clips, dry_run, results
+            s3, bucket, prefix, max_chunks, max_clips, dry_run, results, skipped
         )
 
     # 5. Radar
@@ -229,7 +235,7 @@ def upload_all(
                     _upload_zipped_sensor(
                         source, f"radar/{sub}", f"radar_{safe}",
                         s3, bucket, prefix, max_chunks, max_clips,
-                        dry_run, results
+                        dry_run, results, skipped
                     )
 
     # 6. Camera metadata
@@ -243,13 +249,13 @@ def upload_all(
                 _upload_zipped_sensor(
                     source, f"camera/{sub}", f"cam_{safe}_ts",
                     s3, bucket, prefix, max_chunks, max_clips,
-                    dry_run, results,
+                    dry_run, results, skipped,
                     suffix_filter=".timestamps.parquet",
                 )
                 _upload_zipped_sensor(
                     source, f"camera/{sub}", f"cam_{safe}_blur",
                     s3, bucket, prefix, max_chunks, max_clips,
-                    dry_run, results,
+                    dry_run, results, skipped,
                     suffix_filter=".blurred_boxes.parquet",
                 )
 
@@ -267,16 +273,29 @@ def _upload_zipped_sensor(
     max_clips: int,
     dry_run: bool,
     results: Dict[str, Tuple[int, int]],
+    skipped: Optional[List[str]] = None,
     suffix_filter: str = ".parquet",
 ):
     """Upload all zips in a sensor subdirectory to S3."""
     full_dir = os.path.join(source, rel_dir)
     if not os.path.isdir(full_dir):
+        print(f"[SKIP] {table_name}: {full_dir} does not exist")
         return
     zips = sorted(glob.glob(os.path.join(full_dir, "*.zip")))
+    unpacked = [d for d in glob.glob(os.path.join(full_dir, "*", "")) if f"{d.rstrip(os.sep)}.zip" not in zips]
     if max_chunks:
         zips = zips[:max_chunks]
+    # With a limit on the chunks, leaving some out is what was asked for
+    if not zips or (unpacked and not max_chunks):
+        note = f"{table_name}: {len(zips)} zips and {len(unpacked)} chunks without a zip in {full_dir}"
+        if unpacked:
+            note += (f". Upload the unpacked chunks with "
+                     f"--path '{os.path.join(full_dir, '*', '*' + suffix_filter)}' --table {table_name}")
+        print(f"[NOT UPLOADED] {note}")
+        if skipped is not None:
+            skipped.append(note)
     if not zips:
+        results[table_name] = (0, 0)
         return
 
     print(f"[UPLOAD] {table_name} ({len(zips)} zips)")
@@ -368,6 +387,7 @@ def main():
             args.prefix, args.dry_run,
         )
     elif args.all or args.sensor:
+        skipped: List[str] = []
         results = upload_all(
             source=args.source,
             sensor=args.sensor if not args.all else None,
@@ -377,6 +397,7 @@ def main():
             bucket=args.bucket,
             prefix=args.prefix,
             dry_run=args.dry_run,
+            skipped=skipped,
         )
         print(f"\n{'=' * 60}")
         print("UPLOAD SUMMARY")
@@ -388,6 +409,13 @@ def main():
             grand_bytes += b
         print(f"\n  TOTAL: {grand_files} files, {grand_bytes:,} bytes "
               f"({grand_bytes / 1e9:.1f} GB)")
+        if not grand_files:
+            skipped.append(f"found nothing to upload under {args.source}")
+        if skipped:
+            print("\nNOT COMPLETE:")
+            for line in skipped:
+                print(f"  {line}")
+            sys.exit(1)
     else:
         print("Specify --all, --sensor <name>, or --path <glob> --table <name>")
         sys.exit(1)

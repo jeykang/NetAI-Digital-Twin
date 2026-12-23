@@ -10,9 +10,14 @@ check uses, applied to the whole dataset.
 Output: a CSV of (clip_id, sensor, reason) per bad file plus a deduped
 clip-level list, written next to this script under bad_clip_lists/.
 
+Only a scan that could read everything replaces these lists. One that finds no mp4 at
+all changes nothing; one that could not read some directories or files writes its
+result to <list>.incomplete.csv. Both end with exit code 1.
+
 Usage:
     python3 scan_camera_corrupt.py [CAMERA_ROOT] [--workers N]
 """
+import argparse
 import csv
 import os
 import sys
@@ -27,11 +32,14 @@ OUTDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bad_clip_list
 
 
 def check(path):
-    """Return reason string if the mp4 is bad, else None."""
+    """Return reason string if the mp4 is bad, else None. "open failed" says nothing about
+    the video: the scan could not look at it (no permission, mount lost)."""
     try:
         sz = os.path.getsize(path)
-    except OSError as e:
+    except FileNotFoundError as e:              # a link to a file that is gone
         return f"stat failed: {e}"
+    except OSError as e:
+        return f"open failed: {e}"
     if sz < 12:
         return f"Too small: {sz} bytes"
     try:
@@ -45,22 +53,26 @@ def check(path):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    root = args[0] if args else DEFAULT_ROOT
-    workers = 48
-    for a in sys.argv[1:]:
-        if a.startswith("--workers"):
-            workers = int(a.split("=")[1]) if "=" in a else 48
-    root = os.path.normpath(root)
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("root", metavar="CAMERA_ROOT", nargs="?", default=DEFAULT_ROOT,
+                        help="default: %(default)s")
+    parser.add_argument("--workers", type=int, default=48, metavar="N", help="default: %(default)s")
+    args = parser.parse_args()
+    root, workers = os.path.normpath(args.root), args.workers
     print(f"[scan] root={root} workers={workers}", flush=True)
 
     t0 = time.perf_counter()
     paths = []
-    for dirpath, _dirs, files in os.walk(root):
+    unread = []  # directories and files that the scan could not look at
+    for dirpath, _dirs, files in os.walk(root, onerror=lambda e: unread.append(str(e))):
         for fn in files:
             if fn.endswith(".mp4"):
                 paths.append(os.path.join(dirpath, fn))
     print(f"[scan] enumerated {len(paths):,} mp4s in {time.perf_counter()-t0:.0f}s", flush=True)
+    if not paths:
+        print(f"[scan] ERROR: no mp4 under {root} ({'; '.join(unread[:3]) or 'is it mounted?'}). "
+              f"The lists in {OUTDIR} stay as they are.", file=sys.stderr)
+        return 1
 
     bad = []  # (clip_id, sensor, reason)
     done = 0
@@ -73,14 +85,17 @@ def main():
                 clip_id = base.split(".", 1)[0]
                 sensor = base.split(".", 1)[1][:-4] if "." in base else ""
                 bad.append((clip_id, sensor, reason))
+                if reason.startswith("open failed"):
+                    unread.append(reason)
             if done % 20000 == 0:
                 print(f"[scan] {done:,}/{len(paths):,} bad={len(bad):,} "
                       f"({done/(time.perf_counter()-t1):.0f}/s)", flush=True)
 
     os.makedirs(OUTDIR, exist_ok=True)
-    per_file = os.path.join(OUTDIR, "camera_corrupt_full_per_file.csv")
-    per_clip = os.path.join(OUTDIR, "camera_corrupt_full_per_clip.csv")
-    with open(per_file, "w", newline="") as f:
+    kind = ".incomplete" if unread else ""
+    per_file = os.path.join(OUTDIR, f"camera_corrupt_full_per_file{kind}.csv")
+    per_clip = os.path.join(OUTDIR, f"camera_corrupt_full_per_clip{kind}.csv")
+    with open(per_file + ".tmp", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["clip_id", "sensor", "reason"])
         w.writerows(sorted(bad))
@@ -89,7 +104,7 @@ def main():
     clip_reasons = {}
     for clip_id, _sensor, reason in bad:
         clip_reasons.setdefault(clip_id, set()).add(reason.split(":")[0])
-    with open(per_clip, "w", newline="") as f:
+    with open(per_clip + ".tmp", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["clip_id", "reasons", "bad_file_count"])
         counts = {}
@@ -97,6 +112,8 @@ def main():
             counts[clip_id] = counts.get(clip_id, 0) + 1
         for clip_id in sorted(clip_reasons):
             w.writerow([clip_id, "|".join(sorted(clip_reasons[clip_id])), counts[clip_id]])
+    for path in (per_file, per_clip):       # a full disk or Ctrl-C leaves the old lists as they are
+        os.replace(path + ".tmp", path)
 
     print(f"\n[scan] DONE in {time.perf_counter()-t0:.0f}s", flush=True)
     print(f"[scan] total mp4s:       {len(paths):,}", flush=True)
@@ -108,7 +125,14 @@ def main():
     print(f"[scan] reason histogram: {dict(rc)}", flush=True)
     print(f"[scan] per-file -> {per_file}", flush=True)
     print(f"[scan] per-clip -> {per_clip}", flush=True)
+    if unread:
+        print(f"[scan] INCOMPLETE: {len(unread):,} directories or files could not be read:", file=sys.stderr)
+        for line in unread[:20]:
+            print(f"  {line}", file=sys.stderr)
+        print("[scan] The lists of the last complete scan stay as they are.", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

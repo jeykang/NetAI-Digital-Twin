@@ -40,13 +40,19 @@ Usage:
 import argparse
 import glob
 import os
+import re
 import shutil
 import subprocess
 import sys
 from typing import Dict, List, Optional, Tuple
 
-
-from .config import DEFAULT_FUSE_ROOT
+if __package__:
+    from .config import DEFAULT_FUSE_ROOT
+else:
+    # full_ingest.py is started by its path and imports this file without the package.
+    # config.py needs its siblings, so the directory above the package goes on the path.
+    sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from nvidia_ingestion.config import DEFAULT_FUSE_ROOT
 
 DEFAULT_SOURCE = (
     "/mnt/datax/hub/datasets--nvidia--PhysicalAI-Autonomous-Vehicles"
@@ -145,42 +151,52 @@ def mount_sensor(
         return False
 
 
+def _is_mounted(path: str) -> bool:
+    # os.path.ismount() says no for a mount whose ratarmount process has died, but
+    # such a mount is still there and has to be removed
+    return os.path.realpath(path) in get_active_mounts(path) or os.path.ismount(path)
+
+
 def unmount_point(mount_point: str) -> bool:
-    """Unmount a single FUSE mount."""
-    if not os.path.ismount(mount_point):
-        try:
-            os.rmdir(mount_point)
-        except OSError:
-            pass
-        return True
-
+    """Unmount a single FUSE mount. Returns whether it is gone; never raises."""
+    errors = []
     for unmount_cmd in ["fusermount3 -u", "fusermount -u", "umount"]:
+        if not _is_mounted(mount_point):
+            break
         try:
-            subprocess.run(
+            result = subprocess.run(
                 unmount_cmd.split() + [mount_point],
-                check=True, capture_output=True, text=True,
+                capture_output=True, text=True, errors="replace",
             )
-            try:
-                os.rmdir(mount_point)
-            except OSError:
-                pass
-            return True
-        except subprocess.CalledProcessError:
-            continue
+            if result.returncode != 0:
+                errors.append(result.stderr.strip()[:200])
+        except OSError as exc:      # not installed
+            errors.append(str(exc))
 
-    print(f"  [FAIL] could not unmount {mount_point}")
-    return False
+    if _is_mounted(mount_point):
+        print(f"  [FAIL] could not unmount {mount_point}: {'; '.join(errors)}")
+        return False
+    try:
+        os.rmdir(mount_point)
+    except OSError:
+        pass
+    return True
 
 
 def get_active_mounts(fuse_root: str = DEFAULT_FUSE_ROOT) -> List[str]:
     """Return list of active FUSE mount points under the root."""
     active = []
+    root = os.path.realpath(fuse_root)
     try:
-        with open("/proc/mounts") as f:
+        with open("/proc/mounts", errors="surrogateescape") as f:
             for line in f:
                 parts = line.split()
-                if len(parts) >= 2 and parts[1].startswith(fuse_root):
-                    active.append(parts[1])
+                if len(parts) < 3 or not parts[2].startswith("fuse"):
+                    continue
+                # blanks and backslashes in a path are written as octal numbers
+                path = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[1])
+                if path == root or path.startswith(root.rstrip("/") + "/"):
+                    active.append(path)
     except OSError:
         pass
     return sorted(active)
@@ -240,11 +256,15 @@ def cmd_unmount(args):
         return
 
     print(f"Unmounting {len(mounts)} mount(s)...")
+    failed = 0
     for mp in reversed(mounts):
         if unmount_point(mp):
             print(f"  [OK] {mp}")
         else:
-            print(f"  [FAIL] {mp}")
+            failed += 1
+    if failed:
+        print(f"\n{failed} of {len(mounts)} still mounted. A program may be reading from there.")
+        sys.exit(1)
 
 
 def cmd_status(args):

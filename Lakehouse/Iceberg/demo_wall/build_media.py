@@ -282,23 +282,34 @@ def build_cosmos(variants: Path, force: bool) -> list[dict]:
 
 
 # ----------------------------------------------------------------------------- clip library
+def write_manifest(m: dict) -> None:
+    tmp = CLIPS_MANIFEST.with_suffix(".tmp")
+    tmp.write_text(json.dumps(m))
+    tmp.replace(CLIPS_MANIFEST)
+
+
 def annotate_clips() -> None:
-    """Write each library clip's Gold difficulty into assets/clips/manifest.json."""
+    """Take withdrawn clips out of assets/clips/manifest.json and write the Gold difficulty of
+    the others into it."""
     scores_p = USER_DATA / "wall_scores.parquet"
-    if not (scores_p.exists() and CLIPS_MANIFEST.exists()):
-        log("clip library or user_data/wall_scores.parquet missing — clips not annotated")
+    if not CLIPS_MANIFEST.exists():
+        log("no clip library — clips not annotated")
         return
-    import pyarrow.parquet as pq
-    t = pq.read_table(scores_p).to_pydict()
-    covered = sorted(d for d, c in zip(t["difficulty_camera"], t["sensor_covered"]) if c and d is not None and d >= 0)
-    by_id = {cid: (d, c, cf, cm, g) for cid, d, c, cf, cm, g in
-             zip(t["clip_id"], t["difficulty_camera"], t["sensor_covered"], t["conflict"], t["camera"], t["gold"])}
     m = json.loads(CLIPS_MANIFEST.read_text())
     blocked = withdrawn_clip_ids(str(NFS))
     library = m.get("clips", [])
     m["clips"] = [clip for clip in library if clip["id"] not in blocked]
     if len(m["clips"]) < len(library):
         log(f"clip library: took out {len(library) - len(m['clips'])} clip(s) that were withdrawn upstream")
+        write_manifest(m)
+    if not scores_p.exists():
+        log("user_data/wall_scores.parquet missing — clips not annotated")
+        return
+    import pyarrow.parquet as pq
+    t = pq.read_table(scores_p).to_pydict()
+    covered = sorted(d for d, c in zip(t["difficulty_camera"], t["sensor_covered"]) if c and d is not None and d >= 0)
+    by_id = {cid: (d, c, cf, cm, g) for cid, d, c, cf, cm, g in
+             zip(t["clip_id"], t["difficulty_camera"], t["sensor_covered"], t["conflict"], t["camera"], t["gold"])}
     n_scored = 0
     for clip in m.get("clips", []):
         clip.pop("score", None)          # June composite, refuted (OOD AUC 0.450)
@@ -317,9 +328,7 @@ def annotate_clips() -> None:
     m.pop("total_clips", None)           # stale June constants; js/data.js holds the totals
     m.pop("total_scored", None)
     m["annotated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-    tmp = CLIPS_MANIFEST.with_suffix(".tmp")
-    tmp.write_text(json.dumps(m))
-    tmp.replace(CLIPS_MANIFEST)
+    write_manifest(m)
     log(f"clip library: {n_scored:,} of {len(m.get('clips', [])):,} clips annotated with Gold difficulty")
 
 

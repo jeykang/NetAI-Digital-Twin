@@ -2,6 +2,7 @@
 import errno
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -189,7 +190,7 @@ def upload(tmp_path):
 # The upload reads zips only, and after an extraction there are none. It has to say what it
 # did not send, and must not end with exit code 0
 def test_upload_reports_what_is_not_in_a_zip(tmp_path, upload):
-    source = tmp_path / "data"
+    source = tmp_path / "somebody's data"
     sensors = {"egomotion": "labels/egomotion/egomotion", "lidar": "lidar/lidar_top_360fov/lidar_top_360fov"}
     for table, start in sensors.items():
         for chunk in ("0001", "0002"):
@@ -220,7 +221,8 @@ def test_upload_reports_what_is_not_in_a_zip(tmp_path, upload):
                f"{options}: exit code {code}: {output}")
 
     # the command from the message sends them, under the same keys
-    path = output.split("--path '")[1].split("'")[0]
+    advice = next(line for line in output.splitlines() if "--path " in line)
+    path = shlex.split(advice[advice.index("--path "):])[1]
     code, keys, output = upload("--path", path, "--table", "lidar")
     expect(code == 0 and keys == [k for k in everything if "/lidar/" in k], f"exit code {code}: {output}")
 
@@ -228,21 +230,14 @@ def test_upload_reports_what_is_not_in_a_zip(tmp_path, upload):
     expect(code == 1 and not keys and "nothing to upload" in output, f"exit code {code}: {output}")
 
 
-# full_ingest.py is documented as "python nvidia_ingestion/full_ingest.py". It then imports
-# fuse_mount without the package, so that module has to work with and without it
-def test_programs_that_import_fuse_mount_start_by_path_and_as_module(tmp_path):
-    (tmp_path / "stubs/pyspark").mkdir(parents=True)
-    (tmp_path / "stubs/pyspark/__init__.py").write_text("")
-    (tmp_path / "stubs/pyspark/sql.py").write_text("class SparkSession:\n    pass\n")
+# Started as a file, only its own folder is on the import path, not the package. (The programs
+# that import it are in test_bronze_sources.py.)
+def test_the_mount_tool_starts_by_path_and_as_module(tmp_path):
     package = LAKEHOUSE / "nvidia_ingestion"
-    environment = {**os.environ, "PYTHONPATH": str(tmp_path / "stubs")}
-    for command, folders in (([str(package / "full_ingest.py"), "--help"], (tmp_path, LAKEHOUSE, package)),
-                             ([str(package / "fuse_mount.py"), "status"], (tmp_path, LAKEHOUSE, package)),
-                             (["-m", "nvidia_ingestion.full_ingest", "--help"], (LAKEHOUSE,)),
+    for command, folders in (([str(package / "fuse_mount.py"), "status"], (tmp_path, LAKEHOUSE, package)),
                              (["-m", "nvidia_ingestion.fuse_mount", "status"], (LAKEHOUSE,))):
         for folder in folders:
-            run = subprocess.run([sys.executable, *command], cwd=folder, env=environment,
-                                 capture_output=True, text=True)
+            run = subprocess.run([sys.executable, *command], cwd=folder, capture_output=True, text=True)
             expect(run.returncode == 0, f"{command} from {folder}: {run.stderr[-300:]}")
 
 

@@ -11,6 +11,8 @@ Two modes are supported, controlled by ``NvidiaConfig.silver_mode``:
     zip.  After this step the files on disk *are* the Silver data — no
     Iceberg views or tables are needed, and downstream Bronze registration
     via ``add_files()`` will pick up the enriched columns automatically.
+    Files of withdrawn clips are not unpacked, and a zip with files of clips
+    that only the audit's list names is kept, as in ``extract_zips.sh``.
 
 **view** (default)
     Creates zero-copy SQL views over Bronze tables.  No data is duplicated;
@@ -37,6 +39,7 @@ from .benchmark import BenchmarkTracker
 from .build_gold import named_columns, stores_clip_id
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
 from .trino_views import warn_of_misnamed_views
+from .withdrawn import tracked_withdrawn, withdrawn_clip_ids
 
 log = logging.getLogger("nvidia.silver")
 
@@ -108,6 +111,8 @@ class InplaceSilverTransformer:
                  tracker: Optional[BenchmarkTracker] = None):
         self.src = source_path
         self.tracker = tracker
+        self.withdrawn = withdrawn_clip_ids(source_path)
+        self.in_doubt = self.withdrawn - set(tracked_withdrawn())
 
     # -- helpers ------------------------------------------------------------
 
@@ -115,6 +120,7 @@ class InplaceSilverTransformer:
                     sensor_name: Optional[str], suffixes: tuple[str, ...]) -> Dict[str, int]:
         """Publish a complete chunk before releasing its archive."""
         counts = dict.fromkeys(suffixes, 0)
+        left_out = set()
         with tempfile.TemporaryDirectory(prefix=".silver-", dir=target.parent) as tmp:
             staged = Path(tmp) / "chunk"
             staged.mkdir()
@@ -132,6 +138,9 @@ class InplaceSilverTransformer:
                     if name.is_absolute() or ".." in name.parts:
                         raise ValueError(f"Invalid chunk member: {member.filename!r}")
                     if member.is_dir():
+                        continue
+                    if _clip_id_from_filename(name.name) in self.withdrawn:
+                        left_out.add(_clip_id_from_filename(name.name))
                         continue
                     dest = staged / name
                     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -170,6 +179,11 @@ class InplaceSilverTransformer:
                         child.mkdir(exist_ok=True)
                     for name in files:
                         (Path(parent) / name).replace(destination / name)
+        if left_out:
+            print(f"  {archive.name}: left out the files of {len(left_out)} withdrawn clips")
+        if left_out & self.in_doubt and os.environ.get("EXTRACT_TRUST_AUDIT") != "1":
+            print(f"  [KEPT] {archive}: only the audit's list names some of these clips")
+            return counts
         try:
             current = archive.stat()
         except FileNotFoundError:

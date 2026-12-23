@@ -22,6 +22,7 @@ Tables produced:
 import glob
 import io
 import os
+import sys
 import tempfile
 from itertools import islice
 import zipfile
@@ -155,6 +156,12 @@ class NvidiaBronzeIngester:
             paths = paths[: self._limit_chunks]
         return paths
 
+    def _chunks_without_zip(self, subdir: str, suffix_filter: str) -> List[str]:
+        """The unpacked chunk directories under <src>/<subdir> whose zip is gone."""
+        chunks = glob.glob(os.path.join(self.src, subdir, "*", ""))
+        return [d for d in map(os.path.dirname, chunks) if not os.path.exists(f"{d}.zip")
+                and any(glob.iglob(os.path.join(glob.escape(d), f"*{suffix_filter}")))]
+
     def _parquet_paths(self, subdir: str) -> List[str]:
         """Return sorted list of parquet file paths under <src>/<subdir>."""
         pattern = os.path.join(self.src, subdir, "*.parquet")
@@ -211,6 +218,9 @@ class NvidiaBronzeIngester:
         The batches are collected on a branch of the table and published in one
         step after the last one (see StagedLoad), so a run that fails part-way
         leaves the table as it was instead of holding only the first batches.
+
+        The table then has the clips of the zips and no others. Beside chunks that are
+        unpacked and have no zip any more, it is left as it is, and the result is -1.
         """
         import gc
         import shutil
@@ -219,6 +229,12 @@ class NvidiaBronzeIngester:
         if not zips:
             print(f"  [SKIP] no zips in {subdir}")
             return 0
+        unpacked = self._chunks_without_zip(subdir, suffix_filter)
+        if unpacked and not self._limit_chunks:     # with a limit, a part is what was asked for
+            print(f"  [ERROR] {table}: {len(unpacked)} chunks in {subdir} are unpacked and have no zip, and this "
+                  f"load reads only the {len(zips)} zips. The table was left as it is. To load all chunks, unpack "
+                  "the others too (extract_zips.sh) and run python -m nvidia_ingestion.register_bronze nfs.")
+            return -1
 
         if self.tracker:
             self.tracker.begin("bronze", table)
@@ -504,3 +520,5 @@ if __name__ == "__main__":
     for table, count in results.items():
         status = "✓" if count >= 0 else "✗"
         print(f"  {status} {table}: {count} rows")
+    if min(results.values()) < 0:
+        sys.exit(1)

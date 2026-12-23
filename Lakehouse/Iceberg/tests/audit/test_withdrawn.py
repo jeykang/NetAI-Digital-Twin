@@ -86,9 +86,10 @@ def test_command_line_prints_every_withdrawn_id(tmp_path):
     def ids(*args):
         run = subprocess.run([sys.executable, str(LAKEHOUSE / "nvidia_ingestion/withdrawn.py"), *map(str, args)],
                              cwd=tmp_path, capture_output=True, text=True)
-        return run.returncode, sorted(run.stdout.split())
+        return run.returncode, sorted(run.stdout.splitlines())
 
-    everything = sorted([*tracked_withdrawn(), ORPHAN])
+    # marked, because the extraction scripts must not delete a zip on the word of a local list
+    everything = sorted([*tracked_withdrawn(), f"{ORPHAN}\tlocal"])
     expect(ids() == (0, sorted(tracked_withdrawn())), "without a dataset: not the tracked list")
     # the lists belong to the dataset, also when only one part of it is extracted
     for start in (root, root / "lidar/lidar_top_360fov", "data/lidar", tmp_path / "link"):
@@ -152,17 +153,31 @@ def test_audit_finds_files_of_clips_outside_the_index(tmp_path, capsys):
     expect(report["archives"] == {"labels/obstacle.offline/obstacle.offline.chunk_0001.zip": 1},
            f"{report['archives']}")
 
+    # half of this copy is flagged: that looks like a wrong index, so nothing is applied. No
+    # list either: every program would skip the clips on it
+    for options in ([], ["--apply", "delete"]):
+        expect(tool.main(["--root", str(tmp_path), *options]) == 2, f"audit {options} went on")
+        expect(not (tmp_path / ".withdrawn").exists(), f"audit {options} wrote the list")
+        expect("pass --force" in capsys.readouterr().err, "the message does not say how to go on")
+    expect(len(list(cam.iterdir())) == 8, "files were deleted despite the refusal")
+
+    expect(tool.main(["--root", str(tmp_path), "--no-list"]) == 0, "a mere report was refused")
+    expect(not (tmp_path / ".withdrawn").exists(), "--no-list wrote the list")
+
     # default: report and list only
-    expect(tool.main(["--root", str(tmp_path)]) == 0, "audit failed")
+    expect(tool.main(["--root", str(tmp_path), "--max-fraction", "0.5"]) == 0, "audit failed")
     with open(tmp_path / ".withdrawn" / "not_in_index.csv", newline="") as handle:
         listed = {row["clip_id"]: row["reason"] for row in csv.DictReader(handle)}
     expect(listed == {WITHDRAWN: tool.WITHDRAWN, ORPHAN: tool.NOT_INDEXED}, f"list: {listed}")
     expect(len(list(cam.iterdir())) == 8 and len(list(lidar.iterdir())) == 2, "audit changed files")
     expect("Nothing was changed" in capsys.readouterr().out, "the report does not say so")
 
-    # half of this copy is flagged: that looks like a wrong index, so nothing is applied
-    expect(tool.main(["--root", str(tmp_path), "--apply", "delete"]) == 2, "applied anyway")
-    expect(len(list(cam.iterdir())) == 8, "files were deleted despite the refusal")
+    # a refusal leaves the list of an earlier audit as it was
+    earlier = (tmp_path / ".withdrawn/not_in_index.csv").read_bytes()
+    (cam / f"{UNTAGGED}.{CAMERA}.mp4").write_bytes(b"x")
+    expect(tool.main(["--root", str(tmp_path)]) == 2, "audit went on")
+    expect((tmp_path / ".withdrawn/not_in_index.csv").read_bytes() == earlier, "the list was changed")
+    (cam / f"{UNTAGGED}.{CAMERA}.mp4").unlink()
 
     expect(tool.main(["--root", str(tmp_path), "--apply", "quarantine", "--force"]) == 0, "failed")
     left = sorted(p.name.split(".")[0] for p in cam.glob("*.mp4"))
@@ -206,12 +221,51 @@ def test_audit_checks_the_index_for_clips_on_the_tracked_list(tmp_path, capsys):
     expect("older than the tagged releases" in capsys.readouterr().out, "the old index is not named")
 
 
+# With an index from before the last download, all clips of a new chunk looked withdrawn. In
+# a copy of some size they are few, and the list was written.
+def test_audit_does_not_flag_a_chunk_that_the_index_does_not_know(tmp_path, capsys):
+    from nvidia_ingestion import audit_local_copy as tool
+
+    cam, lidar = _dataset(tmp_path)
+    new = [f"{n:08d}-0000-4000-8000-{n:012d}" for n in range(3)]
+    fresh = lidar.with_name("lidar_top_360fov.chunk_0900.zip")
+    with zipfile.ZipFile(fresh, "w") as archive:
+        for clip in new:
+            archive.writestr(f"{clip}.lidar_top_360fov.parquet", b"z")
+
+    def run(*options):
+        capsys.readouterr()
+        return tool.main(["--root", str(tmp_path), "--max-fraction", "1", *options]), capsys.readouterr().err
+
+    for options in ([], ["--apply", "delete"]):
+        code, message = run(*options)
+        expect(code == 2 and "1 chunk(s) on disk (chunk_0900)" in message, f"audit {options}: {code}, {message}")
+        expect(not (tmp_path / ".withdrawn").exists() and len(list(cam.iterdir())) == 8, "it changed something")
+    # the clips of a chunk are the same for every sensor, and few of them have labels: an
+    # archive with no other clips than unknown ones is no reason to doubt the index
+    with zipfile.ZipFile(tmp_path / "labels/obstacle.offline/obstacle.offline.chunk_0900.zip", "w") as archive:
+        archive.writestr(f"{KEPT}.obstacle.offline.parquet", b"z")
+    code, message = run()
+    expect(code == 0, f"the index knows a clip of the chunk, and the audit refuses: {message}")
+    (tmp_path / "labels/obstacle.offline/obstacle.offline.chunk_0900.zip").unlink()
+    # the tracked list knows clips of many chunks, and says nothing about the index
+    with zipfile.ZipFile(fresh, "a") as archive:
+        archive.writestr(f"{UNTAGGED}.lidar_top_360fov.parquet", b"z")
+    expect(run()[0] == 2 and run("--force")[0] == 0, "a clip on the tracked list hides the others, or no --force")
+    # nor is a single file outside the chunks a reason
+    fresh.unlink()
+    (lidar.parent / f"{ORPHAN}.lidar_top_360fov.parquet").write_bytes(b"z")
+    code, message = run()
+    expect(code == 0, f"one stray file, and the audit refuses: {message}")
+
+
 def _audit(root, capsys, *options):
-    """Run the audit: exit code, clips on the list afterwards, what it wrote to stderr."""
+    """Run the audit, where half of the few clips may be flagged: exit code, clips on the list
+    afterwards, what it wrote to stderr."""
     from nvidia_ingestion import audit_local_copy as tool
 
     capsys.readouterr()
-    code = tool.main(["--root", str(root), *options])
+    code = tool.main(["--root", str(root), "--max-fraction", "1", *options])
     with open(root / ".withdrawn" / "not_in_index.csv", newline="") as handle:
         return code, {row["clip_id"] for row in csv.DictReader(handle)}, capsys.readouterr().err
 
@@ -237,7 +291,7 @@ def test_incomplete_audit_does_not_forget_flagged_clips(tmp_path, capsys, monkey
         return scandir(path)
 
     monkeypatch.setattr(os, "scandir", denied)
-    code, listed, message = _audit(tmp_path, capsys, "--apply", "quarantine", "--force")
+    code, listed, message = _audit(tmp_path, capsys, "--apply", "quarantine")
     expect(listed == {WITHDRAWN, ORPHAN, only_lidar}, f"list after the incomplete audit: {listed}")
     expect(code == 1 and f"lidar/lidar_top_360fov/{lidar.name}: Permission denied" in message,
            f"exit code {code}, message: {message}")
@@ -296,7 +350,7 @@ def test_conflict_runner_skips_listed_clips(tmp_path):
     from nvidia_ingestion import audit_local_copy as tool
 
     _dataset(tmp_path)
-    tool.main(["--root", str(tmp_path)])
+    tool.main(["--root", str(tmp_path), "--force"])
     run = subprocess.run(
         [sys.executable, str(LAKEHOUSE / "planning" / "conflict_runner.py")],
         env={**os.environ, "NFS_ROOT": str(tmp_path)}, capture_output=True, text=True,
@@ -397,7 +451,8 @@ def test_slice_planning_leaves_out_removed_clips(tmp_path):
     expect(manifest["clips_by_chunk"]["0007"] == manifest["clips"] and "left out 2 clip(s)" in out, out)
 
 
-def test_the_demo_wall_forgets_clips_withdrawn_after_their_extraction(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("scores", [True, False], ids=["scores", "no-scores"])
+def test_the_demo_wall_forgets_clips_withdrawn_after_their_extraction(tmp_path, monkeypatch, capsys, scores):
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")
     monkeypatch.syspath_prepend(str(LAKEHOUSE / "demo_wall"))
@@ -407,13 +462,14 @@ def test_the_demo_wall_forgets_clips_withdrawn_after_their_extraction(tmp_path, 
     library.write_text(json.dumps({"clips": [{"id": c} for c in (KEPT, WITHDRAWN, ORPHAN)]}))
     (tmp_path / "dataset/.withdrawn").mkdir(parents=True)
     (tmp_path / "dataset/.withdrawn/not_in_index.csv").write_text(f"clip_id\n{ORPHAN}\n")
-    pq.write_table(pa.table({"clip_id": [KEPT], "difficulty_camera": [0.5], "sensor_covered": [True],
-                             "conflict": [0.4], "camera": [0.3], "gold": [True]}),
-                   tmp_path / "wall_scores.parquet")
+    if scores:
+        pq.write_table(pa.table({"clip_id": [KEPT], "difficulty_camera": [0.5], "sensor_covered": [True],
+                                 "conflict": [0.4], "camera": [0.3], "gold": [True]}),
+                       tmp_path / "wall_scores.parquet")
     monkeypatch.setattr(build_media, "CLIPS_MANIFEST", library)
     monkeypatch.setattr(build_media, "USER_DATA", tmp_path)
     monkeypatch.setattr(build_media, "NFS", tmp_path / "dataset")
     build_media.annotate_clips()
     clips = json.loads(library.read_text())["clips"]
-    expect([(c["id"], c["difficulty"]) for c in clips] == [(KEPT, 0.5)], f"{clips}")
+    expect([(c["id"], c.get("difficulty")) for c in clips] == [(KEPT, 0.5 if scores else None)], f"{clips}")
     expect("took out 2 clip(s)" in capsys.readouterr().out, "the run does not say what it left out")

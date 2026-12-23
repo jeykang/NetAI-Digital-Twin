@@ -37,14 +37,17 @@ The Nvidia PhysicalAI AV dataset is one of the largest publicly available multi-
 > `python -m nvidia_ingestion.audit_local_copy` reports their files and can move
 > them to a quarantine directory. If it cannot read every directory and archive, it
 > names them, keeps the clips that an earlier audit listed, and exits with code 1.
+> If more than 10% of the clips on disk would be listed, or the index knows no clip of a
+> whole chunk, the index is probably the wrong one or older than the files: the audit then
+> writes no list and changes nothing, unless you pass `--force`.
 
 Each "clip" is a multi-sensor recording identified by a UUID (e.g., `25cd4769-5dcf-4b53-a351-bf2c5deb6124`). Earlier docs stated 20-second clips, but a direct probe of 32,651 clips' egomotion data (2026-05-04) shows the actual per-clip relative-time span is **~140 seconds** (egomotion `max_ts` p50 = 139,257,000 µs, p99 = 140,192,000 µs). Whether the camera mp4s span the same range or only ~20s of it is not yet confirmed; treat the 140s figure as the egomotion timestamp span and verify against video duration before using.
 
 Each "chunk" is a batch of ~100 clips, packaged as a zip archive per sensor type.
 
-`extract_zips.sh` unpacks the archives in place and deletes each one when its directory is complete; `extract_remaining.sh` does the same through a local staging directory. Two things are left out:
+`extract_zips.sh` unpacks the archives in place and deletes each one when its directory is complete; `extract_remaining.sh` does the same through a local staging directory, but keeps the zip of a chunk that was already complete when it started. Two runs, of either script, cannot work in the same sensor directory at the same time: the second one stops with an error. For this they lock an empty file `.extraction.lock` beside the archives, which stays there. Two things are left out:
 
-- **Files of withdrawn clips**, that is of every clip in `withdrawn_clips.csv` and in the lists under `<dataset>/.withdrawn/` that the audit writes. They are not unpacked, and **they are gone once the zip is deleted**: copy the archive elsewhere first if you still need them. The audit lists every clip that is missing in the local `clip_index.parquet`, so after replacing that file run the audit again *before* extracting. Files of such clips that are already in a chunk directory stay until `audit_local_copy --apply` removes them.
+- **Files of withdrawn clips**, that is of every clip in `withdrawn_clips.csv` and in the lists under `<dataset>/.withdrawn/` that the audit writes. They are not unpacked. Those of clips in `withdrawn_clips.csv` **are gone once the zip is deleted**: copy the archive elsewhere first if you still need them. A zip with files of clips that only the audit lists is kept, because the audit lists every clip that is missing in the local `clip_index.parquet`, and an index older than the archives lacks good clips. Once you are sure of the index, run the audit again and then `extract_zips.sh` with `EXTRACT_TRUST_AUDIT=1`, which deletes these zips too. Files of withdrawn clips that are already in a chunk directory stay until `audit_local_copy --apply` removes them.
 - **Label archives** (`labels/obstacle.offline/*.zip`) stay zipped, because the traffic-conflict score, the behavioral score and the evaluation open the zip. Where they have been unpacked, these programs do not find the labels: zip each chunk directory again (the files at the top level of the archive), or download the archives again (section 4).
 
 ---

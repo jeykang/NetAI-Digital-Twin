@@ -13,7 +13,8 @@ under the dataset root but
 reports how many files and bytes each sensor directory holds for those clips, and
 writes their ids to <root>/.withdrawn/not_in_index.csv. The runners that read files
 directly skip the clips on that list (see withdrawn.py), and the extraction scripts do
-not unpack their files. No data file is touched unless --apply is given.
+not unpack their files; they keep an archive with files of clips that are on this list
+and not on the tracked one. No data file is touched unless --apply is given.
 
     python -m nvidia_ingestion.audit_local_copy                      # report and list
     python -m nvidia_ingestion.audit_local_copy --apply quarantine   # move the files aside
@@ -27,6 +28,12 @@ after --apply run the Bronze stage again, then Silver.
 An audit that could not read every directory and archive says which ones and exits with
 code 1. It then adds what it found to the list, and the clips that an earlier audit put
 there stay.
+
+The index can also be the one that is wrong, or older than the files. That is likely when
+more than --max-fraction of the clips on disk would be flagged, or when the index knows
+no clip of a whole chunk (in the archives and directories of all sensors). The audit then
+changes nothing, does not write the list either, and exits with code 2, unless --force is
+given.
 
 Needs pyarrow (to read the index); no Spark.
 """
@@ -48,6 +55,7 @@ QUARANTINE_DIR = ".quarantine"
 LIST_NAME = "not_in_index.csv"
 LIST_COLUMNS = ("clip_id", "reason", "files", "bytes", "archive_members", "tracked")
 CLIP_FILE = re.compile(r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.")
+CHUNK = re.compile(r"chunk_\d+")           # the same clips in every sensor's archives
 METADATA_FILES = ("data_collection.parquet", "feature_presence.parquet", "sensor_presence.parquet")
 
 WITHDRAWN = "withdrawn_upstream"           # tracked list, with the release that announced it
@@ -153,6 +161,7 @@ def audit(root: str) -> Dict[str, object]:
     flagged: Dict[str, Dict[str, object]] = {}
     loose: List[Tuple[str, str]] = []          # (relative path, clip_id) to move or delete
     archives: Dict[str, int] = defaultdict(int)  # archive -> flagged members
+    chunks: Dict[str, bool] = {}               # chunk -> does the index know any of its clips?
     unchecked: List[str] = []                  # what could not be read
 
     for rel, clip_id, archive in walk_clip_files(root, unchecked):
@@ -163,6 +172,9 @@ def audit(root: str) -> Dict[str, object]:
         # The index of this copy is checked for every clip, also for those on the tracked
         # list: that list only covers what somebody has already found.
         listed = withdrawn.get(clip_id)
+        chunk = CHUNK.search(archive or os.path.dirname(rel))
+        if chunk and listed is None:           # a clip on the tracked list says nothing about the index
+            chunks[chunk.group()] = chunks.get(chunk.group(), False) or clip_id in in_index
         if listed is not None and (listed.get("release") or "").strip():
             reason = WITHDRAWN
         elif clip_id not in in_index:
@@ -206,6 +218,7 @@ def audit(root: str) -> Dict[str, object]:
         "flagged": flagged,
         "loose_files": loose,
         "archives": dict(archives),
+        "unknown_chunks": sorted(chunk for chunk, known in chunks.items() if not known),
         "unchecked": unchecked,
         "earlier": earlier,
         "invalid_on_disk": len(kept & index["invalid"]),  # type: ignore[operator]
@@ -320,10 +333,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--apply", choices=["quarantine", "delete"],
                         help="move the flagged files to <root>/.quarantine, or delete them")
     parser.add_argument("--max-fraction", type=float, default=0.10,
-                        help="refuse --apply when more than this share of the clips on disk is "
-                             "flagged, which points at a wrong index rather than at removals "
-                             "(default: %(default)s)")
-    parser.add_argument("--force", action="store_true", help="apply even above --max-fraction")
+                        help="change nothing and write no list when more than this share of the "
+                             "clips on disk is flagged, which points at a wrong index rather than "
+                             "at removals (default: %(default)s)")
+    parser.add_argument("--force", action="store_true",
+                        help="go on even above --max-fraction, or when the index knows no clip of "
+                             "a whole chunk")
     parser.add_argument("--no-list", action="store_true",
                         help="do not write <root>/.withdrawn/not_in_index.csv")
     parser.add_argument("--json", help="also write the report to this file")
@@ -335,8 +350,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     loose: List[Tuple[str, str]] = report["loose_files"]  # type: ignore[assignment]
     unchecked: List[str] = report["unchecked"]  # type: ignore[assignment]
     earlier: Dict[str, Dict[str, str]] = report["earlier"]  # type: ignore[assignment]
+    unknown: List[str] = report["unknown_chunks"]  # type: ignore[assignment]
 
-    if not args.no_list:
+    share = len(flagged) / max(int(report["clips_on_disk"]), 1)  # type: ignore[call-overload]
+    doubts = []
+    if share > args.max_fraction:
+        doubts.append(f"{share:.1%} of the clips on disk are flagged, more than --max-fraction "
+                      f"{args.max_fraction:.0%}")
+    if unknown:
+        doubts.append(f"the index knows no clip of {len(unknown):,} chunk(s) on disk "
+                      f"({', '.join(unknown[:3])}{', ...' if len(unknown) > 3 else ''}), so it is probably "
+                      "older than they are")
+    refused = bool(doubts) and not args.force and bool(args.apply or not args.no_list)
+    if not args.no_list and not refused:
         path = write_list(args.root, flagged, earlier)
         print(f"\nWrote {len(flagged) + len(earlier):,} clip id(s) to {path}")
     if args.json:
@@ -352,22 +378,18 @@ def main(argv: Optional[List[str]] = None) -> int:
               "list. Mount or repair these places (or remove a directory that is empty on purpose) and run "
               "the audit again.", file=sys.stderr)
 
-    share = len(flagged) / max(int(report["clips_on_disk"]), 1)  # type: ignore[call-overload]
+    if refused:
+        print(f"\nRefusing to {args.apply or 'write the list'}: {'; '.join(doubts)}. No file was changed, and "
+              f"{os.path.join(args.root, LOCAL_DIR, LIST_NAME)} is as it was: programs skip the clips on that list, "
+              f"and the extraction scripts do not unpack them. Check that {report['index_path']} is the index of "
+              "the release that this copy was downloaded from, or pass --force.", file=sys.stderr)
+        return 2
     if not args.apply:
-        if share > args.max_fraction:
-            print(f"\n[WARN] {share:.1%} of the clips on disk are flagged. Check that {report['index_path']} "
-                  "is the index of this copy: programs skip the clips on the list, and the extraction scripts "
-                  "delete their files together with the zip.", file=sys.stderr)
         if loose:
             print(f"\nNothing was changed. {len(loose):,} file(s) can be moved aside with "
                   "--apply quarantine or removed with --apply delete.")
         return 1 if unchecked else 0
 
-    if share > args.max_fraction and not args.force:
-        print(f"\nRefusing to {args.apply}: {share:.1%} of the clips on disk are flagged, more than "
-              f"--max-fraction {args.max_fraction:.0%}. Check that {report['index_path']} is the "
-              "index of this copy, or pass --force.", file=sys.stderr)
-        return 2
     done, failed = apply_changes(args.root, loose, args.apply)
     verb = "deleted" if args.apply == "delete" else f"moved to {os.path.join(args.root, QUARANTINE_DIR)}"
     print(f"\n{done:,} file(s) {verb}; {failed:,} failed.")

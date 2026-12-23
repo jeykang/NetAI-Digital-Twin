@@ -27,7 +27,10 @@ runners that read files directly (planning, BEVFusion, sky brightness, camera
 perception, the evaluation adapter) never see the catalog, so they call
 :func:`drop_withdrawn` or :func:`withdrawn_clip_ids` instead. The extraction scripts
 (extract_zips.sh, extract_remaining.sh) do not unpack the files of these clips; they
-get the ids, one per line, from the command line::
+get the ids from the command line, one per line. A tab and ``local`` follow the id of a
+clip that only the lists under ``.withdrawn`` name: the scripts keep a zip that holds
+files of such a clip, because a local list can be wrong (an audit with an index older
+than the archives puts good clips on it)::
 
     python3 nvidia_ingestion/withdrawn.py [DATASET_ROOT]
 
@@ -102,7 +105,8 @@ def drop_withdrawn(clip_ids: Iterable[str], root: Optional[str] = None, label: s
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Print the ids of the clips that must not be read, one per line.")
+        description="Print the ids of the clips that must not be read, one per line, with a tab "
+                    "and 'local' behind those that are not on the tracked list.")
     parser.add_argument("root", nargs="?",
                         help="dataset root, or a directory below it: the lists in the dataset's "
                              ".withdrawn directory are read as well as the tracked list")
@@ -117,7 +121,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             for directory in (path, *path.parents):
                 local |= local_withdrawn(str(directory))
     for clip_id in sorted(tracked | local):
-        print(clip_id)
+        print(clip_id if clip_id in tracked else f"{clip_id}\tlocal")
     print(f"[withdrawn] {len(tracked | local):,} clip(s): {len(tracked):,} on the tracked list, "
           f"{len(local - tracked):,} more on the lists of the local copy", file=sys.stderr)
     return 0

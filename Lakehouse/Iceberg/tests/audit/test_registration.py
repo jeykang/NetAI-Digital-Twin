@@ -111,6 +111,36 @@ def test_camera_enrichment_recovers_partial_output_without_following_links(tmp_p
     ].to_pylist() == ["a"]
 
 
+# extract_zips.sh leaves the files of withdrawn clips in the zip, and keeps a zip with clips that only
+# the audit's list names. This step then unpacked them all and deleted it
+def test_enrichment_does_not_bring_withdrawn_clips_back(tmp_path, monkeypatch):
+    pytest.importorskip("pyspark")
+    from nvidia_ingestion.transform_silver import InplaceSilverTransformer
+
+    tracked = "a87729de-9b43-4e2c-834c-4695ae82c8e4"       # on withdrawn_clips.csv
+    lidar = tmp_path / "lidar/lidar_top_360fov"
+    lidar.mkdir(parents=True)
+    (tmp_path / ".withdrawn").mkdir()
+    (tmp_path / ".withdrawn/not_in_index.csv").write_text(f"clip_id,reason\nunsure,x\n{tracked},x\n")
+    data = io.BytesIO()
+    pq.write_table(pa.table({"sample": [17]}), data)
+    for chunk, clips in {"chunk_0": ["a", tracked], "chunk_1": ["b", "unsure", tracked]}.items():
+        with zipfile.ZipFile(lidar / f"{chunk}.zip", "w") as source:
+            for clip in clips:
+                source.writestr(f"{clip}.lidar_top_360fov.parquet", data.getvalue())
+
+    def clips_and_zips():
+        return (sorted(p.name.split(".")[0] for p in lidar.rglob("*.parquet")),
+                sorted(p.name for p in lidar.glob("*.zip")))
+
+    for _ in range(2):          # the zip that was kept is there again the next time
+        InplaceSilverTransformer(str(tmp_path)).transform_all()
+        expect(clips_and_zips() == (["a", "b"], ["chunk_1.zip"]), f"clips on disk, zips: {clips_and_zips()}")
+    monkeypatch.setenv("EXTRACT_TRUST_AUDIT", "1")
+    InplaceSilverTransformer(str(tmp_path)).transform_all()
+    expect(clips_and_zips() == (["a", "b"], []), f"the list was confirmed: {clips_and_zips()}")
+
+
 @pytest.mark.parametrize(
     "mode", ["camera-history", "interrupted-camera-history", "full-ingest-current"]
 )
@@ -326,6 +356,36 @@ def test_failed_materialized_load_never_publishes_a_partial_table(materializing,
            and branches() == {"main"},
            f"the repaired load must appear in one step: readers saw {seen} rows while it ran, "
            f"then {spark.table(target).count()} rows of {clips()} on branches {branches()}")
+
+
+# The load replaces the table by what the zips hold. After an extraction that kept one zip, or was
+# interrupted, the table went on with the clips of the zips that were left
+def test_materialized_load_beside_unpacked_chunks_keeps_the_table(materializing, iceberg, tmp_path, capsys):
+    from nvidia_ingestion.ingest_bronze import NvidiaBronzeIngester
+
+    spark, target, load, _, clips, _ = materializing
+    for index, clip in enumerate(("clip-a", "clip-b", "clip-c")):
+        egomotion_archive(tmp_path, index, [clip])
+    load()
+    zips = sorted((tmp_path / "labels/egomotion").glob("*.zip"))
+    for path in zips[:2]:
+        with zipfile.ZipFile(path) as archive:
+            archive.extractall(path.with_suffix(""))
+    capsys.readouterr()
+    expect(load() == 6, "a chunk whose zip is still there counts as missing")
+
+    zips[0].unlink()
+    said = []
+    for _ in range(2):
+        rows = load()
+        said.append(capsys.readouterr().out)
+        expect(rows == -1 and "1 chunks in labels/egomotion are unpacked" in said[-1], f"{rows}, {said[-1]}")
+        expect(clips() == ["clip-a", "clip-b", "clip-c"], f"the table went on with {clips()}")
+    # a part of the dataset on purpose
+    cfg = iceberg[1]
+    cfg.nvidia.max_zip_chunks = 1
+    expect(NvidiaBronzeIngester(spark, cfg)._ingest_zipped_parquets("egomotion", "labels/egomotion") == 2
+           and clips() == ["clip-b"], f"one chunk was asked for: {clips()}")
 
 
 def test_materialized_reload_replaces_a_changed_layout_without_partial_rows(materializing, tmp_path):

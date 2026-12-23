@@ -34,6 +34,7 @@ import argparse
 import glob
 import io
 import os
+import shlex
 import sys
 import zipfile
 from typing import Dict, List, Optional, Tuple
@@ -295,8 +296,8 @@ def _upload_zipped_sensor(
     if not zips or (unpacked and not max_chunks):
         note = f"{table_name}: {len(zips)} zips and {len(unpacked)} chunks without a zip in {full_dir}"
         if unpacked:
-            note += (f". Upload the unpacked chunks with "
-                     f"--path '{os.path.join(full_dir, '*', '*' + suffix_filter)}' --table {table_name}")
+            pattern = shlex.quote(os.path.join(full_dir, "*", "*" + suffix_filter))
+            note += f". Upload the unpacked chunks with --path {pattern} --table {table_name}"
         print(f"[NOT UPLOADED] {note}")
         if skipped is not None:
             skipped.append(note)

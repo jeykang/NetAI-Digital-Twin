@@ -10,7 +10,8 @@ that has a HUGS twin, puts side by side:
   NuRec     AlpaSim over our NuRec twin (NVIDIA's map layers borrowed), recorded routes
   HUGS      HUGSIM over our LiDAR-seeded HUGS twin, recorded traffic in its own appearance
             (scenario rec_02), 100-degree pinhole front view, one row per seed
-Each cell: failures / rollouts and the distance driven when the episode ended (median, range).
+Each cell: failures / rollouts with a verdict and the distance driven when the episode ended
+(median, range).
 "failed" is AlpaSim's offroad_or_collision and HUGSIM's collision (rollouts.py); a barrier is
 off-road in one and a collision in the other, so compare whether and where a policy fails, not
 the class name. Agreement = the majority verdict matches the reference's.
@@ -26,11 +27,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 def cell(g: pd.DataFrame) -> dict:
     if g.empty:
         return {"n": 0, "fail": None, "txt": "—"}
-    d = g["dist_m"].astype(float)
-    k = int(g["failed"].sum())
-    rng = f"{d.min():.1f}–{d.max():.1f}" if len(d) > 1 and d.max() - d.min() >= 0.05 else f"{d.median():.1f}"
-    return {"n": len(g), "fail": k / len(g) > 0.5, "k": k, "med": float(d.median()),
-            "txt": f"{k}/{len(g)} failed, {rng} m"}
+    d = g["dist_m"].astype(float).dropna()
+    verdicts = g["failed"].dropna()             # null: the simulator recorded no metrics
+    k, n = int(verdicts.sum()), len(verdicts)
+    txt = f"{k}/{n} failed" + (f" ({len(g) - n} without a verdict)" if n < len(g) else "")
+    if len(d):
+        txt += (f", {d.min():.1f}–{d.max():.1f}" if d.max() - d.min() >= 0.05 else f", {d.median():.1f}") + " m"
+    return {"n": n, "fail": k / n > 0.5 if n else None, "k": k, "med": float(d.median()), "txt": txt}
 
 
 def main():
@@ -49,7 +52,11 @@ def main():
              & ((r.camera == "front-100-pinhole") if a.policy == "vavam" else True) & (r.warmup_s == wu)]
     if a.policy != "vavam":
         keep = "fixed" if a.protocol == "warmup" else "zero-speed bug"
-        r = r[(r.simulator != "alpasim") | (r.bridge == keep)]
+        other = r.bridge.notna() & (r.bridge != keep)       # null: driven without the bridge
+        if other.any():
+            print(f"left out: AlpaSim rollouts with another policy bridge than \"{keep}\" (rollouts.py): "
+                  + ", ".join(f"{n} ({label})" for label, n in r[other].bridge.value_counts().items()))
+        r = r[~other]
     rows = []
     for clip in sorted(hugs.clip_id.unique()):
         al = r[(r.simulator == "alpasim") & (r.clip_id == clip)]

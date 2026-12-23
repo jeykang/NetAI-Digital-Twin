@@ -25,6 +25,9 @@ scenery has no collision geometry, and a background collision in HUGSIM):
            off-route (> 10 m from the recorded path) | complete | step-cap. failed = off-road or
            collision, and dist_m is the distance driven at the first failure (AlpaSim likewise
            stops scoring at its first failure). Until 2026-10-07 only collisions counted.
+A rollout without the metrics a verdict needs has neither: outcome and failed are null, and no
+failure rate counts it. In a scene without map layers AlpaSim records no off-road: a rollout
+without a collision then has no outcome, and failed only says that it did not collide.
 How each run was configured (policy, route generator, image format, camera, map layers: NVIDIA's,
 borrowed by our twin, or none) is read from the run's own files, not from its name.
 """
@@ -47,7 +50,12 @@ HUG = os.path.join(HERE, "hugsim")
 SIM_SCENES = os.path.join(ALPA, "repo", "data", "scenes", "sim_scenes.csv")
 STAGED = os.path.join(HERE, "ncore", "staged")
 NUREC_OUT = os.path.join(HERE, "nurec", "out")
-# the policy bridge reported zero speed at handover until this fix (alpasim/plugin, 2026-10-07)
+# The policy bridge (alpasim/plugin) writes its version into the driver's log. Version 3 is the
+# first that reads the poses AlpaSim sends. A plugin that names no version did not find them, and
+# gave the policy a vehicle that stands at the origin and faces along x. Until the change of
+# 2026-10-07 it also passed on the zero speed that AlpaSim reports at handover; since then it
+# looks for the speed in the pose history, where it finds none either.
+BRIDGE_VERSION = 3           # = alpasim_harness.harness_model.BRIDGE_VERSION
 BRIDGE_FIX_TS = 1791333600   # 2026-10-07 00:40 UTC
 ALPASIM_METRICS = ["progress_rel", "dist_traveled_m", "dist_to_gt_trajectory", "collision_any",
                    "collision_at_fault", "collision_rear", "offroad", "offroad_or_collision",
@@ -98,6 +106,30 @@ def _alpasim_twin(local_dir: str | None):
     return "closedloop-nurec-ours", (f"{m.group(1)}_a10_prod" if m else b)
 
 
+def _bridge(rd: str) -> str:
+    """Which policy bridge drove the AlpaSim run: "fixed", "poses not read" or "zero-speed bug",
+    and "version N" once BRIDGE_VERSION has been raised above the N that the run names.
+
+    The driver's log is the console output kept beside the run (run_batch.sh), a file under
+    txt-logs/ (Slurm), and the bridge's own file under driver/, there however the run was started.
+    """
+    versions = []
+    for log in (*glob.glob(os.path.join(rd, "driver", "*.log")), *glob.glob(os.path.join(rd, "txt-logs", "*")),
+                rd + ".log"):
+        if os.path.isfile(log):
+            with open(log, errors="replace") as fh:
+                versions += [int(v) for line in fh for v in re.findall(r"policy bridge version (\d+)", line)]
+    if versions:
+        return "fixed" if min(versions) >= BRIDGE_VERSION else f"version {min(versions)}"
+    started = os.path.getmtime(os.path.join(rd, "wizard-config.yaml"))      # written when the run starts
+    return "poses not read" if started > BRIDGE_FIX_TS else "zero-speed bug"
+
+
+def _flag(value) -> bool | None:
+    """An event metric as True or False; None where the simulator recorded no value."""
+    return None if pd.isna(value) else bool(value)
+
+
 def alpasim_rows(uuid_of: dict) -> list[dict]:
     rows = []
     for pc in sorted(glob.glob(os.path.join(ALPA, "runs", "*", "per_clip.parquet"))):
@@ -111,21 +143,21 @@ def alpasim_rows(uuid_of: dict) -> list[dict]:
         mode, twin = _alpasim_twin(local)
         lb = os.path.basename((local or "").rstrip("/"))
         map_layers = "nvidia" if mode == "closedloop-nurec" else ("borrowed" if "_ours_map" in lb else "none")
+        bridge = _bridge(rd) if mt == "harness" else None       # AlpaSim's own drivers have none
         df = pd.read_parquet(pc)
         for r in df.to_dict("records"):
             clip = r["clip_id"]
             ep = (f"{clip}:nurec:{uuid_of[clip]}" if mode == "closedloop-nurec" and clip in uuid_of
                   else twin_episode_id(clip, mode, twin) if twin else None)
-            oc = "collision" if r.get("collision_any") else "off-road" if r.get("offroad") else "clean"
+            collision, offroad = _flag(r.get("collision_any")), _flag(r.get("offroad"))
+            oc = ("collision" if collision else "off-road" if offroad
+                  else "clean" if collision is False and offroad is False else None)
             rows.append({"rollout_key": f"alpasim:{run}:{clip}:{r['rollout_id']}", "simulator": "alpasim",
                          "run": run, "clip_id": clip, "episode_id": ep, "serving_mode": mode, "twin": twin,
                          "policy": policy, "rollout": str(r["rollout_id"]), "seed": None,
                          "route_generator": route, "image_format": imgfmt, "camera": "front-wide-120-ftheta",
-                         "warmup_s": 3.0, "bridge": (None if policy == "vavam" else
-                                                     "fixed" if os.path.getmtime(os.path.join(rd, "wizard-config.yaml")) > BRIDGE_FIX_TS
-                                                     else "zero-speed bug"),   # written when the run starts
-                         "map_layers": map_layers,
-                         "scenario_variant": None, "outcome": oc, "failed": bool(r.get("offroad_or_collision")),
+                         "warmup_s": 3.0, "bridge": bridge, "map_layers": map_layers,
+                         "scenario_variant": None, "outcome": oc, "failed": _flag(r.get("offroad_or_collision")),
                          "dist_m": r.get("dist_traveled_m"),
                          **{k: (None if pd.isna(r.get(k)) else float(r[k])) for k in ALPASIM_METRICS if k in r}})
     return rows
@@ -142,8 +174,9 @@ def hugsim_rows(full: dict) -> list[dict]:
         parts = epname.rsplit("_", 2)
         scene, variant = parts[0], "_".join(parts[1:])
         clip = full.get(scene[:8])
-        policy = "vavam" if "vavam" in prefix else "constant_velocity" if prefix.split("_")[1].startswith("cv") else "ltf"
-        warmup = 3.0 if ("wu" in prefix.split("_")[1] or "front100wu" in prefix) else 0.0
+        tag = (prefix.split("_") + [""])[1]                     # none for runs/pai_ltf
+        policy = "vavam" if "vavam" in prefix else "constant_velocity" if tag.startswith("cv") else "ltf"
+        warmup = 3.0 if ("wu" in tag or "front100wu" in prefix) else 0.0
         m = re.search(r"_s(\d+)$", prefix)
         oc = {"collision": "collision", "off path": "off-route", "complete": "complete"}.get(r["end"], "step-cap")
         off_t = r.get("offroad_t")
@@ -175,10 +208,15 @@ def main():
         rows += hugsim_rows(_full_ids())
     df = pd.DataFrame(rows)
     df["collected_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-    for c in ("seed",):
-        df[c] = df[c].astype("Int64")
+    for c, t in (("seed", "Int64"), ("failed", "boolean")):     # both can be null
+        df[c] = df[c].astype(t)
     df.to_parquet(a.out, index=False)
-    print(f"wrote {a.out}: {len(df)} rollouts, {df['episode_id'].isna().sum()} without an episode id")
+    print(f"wrote {a.out}: {len(df)} rollouts, {df['episode_id'].isna().sum()} without an episode id, "
+          f"{df['failed'].isna().sum()} without a verdict")
+    old = df.loc[df["bridge"].notna() & (df["bridge"] != "fixed"), "bridge"].value_counts()
+    if len(old):
+        print("AlpaSim rollouts driven by an older policy bridge: "
+              + ", ".join(f"{n} ({label})" for label, n in old.items()))
     print(df.groupby(["simulator", "serving_mode", "policy"]).agg(
         rollouts=("rollout_key", "size"), clips=("clip_id", "nunique"), failed=("failed", "mean")).round(3).to_string())
 

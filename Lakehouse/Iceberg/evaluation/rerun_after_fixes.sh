@@ -5,9 +5,10 @@
 #
 # 1. refuses to start while the A10 (second GPU by PCI order) has more than 2 GB in use;
 # 2. HUGSIM warm-up episodes for the clips the queue built last (hugsim/rerun_warmup.sh);
-# 3. AlpaSim constant velocity on NVIDIA's scene of each twin clip with the fixed policy bridge
-#    (recorded routes, as in the twin A/B) -> alpasim/runs/<short>_nvidia_cv2/per_clip.parquet;
-#    the first run's driver log must show the bridge's pose-history speed, or the rest is skipped;
+# 3. AlpaSim constant velocity on NVIDIA's scene of each twin clip with the current policy bridge
+#    (recorded routes, as in the twin A/B) -> alpasim/runs/<short>_nvidia_cv<bridge version>/per_clip.parquet;
+#    the first run's driver log must name the version that rollouts.py asks for, or the rest is skipped.
+#    The runs <short>_nvidia_cv2 come from a bridge that did not find AlpaSim's poses (ALPASIM.md, Batch 2);
 # 4. rollouts.py, so compare_simulators.py reads everything.
 set -uo pipefail
 E=$(cd "$(dirname "$0")" && pwd); A=$E/alpasim
@@ -19,10 +20,12 @@ used=$(nvidia-smi --query-gpu=pci.bus_id,memory.used --format=csv,noheader,nouni
 if [ "${used:-0}" -gt 2000 ]; then log "the A10 has ${used} MiB in use: not starting"; exit 3; fi
 log "2. HUGSIM warm-up episodes for the remaining clips"
 "$E/hugsim/rerun_warmup.sh" ac73935a bb4394e7 a07e81de 0ec48454 a2bd8a78 abd45a30 44c3b4d5 e848c843 ba91fe2c
-log "3. AlpaSim constant velocity, fixed bridge"
+V=$(sed -n 's/^BRIDGE_VERSION = \([0-9][0-9]*\).*/\1/p' "$E/rollouts.py")
+[ -n "$V" ] || { log "no BRIDGE_VERSION in $E/rollouts.py: stopping"; exit 5; }
+log "3. AlpaSim constant velocity, policy bridge version $V"
 first=1
 for C in $CLIPS; do
-  short=${C:0:8}; R=$A/runs/${short}_nvidia_cv2; D=$A/local_scenes_${short}_nvidia
+  short=${C:0:8}; R=$A/runs/${short}_nvidia_cv$V; D=$A/local_scenes_${short}_nvidia
   [ -f "$R/per_clip.parquet" ] && continue
   ls "$D"/*.usdz >/dev/null 2>&1 || { log "  $short: no local NVIDIA scene in $D, skipped"; continue; }
   log "  $short"
@@ -31,8 +34,13 @@ for C in $CLIPS; do
   "$A/repo/.venv/bin/python" "$A/per_clip.py" "$R" -o "$R/per_clip.parquet" > "$R.per_clip.txt" 2>&1
   if [ $first -eq 1 ]; then
     first=0
-    if grep -rqa "from the pose history" "$R" 2>/dev/null; then log "  bridge fallback confirmed in the driver log"
-    else log "  bridge fallback NOT found in $R: stopping before the other clips"; exit 4; fi
+    if grep -rqaw "policy bridge version $V" "$R.log" "$R/driver" 2>/dev/null; then log "  bridge version confirmed in the driver log"
+    else
+      log "  \"policy bridge version $V\" is NOT in the driver log ($R.log): stopping before the other clips"
+      log "  either the run failed, or the driver still has an older plugin: install the current one"
+      log "  (ALPASIM.md, Batch 2), delete $R and start again"
+      exit 4
+    fi
   fi
 done
 log "4. rollouts"

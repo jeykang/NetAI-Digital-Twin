@@ -20,9 +20,9 @@ uv pip install -q 'casadi<3.8'          # see note above
 uv pip install -q -e plugins/harness_driver
 
 # Harness sources must also be reachable inside the container; repo/data/drivers is
-# mounted at /mnt/drivers, so stage them there.
+# mounted at /mnt/drivers, so stage them there. The bridge does not start with an older copy.
 mkdir -p data/drivers/harness
-cp -u ../../*.py data/drivers/harness/ 2>/dev/null || true
+cp ../../*.py data/drivers/harness/
 
 echo "--- registry ---"
 uv run alpasim-info 2>&1 | grep -E "^Models|^MPC|^Configs"

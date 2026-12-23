@@ -126,12 +126,13 @@ def stream_bare_parquet_to_s3(
     bucket: str = DEFAULT_BUCKET,
     prefix: str = DEFAULT_PREFIX,
     dry_run: bool = False,
+    name: str = "",
 ) -> Tuple[int, int]:
-    """Upload a single bare Parquet file to S3.
+    """Upload a single bare Parquet file to S3, under its own name or as `name`.
 
     Returns (1, bytes_uploaded).
     """
-    basename = os.path.basename(file_path)
+    basename = name or os.path.basename(file_path)
     s3_key = f"{prefix}/{table_name}/{basename}"
     size = os.path.getsize(file_path)
 
@@ -154,6 +155,8 @@ BARE_PARQUET_TABLES = {
     "data_collection": "metadata/data_collection.parquet",
     "sensor_presence": "metadata/sensor_presence.parquet",
 }
+# Release 26.03 of the dataset replaced this file by one with the same flags and more
+RENAMED_FILES = {"metadata/sensor_presence.parquet": "metadata/feature_presence.parquet"}
 
 CALIBRATION_TABLES = {
     "camera_intrinsics": "calibration/camera_intrinsics",
@@ -185,11 +188,14 @@ def upload_all(
     # 1. Bare Parquets
     if sensor is None or sensor == "metadata":
         for table, rel_path in BARE_PARQUET_TABLES.items():
-            path = os.path.join(source, rel_path)
+            path = os.path.join(source, RENAMED_FILES.get(rel_path, rel_path))
+            if not os.path.exists(path):
+                path = os.path.join(source, rel_path)
             if os.path.exists(path):
                 print(f"[UPLOAD] {table}")
+                # One key for either name: the table is all files of its prefix
                 r = stream_bare_parquet_to_s3(
-                    path, table, s3, bucket, prefix, dry_run
+                    path, table, s3, bucket, prefix, dry_run, os.path.basename(rel_path)
                 )
                 results[table] = r
                 print(f"  {r[0]} files, {r[1]:,} bytes")

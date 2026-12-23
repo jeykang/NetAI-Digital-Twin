@@ -1,7 +1,11 @@
 """Atomic updates of an Iceberg table: a subset of its rows, or a load of several writes."""
+import json
 from uuid import uuid4
 
 from pyspark.sql import functions as F
+from pyspark.sql.types import StructType
+
+from .parquet_registration import widest
 
 # Branch that carries a load until it is published. One name per table, so a branch left
 # behind by a run that was killed is simply taken over by the next load.
@@ -38,23 +42,32 @@ def replace_groups(spark, table, incoming, key, groups):
         spark.catalog.dropTempView(view)
 
 
-def layout_changes(spark, current, incoming):
-    """Columns that differ between two DataFrames once both are stored in Iceberg.
-
-    Compared as Iceberg holds them (it has no 8- or 16-bit integers, for one), so a
-    column is not reported as changed only because the table widened it. Column order
-    and nullability are not part of the layout: writes match columns by name.
-    """
+def stored_types(spark, df) -> dict:
+    """{column: type} of a DataFrame once it is stored in Iceberg, which has no 8- or
+    16-bit integers, for one."""
     util = spark._jvm.org.apache.iceberg.spark.SparkSchemaUtil
+    schema = util.convert(util.convert(df._jdf.schema()))
+    return {f.name: f.dataType for f in StructType.fromJson(json.loads(schema.json()))}
 
-    def stored(df):
-        fields = util.convert(util.convert(df._jdf.schema())).fields()
-        return {f.name(): f.dataType().simpleString() for f in fields}
 
-    old, new = stored(current), stored(incoming)
+def holds(stored, incoming) -> bool:
+    """Whether a column of the stored type takes every value of the incoming type."""
+    wide = widest([stored, incoming])
+    return wide is not None and wide.simpleString() == stored.simpleString()
+
+
+def layout_changes(spark, current, incoming):
+    """What has to change in a table with the columns of one DataFrame to store the other.
+
+    Compared as Iceberg holds them, so a column is not reported as changed only because
+    the table widened it. Column order and nullability are not part of the layout: writes
+    match columns by name.
+    """
+    old, new = stored_types(spark, current), stored_types(spark, incoming)
     return ([f"{c} removed" for c in old if c not in new]
             + [f"{c} added" for c in new if c not in old]
-            + [f"{c}: {old[c]} -> {new[c]}" for c in old if c in new and old[c] != new[c]])
+            + [f"{c}: {old[c].simpleString()} -> {new[c].simpleString()}"
+               for c in old if c in new and not holds(old[c], new[c])])
 
 
 class StagedLoad:
@@ -70,6 +83,10 @@ class StagedLoad:
     fails. A table whose columns differ from the incoming data cannot carry the load on a
     branch (an Iceberg table has one schema), so it is replaced by an empty table of the
     new layout before the load starts; it is then empty, never partial, until `publish`.
+
+    A later batch can have more columns than the first one, or wider numbers. The table
+    gets them at once, also for the rows that readers see meanwhile: a new column is NULL
+    there, and a widened one keeps its values.
     """
 
     def __init__(self, spark, table, branch=LOAD_BRANCH):
@@ -79,16 +96,53 @@ class StagedLoad:
         self.started = False     # the branch exists and holds at least the first write
         self.created = False     # the table was made by this load and is not published yet
         self.superseded = None   # snapshot that held the previous layout, if it was replaced
+        self.changes = []        # columns that a later batch added or widened
 
     def write(self, df):
         """Add one batch to the load. The first one replaces the table's rows - on the branch."""
         if self.started:
-            df.writeTo(self.staged).append()
+            self._fit(df).writeTo(self.staged).append()
             return
         self._prepare(df)
         self.spark.sql(f"ALTER TABLE {self.table} CREATE OR REPLACE BRANCH {self.branch}")
         self.started = True
         df.writeTo(self.staged).overwrite(F.lit(True))
+
+    def _fit(self, df):
+        """Give the table the columns that a later batch needs, and the batch those it lacks.
+
+        Spark casts what it writes to the type of the stored column: 0.5 becomes 0 in an
+        integer column, without an error. So int is widened to bigint and float to double.
+        Iceberg cannot change other types; there the batch is refused if it has a value that
+        the cast would change.
+        """
+        stored = stored_types(self.spark, self.spark.table(self.table))
+        incoming = stored_types(self.spark, df)
+        for name, kind in incoming.items():
+            column, held = "`" + name.replace("`", "``") + "`", stored.get(name)
+            if held is None:
+                change = f"ADD COLUMN {column} {kind.simpleString()}"
+            elif holds(held, kind):
+                continue
+            elif widest([held, kind]) is not None and kind.typeName() != "array":
+                change = f"ALTER COLUMN {column} TYPE {kind.simpleString()}"
+            else:
+                value = F.col(column)
+                clip = ["clip_id"] if "clip_id" in incoming else []
+                altered = df.where(~value.eqNullSafe(value.cast(held).cast(kind))) \
+                    .select(*clip, value).first()
+                if altered:
+                    raise ValueError(
+                        f"{self.table}: column {name!r} holds {held.simpleString()}, but this batch "
+                        f"has {kind.simpleString()} values that would change in it: {altered}")
+                continue
+            print(f"  [LAYOUT] {self.table}: {change}")
+            self.spark.sql(f"ALTER TABLE {self.table} {change}")
+            self.changes.append(change)
+        for name, kind in stored.items():
+            if name not in incoming:
+                df = df.withColumn(name, F.lit(None).cast(kind))
+        return df
 
     def _prepare(self, df):
         empty = df.limit(0).writeTo(self.table).using("iceberg").tableProperty("format-version", "2")
@@ -137,7 +191,8 @@ class StagedLoad:
                   f"the load. The previous rows are in the table history "
                   f"(VERSION AS OF {self.superseded})")
         elif self.started:
-            print(f"  [ABORT] {self.table} is unchanged. The files this load wrote are no "
+            kept = f"keeps its rows, now with {'; '.join(self.changes)}" if self.changes else "is unchanged"
+            print(f"  [ABORT] {self.table} {kept}. The files this load wrote are no "
                   f"longer referenced; snapshot expiry removes them")
         self.started = self.created = False
 

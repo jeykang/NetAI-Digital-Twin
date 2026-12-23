@@ -47,7 +47,7 @@ def run_aux_registration(config=None, tracker=None, fuse_root=None) -> Dict[str,
         presence = metadata_dir / "feature_presence.parquet"
         if not presence.is_file() and (metadata_dir / "sensor_presence.parquet").is_file():
             presence = metadata_dir / "sensor_presence.parquet"
-        rows = reg._register("aux_sensor_presence", presence.absolute().as_uri())
+        rows = reg._register("aux_sensor_presence", f"file://{presence.absolute()}")
         print(f"  [DONE] {ns}.aux_sensor_presence: {rows:,} rows (from {presence.name})")
         results["aux_sensor_presence"] = rows
 

@@ -8,7 +8,7 @@ then writes 1:1 Iceberg tables in the nvidia_bronze namespace.
 Tables produced:
   - clip_index          (from clip_index.parquet)
   - data_collection     (from metadata/data_collection.parquet)
-  - sensor_presence     (from metadata/sensor_presence.parquet)
+  - sensor_presence     (from metadata/sensor_presence.parquet, or feature_presence.parquet)
   - camera_intrinsics   (from calibration/camera_intrinsics/*.parquet)
   - sensor_extrinsics   (from calibration/sensor_extrinsics/*.parquet)
   - vehicle_dimensions  (from calibration/vehicle_dimensions/*.parquet)
@@ -32,6 +32,7 @@ import pyarrow.parquet as pq
 
 from .benchmark import BenchmarkTracker
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
+from .register_bronze import metadata_path, warn_of_name_clashes
 from .table_updates import StagedLoad
 
 try:
@@ -299,21 +300,31 @@ class NvidiaBronzeIngester:
 
     # -- per-table ingestors ------------------------------------------------
 
+    def _read_metadata(self, path: str):
+        """A metadata file with every column that is stored in it.
+
+        pandas wrote these files with clip_id as the index. It stores the index as a column
+        and takes it out of the columns again on reading, so clip_id is lost on the way
+        through pandas; Spark reads it as the column it is. An index without a name
+        (__index_level_0__) is only a row number and is left out.
+        """
+        df = self.spark.read.parquet(f"file://{path}")
+        return df.drop(*(c for c in df.columns if c.startswith("__index_level_")))
+
     def ingest_clip_index(self) -> int:
         path = os.path.join(self.src, "clip_index.parquet")
         if not os.path.exists(path):
             return 0
         if self.tracker:
             self.tracker.begin("bronze", "clip_index")
-        tbl = pq.read_table(path)
-        df = self.spark.createDataFrame(tbl.to_pandas())
+        df = self._read_metadata(path)
         full = self._full("clip_index")
         df.writeTo(full).using("iceberg").tableProperty(
             "format-version", "2"
         ).createOrReplace()
         rows = self.spark.table(full).count()
         if self.tracker:
-            self.tracker.end(rows_in=tbl.num_rows, rows_out=rows,
+            self.tracker.end(rows_in=pq.read_metadata(path).num_rows, rows_out=rows,
                              bytes_in=os.path.getsize(path))
         print(f"  [DONE] {full}: {rows} rows")
         return rows
@@ -321,22 +332,21 @@ class NvidiaBronzeIngester:
     def ingest_metadata(self) -> Dict[str, int]:
         results = {}
         for name in ["data_collection", "sensor_presence"]:
-            path = os.path.join(self.src, "metadata", f"{name}.parquet")
+            path = metadata_path(self.src, f"metadata/{name}.parquet")
             if not os.path.exists(path):
                 print(f"  [SKIP] {name}: file not found")
                 results[name] = 0
                 continue
             if self.tracker:
                 self.tracker.begin("bronze", name)
-            tbl = pq.read_table(path)
-            df = self.spark.createDataFrame(tbl.to_pandas())
+            df = self._read_metadata(path)
             full = self._full(name)
             df.writeTo(full).using("iceberg").tableProperty(
                 "format-version", "2"
             ).createOrReplace()
             rows = self.spark.table(full).count()
             if self.tracker:
-                self.tracker.end(rows_in=tbl.num_rows, rows_out=rows,
+                self.tracker.end(rows_in=pq.read_metadata(path).num_rows, rows_out=rows,
                                  bytes_in=os.path.getsize(path))
             print(f"  [DONE] {full}: {rows} rows")
             results[name] = rows
@@ -473,7 +483,9 @@ def run_bronze_ingestion(
     try:
         create_namespaces(spark, config)
         ingester = NvidiaBronzeIngester(spark, config, tracker=tracker)
-        return ingester.ingest_all()
+        results = ingester.ingest_all()
+        warn_of_name_clashes(spark, f"{ingester.cat}.{ingester.ns}")
+        return results
     finally:
         spark.stop()
 

@@ -179,3 +179,10 @@ You can verify the installed software versions using the following commands:
     - Other views created from Spark (the legacy `transform_silver.py`, `build_gold.py`
       and `full_ingest.py`, the benchmark scripts) carry a Spark text only. From Trino,
       query the tables behind them.
+    - Trino refuses two tables whose names differ only in case (`Duplicate table names
+      are not supported`). `register_bronze`, `nvidia_runner` and `full_ingest.py` put raw
+      tables such as `lidar` and `egomotion` into `nvidia_bronze`, next to the `Lidar` and
+      `EgoMotion` of the pipeline, which keeps its own raw tables in `nvidia_bronze_raw`.
+      When nothing reads the raw ones in `nvidia_bronze` any more, drop them in Spark with
+      `DROP TABLE iceberg.nvidia_bronze.lidar` and the same for `egomotion`. Do not add
+      `PURGE` and do not drop them from Trino: they refer to the dataset's own files.

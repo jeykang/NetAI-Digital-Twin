@@ -632,8 +632,7 @@ def test_polaris_is_started_so_that_it_drops_a_view(request, deployment):
 def test_s3_registration_skips_tables_that_were_not_uploaded(config, monkeypatch):
     from nvidia_ingestion.register_bronze import BronzeRegistrar
 
-    # release 26.03 ships feature_presence.parquet, so sensor_presence is never uploaded;
-    # one calibration table is missing as well
+    # one metadata file and one calibration table were never downloaded, so never uploaded
     uploaded = {"clip_index", "data_collection", "camera_intrinsics", "sensor_extrinsics", "egomotion"}
     fs = MagicMock()
     fs.exists.side_effect = lambda uri: uri.rstrip("/").rsplit("/", 1)[1] in uploaded

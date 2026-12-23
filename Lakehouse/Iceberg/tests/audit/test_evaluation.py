@@ -256,8 +256,10 @@ def test_comfort_does_not_depend_on_the_compass_direction(evaluation):
     # a plan that turns and then stops keeps the heading it arrived with
     scene, t0 = _braking_scene(0.0)
     turned = evaluator._to_world(evaluator._observation(scene, t0),
-                                 [(2.0, 0.0), (4.0, 1.0), (5.0, 3.0)] + [(5.0, 3.0)] * 5)
-    expect(all(abs(p.yaw - math.atan2(2.0, 1.0)) < 1e-9 for p in turned[2:]),
+                                 [(2.0, 0.0), (5.0, 1.0), (7.0, 3.0)] + [(7.0, 3.0)] * 5)
+    arrival = turned[2].yaw         # still turning on the last stretch, which leads 45 degrees left
+    expect(math.radians(45) < arrival < math.radians(70)
+           and all(abs(p.yaw - arrival) < 1e-9 for p in turned[2:]),
            f"headings after the stop: {[round(p.yaw, 2) for p in turned]}")
 
 

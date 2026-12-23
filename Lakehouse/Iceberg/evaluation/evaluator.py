@@ -17,7 +17,7 @@ import os
 import time
 from typing import Dict, List, Optional, Sequence
 
-from metrics import Pose, mf_pdms, segment_headings
+from metrics import Pose, mf_pdms, vehicle_headings
 from scenario import Observation, Scenario
 
 DECISION_FRACS = (0.3, 0.5, 0.7)   # same convention as the difficulty runners
@@ -28,6 +28,20 @@ DECISION_FRACS = (0.3, 0.5, 0.7)   # same convention as the difficulty runners
 HORIZON_S = float(os.environ.get("EVAL_HORIZON_S", "4.0"))
 DT_S = float(os.environ.get("EVAL_DT_S", "0.5"))
 HISTORY_S = 2.0                    # NAVSIM conditions on 2 s of history
+# Raised whenever the same policy can get another score for the same decision, because
+# the metrics, the decision times or the policy inputs changed. Scores of different
+# versions must not be compared. Every result row carries it; rows without are version 1.
+#   2  metrics: contact is tested every 0.1 s from the decision on, not at the waypoints
+#      only; the ego's box is placed around the vehicle, not around its rear axle, and
+#      does not turn on the spot; an actor that comes from behind (unless the ego backs up)
+#      or touches the ego already at the decision never counts; speeding up is held to
+#      2.40 m/s^2, no longer to the braking limit; a plan that is not finite is skipped, no
+#      longer scored as a collision
+#      inputs: velocity and acceleration are read in the frame they are recorded in, the
+#      lidar cloud is in the vehicle frame, a frame that cannot be decoded is an error,
+#      no longer a black image; reactive_idm ignores boxes older than 0.2 s and measures
+#      the gap from the front bumper
+EVALUATOR_VERSION = 2
 # A decision the policy or the metrics cannot handle is skipped, not fatal. But this
 # many failures before a single clip has been scored means the policy itself is
 # broken, and the run stops with the error instead of grinding through every clip.
@@ -53,6 +67,7 @@ def _observation(sc: Scenario, t0_us: int) -> Optional[Observation]:
     return Observation(clip_id=sc.clip_id, dataset=sc.dataset, t0_us=t0_us,
                        ego_history=ego_hist, agent_history=agent_hist,
                        ego_length=sc.ego_length, ego_width=sc.ego_width,
+                       ego_center=sc.ego_center,
                        horizon_s=HORIZON_S, dt_s=DT_S, sensors=sensors)
 
 
@@ -61,9 +76,9 @@ def _to_world(obs: Observation, traj) -> List[Pose]:
     e = obs.ego_state
     c, s = math.cos(e.yaw), math.sin(e.yaw)
     pts = [(e.x + c * px - s * py, e.y + s * px + c * py) for px, py in traj]
-    # A waypoint that barely moves keeps the heading the plan had on its way there
-    # (the ego's own at t0 if the plan never moves at all).
-    yaws = segment_headings([(e.x, e.y)] + pts, start_heading=e.yaw)
+    if not all(math.isfinite(v) for point in pts for v in point):
+        raise ValueError("the plan has a waypoint that is not a finite number")
+    yaws = vehicle_headings([(e.x, e.y)] + pts, e.yaw)
     return [Pose(obs.t0_us + int((k + 1) * obs.dt_s * 1e6), wx, wy, yaw)
             for k, ((wx, wy), yaw) in enumerate(zip(pts, yaws))]
 
@@ -161,7 +176,7 @@ def evaluate_scenario(policy, sc: Scenario, failures: Optional[list] = None) -> 
         try:
             poses = _to_world(obs, list(traj)[:obs.n_steps])
             scores = mf_pdms(poses, human, history_poses(obs), sc.agents,
-                             sc.ego_length, sc.ego_width)
+                             sc.ego_length, sc.ego_width, sc.ego_center)
         except Exception as exc:
             record = _failure(sc.clip_id, t0, "score", exc)
             if failures is not None:
@@ -183,7 +198,8 @@ def evaluate_scenario(policy, sc: Scenario, failures: Optional[list] = None) -> 
                n_decisions=len(rows), decision_ids=[d["episode_id"] for d in decisions],
                n_tracks=len(sc.agents),
                is_oracle=bool(getattr(policy, "is_oracle", False)),
-               horizon_s=HORIZON_S, dt_s=DT_S, _decisions=decisions)
+               horizon_s=HORIZON_S, dt_s=DT_S, evaluator_version=EVALUATOR_VERSION,
+               _decisions=decisions)
     return out
 
 

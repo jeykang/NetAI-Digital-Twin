@@ -122,8 +122,10 @@ for ch in chunks:
         print(f"  chunk {ch} vehicle_dimensions unavailable ({str(ex)[:60]}) "
               "- adapter falls back to default footprint", flush=True)
 
-# the harness's clip-list cache, so it never globs this tree
-json.dump(sorted(man["clips"]), open(_os.environ.get("SLICE_CLIPS", f"{E}/evaluation/.clip_list.json"), "w"))
+# the evaluator's list of the clips under this root (NvidiaAdapter.list_clips): it then takes
+# the clips of this slice, also when an earlier slice was fetched into the same root
+json.dump({_os.path.realpath(ROOT): sorted(man["clips"])},
+          open(_os.environ.get("SLICE_CLIPS", f"{E}/evaluation/.clip_list.json"), "w"))
 print(">>> SLICE READY", flush=True)
 PY
 du -sh $E/av_root

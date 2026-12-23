@@ -248,7 +248,8 @@ def test_evaluation_adapter_does_not_serve_removed_clips(tmp_path, evaluation, m
 
     adapter = adapters.NvidiaAdapter(str(tmp_path))
     expect(list(adapter.list_clips()) == [KEPT], f"listed {adapter.list_clips()}")
-    expect(json.loads((tmp_path / "clip_list.json").read_text()) == sorted([KEPT, ORPHAN, UNTAGGED]),
+    expect(json.loads((tmp_path / "clip_list.json").read_text())
+           == {os.path.realpath(tmp_path): sorted([KEPT, ORPHAN, UNTAGGED])},
            "the cache no longer holds what is on disk")
     # a clip list from elsewhere (a manifest, --clips-file) can still name them
     expect(adapter.load(ORPHAN) is None and adapter.load(UNTAGGED) is None,

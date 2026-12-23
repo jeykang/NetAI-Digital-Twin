@@ -37,9 +37,9 @@ class EgoState:
     qy: float = 0.0
     qz: float = 0.0
     qw: float = 1.0
-    # Body-frame linear acceleration. Some planners (DiffusionDrive/Transfuser's
-    # 8-dim status vector) consume it directly, and finite-differencing velocity
-    # is a poor substitute when the dataset records it.
+    # Body-frame linear acceleration (x forward, y left). Some planners
+    # (DiffusionDrive/Transfuser's 8-dim status vector) consume it directly, and
+    # finite-differencing velocity is a poor substitute when the dataset records it.
     ax: float = 0.0
     ay: float = 0.0
 
@@ -81,6 +81,10 @@ class Scenario:
     # Lazy () -> (t_min_us, t_max_us) for sensor coverage. Lazy because it costs an
     # extra file read and only sensor-consuming policies need it.
     sensor_span_fn: Optional[object] = None
+    # How far the middle of the ego's box lies ahead of the ego pose, in metres. Poses are
+    # often recorded at the rear axle, about 1.4 m behind the middle of a car. 0.0 is right
+    # for a dataset whose poses are the middle of the vehicle.
+    ego_center: float = 0.0
 
     def ego_at(self, t_us: int) -> Optional[EgoState]:
         if not self.ego:
@@ -151,6 +155,7 @@ class Observation:
     horizon_s: float
     dt_s: float
     sensors: Optional["SensorReader"] = None   # None when the dataset has no sensors
+    ego_center: float = 0.0                    # as in Scenario
 
     @property
     def n_steps(self) -> int:
@@ -182,6 +187,10 @@ class SensorReader(Protocol):
     def frames(self, camera: str, t_us: Sequence[int]):
         """Nearest frame at or before each timestamp, as HxWx3 uint8 RGB arrays."""
         ...
+
+    # Optional, for datasets with a lidar:
+    #   lidar(t_us) -> (N, 3) points in the frame of the ego pose (x forward, y left, z up),
+    #   from the last sweep that had ended by t_us
 
 
 class DatasetAdapter(Protocol):

@@ -4,6 +4,14 @@ All rows: NVIDIA PhysicalAI AV, 60-clip slice, `--require-sensors`, horizon 4.0 
 dt 0.5 s, 3 decision points per clip. Raw records in `.results_*.runmeta.json`
 (written automatically by `run_eval.py`).
 
+> **All scores below come from version 1 of the evaluator** (result files without an
+> `evaluator_version` column). Version 2 (2026-12-23) corrects the collision and comfort rules,
+> places the ego's box around the vehicle instead of its rear axle, and corrects the inputs of
+> DiffusionDrive and `reactive_idm`. See `EVALUATOR_VERSION` in `evaluator.py` for the list. No
+> run has been repeated with version 2 yet: do not compare new scores with these, and do not
+> read the differences between policies as confirmed. Costs, memory and feasibility are not
+> affected.
+
 ## Scores
 
 | policy | MF-PDMS | NC | TTC | EP | HC | EC | clips w/ collision |

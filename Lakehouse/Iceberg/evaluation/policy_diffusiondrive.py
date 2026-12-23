@@ -19,13 +19,16 @@ Feature construction mirrors planning/diffusiondrive/test_one_clip.py exactly
 taken at the harness decision time t0 instead of a fixed mid-clip fraction, and
 the camera and lidar come through `obs.sensors`, so the no-future guarantee holds.
 
-Must run inside the container that has navsim + the checkpoint:
+Must run inside the container that has navsim + the checkpoint. Start it in
+Lakehouse/Iceberg and mount that whole folder: the adapter reads the list of withdrawn
+clips in nvidia_ingestion/ and stops without it.
     docker run --rm --runtime=nvidia --gpus device=0 \\
-      -v $PWD/netai-e2e:/mnt/netai-e2e -v $PWD/evaluation:/eval \\
+      -v $PWD/netai-e2e:/mnt/netai-e2e -v $PWD:/lakehouse \\
       --user 1000:1007 -e HOME=/tmp -e AV_ROOT=/mnt/netai-e2e/nvidia-physicalai-av-subset \\
       --entrypoint python netai/diffusiondrive-runner:latest \\
-      /eval/run_eval.py --policy policy_diffusiondrive:DiffusionDrivePolicy \\
-        --limit 60 --workers 1 --require-sensors --out /eval/.results_diffusiondrive.parquet
+      /lakehouse/evaluation/run_eval.py --policy policy_diffusiondrive:DiffusionDrivePolicy \\
+        --limit 60 --workers 1 --require-sensors \\
+        --out /lakehouse/evaluation/.results_diffusiondrive.parquet
 """
 from __future__ import annotations
 
@@ -85,6 +88,7 @@ class DiffusionDrivePolicy:
         pts = obs.sensors.lidar(obs.t0_us)
         if pts is None or len(pts) == 0:
             return None
+        # vehicle frame: z is the height above the ground, which SPLIT_H cuts off
         x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
         keep = (z > SPLIT_H) & (z < MAXH)
         hist, _, _ = np.histogram2d(x[keep], y[keep], bins=BEV,
@@ -95,8 +99,8 @@ class DiffusionDrivePolicy:
     def _status(self, obs):
         """NAVSIM 8-dim status: command(4) + body-frame velocity(2) + accel(2).
 
-        The adapter stores world-frame velocity, so it is rotated back into the
-        body frame here — the exact inverse of what NvidiaAdapter._ego did.
+        EgoState has the velocity in the world frame, so it is turned into the body
+        frame here, and the acceleration in the body frame already.
         """
         torch = self._torch
         e = obs.ego_state

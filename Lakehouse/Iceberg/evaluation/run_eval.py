@@ -19,6 +19,7 @@ While the run is going, the rows scored so far are saved every --checkpoint-s se
 to `<out>.partial` (and again if the run is interrupted), so a job that dies after
 hours keeps its results. It is a parquet file like the final one, named so that a glob
 for result parquets does not pick it up, and it is removed once the final one exists.
+A save that fails (a full disk, say) is reported and tried again later; the run goes on.
 A decision on which the policy raises is skipped and counted in the run metadata.
 """
 from __future__ import annotations
@@ -57,7 +58,8 @@ def _strip(collected):
     """Per-clip rows without the evaluator's private fields, and the per-decision rows."""
     rows = [{k: v for k, v in r.items() if not k.startswith("_")} for r in collected]
     decisions = [dict(d, clip_id=r["clip_id"], policy=r["policy"], dataset=r["dataset"],
-                      horizon_s=r["horizon_s"], dt_s=r["dt_s"])
+                      horizon_s=r["horizon_s"], dt_s=r["dt_s"],
+                      evaluator_version=r["evaluator_version"])
                  for r in collected for d in r.get("_decisions", [])]
     return rows, decisions
 
@@ -75,11 +77,20 @@ def _write_rows(rows, path: str) -> str:
     except Exception:
         if os.path.exists(path + ".tmp"):
             os.remove(path + ".tmp")
-        path = path.replace(".parquet", ".json")
-        with open(path + ".tmp", "w") as fh:
-            json.dump(rows, fh)
+        path = _json_name(path)
+        try:
+            with open(path + ".tmp", "w") as fh:
+                json.dump(rows, fh)
+        except BaseException:
+            if os.path.exists(path + ".tmp"):
+                os.remove(path + ".tmp")        # half a file, on a disk that may be full
+            raise
     os.replace(path + ".tmp", path)
     return path
+
+
+def _json_name(path: str) -> str:
+    return path.replace(".parquet", ".json")
 
 
 def _partial_name(path: str) -> str:
@@ -207,16 +218,21 @@ def main():
             return
         if not force and time.time() - saved["at"] < a.checkpoint_s:
             return
+        saved["at"] = time.time()       # also when it fails: the next try is one interval away
         part_rows, part_decisions = _strip(collected)
         written.add(_write_rows(part_rows, partial["rows"]))
         if partial["decisions"]:
             written.add(_write_rows(part_decisions, partial["decisions"]))
-        saved.update(at=time.time(), n=len(collected))
+        saved["n"] = len(collected)
 
     def on_row(row):
         collected.append(row)
         if a.checkpoint_s > 0:
-            checkpoint()
+            try:
+                checkpoint()
+            except Exception as error:
+                print(f"[eval] could not save the {len(collected)} clip(s) scored so far: "
+                      f"{type(error).__name__}: {error}; the run goes on", flush=True)
 
     t0 = time.time()
     try:
@@ -281,6 +297,7 @@ def main():
         "decisions_failed": len(failures), "failures": failures[:50],
         "workers": a.workers, "require_sensors": bool(a.require_sensors),
         "horizon_s": evaluator.HORIZON_S, "dt_s": evaluator.DT_S,
+        "evaluator_version": evaluator.EVALUATOR_VERSION,
         "decision_fracs": list(evaluator.DECISION_FRACS),
         "wall_total_s": round(el, 1),
         "s_per_clip": round(el / max(1, len(rows)), 3),
@@ -349,6 +366,11 @@ def main():
     for stale in written:       # the complete files replace the partial ones
         if os.path.exists(stale):
             os.remove(stale)
+    for name in filter(None, partial.values()):
+        for left in sorted({name, _json_name(name)}):
+            if os.path.exists(left):
+                print(f"[eval] {left} is from an earlier run that did not finish. It can hold clips that "
+                      "this run did not score, so it stays; delete it when you do not need it.")
 
 
 if __name__ == "__main__":

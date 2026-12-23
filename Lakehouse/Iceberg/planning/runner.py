@@ -19,6 +19,9 @@ contract.
 Output (file-drop interface, read by edge_case_scorer._load_planning_scores):
   <NFS>/.planning/planning_shard_00_of_01.parquet
   columns: clip_id, planning_score ∈ [0,1], cv_l2_3s_m, n_points, scored_at
+A clip that a run does not score (--max-clips, an unreadable file) keeps its row
+of an earlier run, unless it was withdrawn. Use another --output-dir to try a
+different --horizon or --scale.
 
 Removal: delete this dir + the _load_planning_scores hook + the `planning`
 weight in _SCENE_WEIGHTS. Nothing in the core Spark pipeline imports it.
@@ -63,11 +66,9 @@ W = 5          # central-difference half-window (~0.33 s) for velocity
 
 def cv_open_loop_l2(path: str, horizon_s: float):
     """Mean L2 (m) @horizon of a constant-velocity open-loop planner for one
-    clip. Returns (l2_mean, n_decision_points) or (None, 0) on failure."""
-    try:
-        d = pq.read_table(path, columns=["timestamp", "x", "y"]).to_pydict()
-    except Exception:
-        return None, 0
+    clip. Returns (l2_mean, n_decision_points), or (None, 0) for a clip that is too
+    short. Raises if the file cannot be read."""
+    d = pq.read_table(path, columns=["timestamp", "x", "y"]).to_pydict()
     ts = d["timestamp"]
     if len(ts) < 60:
         return None, 0
@@ -103,6 +104,18 @@ def clip_id_of(path: str) -> str:
     return os.path.basename(path).split(".", 1)[0]
 
 
+def read_stored(path):
+    """The rows of an earlier run; none without a file, or for one without rows."""
+    if not os.path.exists(path):
+        return []
+    try:
+        return [{k: r[k] for k in ("clip_id", "cv_l2_3s_m", "n_points", "scored_at")}
+                for r in pq.read_table(path).to_pylist()]
+    except Exception as e:
+        sys.exit(f"[planning] cannot read the earlier scores in {path} ({type(e).__name__}: {e}). "
+                 "Nothing was scored; move the file away to start without them.")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--egomotion-root", default=DEFAULT_EGO)
@@ -128,15 +141,23 @@ def main():
         files = files[:args.max_clips]
     print(f"[planning] {len(files):,} egomotion clips; horizon={args.horizon}s "
           f"scale={args.scale}m workers={args.workers}", flush=True)
+    out = os.path.join(args.output_dir, "planning_shard_00_of_01.parquet")
+    stored = read_stored(out)
 
     rows = []
+    failed = []
     t0 = time.time()
     done = 0
     with ThreadPoolExecutor(max_workers=args.workers) as ex:
         futs = {ex.submit(cv_open_loop_l2, f, args.horizon): f for f in files}
         for fut in futs:
             f = futs[fut]
-            l2, npts = fut.result()
+            try:
+                l2, npts = fut.result()
+            except Exception as e:
+                failed.append(clip_id_of(f))
+                print(f"  [WARN] {f}: {type(e).__name__}: {e}", flush=True)
+                l2 = None
             done += 1
             if l2 is not None:
                 rows.append({"clip_id": clip_id_of(f),
@@ -145,22 +166,41 @@ def main():
                 print(f"[planning] {done:,}/{len(files):,} "
                       f"({done/(time.time()-t0):.0f}/s)", flush=True)
 
+    if not rows:
+        sys.exit(f"[planning] no clip could be scored from the {len(files):,} egomotion files under "
+                 f"{args.egomotion_root}; {out} was not written.")
+    print(f"[planning] scored {len(rows):,} clips in {time.time()-t0:.0f}s", flush=True)
+    # a clip that was not scored now keeps its earlier row, unless it was withdrawn
+    not_kept = {r["clip_id"] for r in rows} | blocked
+    kept = [r for r in stored if r["clip_id"] not in not_kept]
+    rows += kept
+    if kept:
+        print(f"[planning] {len(kept):,} other clips keep the row of an earlier run", flush=True)
+
     # planning_score: fixed-scale normalization (absolute, not population-relative)
+    scored_at = time.strftime("%Y-%m-%dT%H:%M:%S")
     for r in rows:
         r["planning_score"] = min(1.0, r["cv_l2_3s_m"] / args.scale)
-        r["scored_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        r.setdefault("scored_at", scored_at)
 
     os.makedirs(args.output_dir, exist_ok=True)
-    out = os.path.join(args.output_dir, "planning_shard_00_of_01.parquet")
-    pq.write_table(pa.Table.from_pylist(rows), out)
+    tmp = out + ".tmp"       # not *.parquet: Gold reads every parquet file of the folder
+    try:
+        pq.write_table(pa.Table.from_pylist(rows), tmp)
+        os.replace(tmp, out)
+    except BaseException:    # a full disk, for one: the old file stays as it is
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
 
     ps = [r["planning_score"] for r in rows]
     l2 = [r["cv_l2_3s_m"] for r in rows]
-    print(f"[planning] scored {len(rows):,} clips in {time.time()-t0:.0f}s", flush=True)
-    if ps:
-        print(f"[planning] planning_score: min={min(ps):.3f} max={max(ps):.3f} "
-              f"mean={st.mean(ps):.3f} | cv_l2_3s median={st.median(l2):.2f}m", flush=True)
+    print(f"[planning] planning_score: min={min(ps):.3f} max={max(ps):.3f} "
+          f"mean={st.mean(ps):.3f} | cv_l2_3s median={st.median(l2):.2f}m", flush=True)
     print(f"[planning] wrote {out}", flush=True)
+    if failed:
+        sys.exit(f"[planning] {len(failed)} egomotion file(s) could not be read (reasons above): "
+                 + ", ".join(failed[:20]) + (", ..." if len(failed) > 20 else ""))
 
 
 if __name__ == "__main__":

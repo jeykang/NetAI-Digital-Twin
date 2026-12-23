@@ -95,6 +95,9 @@ python3 planning/runner.py            # scores all on-disk egomotion clips
 # options: --horizon 3.0 --scale 10.0 --workers 32 --max-clips N
 ```
 
+Clips that a run does not score (`--max-clips`, an unreadable file) keep the row of an
+earlier run. Use another `--output-dir` to try a different horizon or scale.
+
 Then re-run Gold scoring (`edge_case_scorer --backend metadata`) — it will log
 "Loaded planning scores for N clips" and record the diagnostic.
 

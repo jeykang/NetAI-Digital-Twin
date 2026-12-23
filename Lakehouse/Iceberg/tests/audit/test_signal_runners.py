@@ -1,5 +1,6 @@
 """The programs that write the difficulty signals: sky brightness, conflict, behavioral
-and camera perception, with the two scripts between the camera scores and Gold.
+and camera perception, with the two scripts between the camera scores and Gold, and the
+planning diagnostic.
 
 They run by hand, often again over files of an earlier run. What the tests hold them to:
 a run that measures only part of the clips (a limit, Ctrl-C, a broken archive, a missing
@@ -166,8 +167,9 @@ import os, runpy, sys, traceback
 if os.environ.pop("FULL_DISK", None):
     import resource
     resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+del sys.argv[0]
 try:
-    runpy.run_path(sys.argv[1], run_name="__main__")
+    runpy.run_path(sys.argv[0], run_name="__main__")
     status = 0
 except SystemExit as stop:
     status = stop.code if isinstance(stop.code, int) else int(stop.code is not None)
@@ -182,7 +184,7 @@ os._exit(status)
 """
 
 
-def _script(name, root, cwd=None, full_disk=False):
+def _script(name, root, *args, cwd=None, full_disk=False):
     """Run a program of planning/ from the folder `cwd`, with `root` as its dataset
     (None: the one it finds by itself)."""
     env = {k: v for k, v in os.environ.items() if k != "NFS_ROOT"}
@@ -190,8 +192,8 @@ def _script(name, root, cwd=None, full_disk=False):
         env["NFS_ROOT"] = str(root)
     if full_disk:
         env["FULL_DISK"] = "1"
-    return subprocess.run([sys.executable, "-c", RUN, str(PLANNING / f"{name}.py")], capture_output=True,
-                          text=True, env=env, cwd=cwd or root)
+    return subprocess.run([sys.executable, "-c", RUN, str(PLANNING / f"{name}.py"), *map(str, args)],
+                          capture_output=True, text=True, env=env, cwd=cwd or root)
 
 
 def _label_chunks(root):
@@ -311,6 +313,70 @@ def test_label_file_without_boxes_is_an_empty_road(tmp_path, first):
     # CLIPS[2] has no label file: nothing says that its road is empty
     expect(gated == {CLIPS[0]: 1.0, CLIPS[1]: 0.0, CLIPS[2]: 1.0}, f"gated: {gated}")
     expect("1 clips have no row" in run.stdout, run.stdout)
+
+
+# --------------------------------------------------------------- planning diagnostic
+
+@pytest.fixture
+def drives(tmp_path):
+    """One 10 s drive per clip, each with a harder turn than the one before it. `run` starts
+    planning/runner.py on them."""
+    folder = tmp_path / "labels/egomotion/egomotion.chunk_0001"
+    folder.mkdir(parents=True)
+
+    def write(clip, bend):
+        seconds = [i / 15 for i in range(150)]
+        pq.write_table(pa.table({"timestamp": [int(s * 1e6) for s in seconds], "x": [10.0 * s for s in seconds],
+                                 "y": [bend * s * s for s in seconds]}), folder / f"{clip}.egomotion.parquet")
+
+    for i, clip in enumerate(CLIPS):
+        write(clip, 0.1 * (i + 1))
+    return types.SimpleNamespace(
+        write=write, folder=folder, file=tmp_path / ".planning/planning_shard_00_of_01.parquet",
+        run=lambda *args, **options: _script("runner", tmp_path, "--egomotion-root", folder.parent, "--output-dir",
+                                             tmp_path / ".planning", *args, **options))
+
+
+def test_planning_run_over_a_part_keeps_the_other_clips(drives, tmp_path):
+    run = drives.run()
+    before = _rows(drives.file)
+    expect(run.returncode == 0 and sorted(before) == CLIPS, f"exit code {run.returncode}: {run.stderr}")
+    (tmp_path / ".withdrawn").mkdir()
+    (tmp_path / ".withdrawn/list.csv").write_text(f"clip_id\n{CLIPS[4]}\n")
+    drives.write(CLIPS[0], 2.0)
+    run = drives.run("--max-clips", 2, "--scale", 20)
+    after = _rows(drives.file)
+    expect(run.returncode == 0 and sorted(after) == CLIPS[:4] + CLIPS[5:], f"left in the file: {sorted(after)}")
+    expect(after[CLIPS[0]]["cv_l2_3s_m"] > 10 * before[CLIPS[0]]["cv_l2_3s_m"], "the clip was not scored again")
+    expect(all(after[c]["cv_l2_3s_m"] == before[c]["cv_l2_3s_m"] for c in (CLIPS[2], CLIPS[3], CLIPS[5])),
+           "a clip that was not scored changed its stored value")
+    expect(all(abs(r["planning_score"] - min(1.0, r["cv_l2_3s_m"] / 20)) < 1e-9 for r in after.values()),
+           f"the scores have different scales: {after}")
+
+
+def test_planning_run_names_the_files_it_cannot_read(drives):
+    drives.run()
+    before = _rows(drives.file)
+    (drives.folder / f"{CLIPS[2]}.egomotion.parquet").write_bytes(b"PAR1 cut off")
+    run = drives.run()
+    expect(run.returncode != 0 and CLIPS[2] in run.stderr, f"exit code {run.returncode}: {run.stderr}")
+    expect(_rows(drives.file)[CLIPS[2]] == before[CLIPS[2]], "the clip lost its stored score")
+
+
+@pytest.mark.parametrize("trouble", ["no input", "full disk", "damaged scores"])
+def test_planning_run_that_cannot_finish_leaves_the_file(drives, trouble):
+    drives.run()
+    if trouble == "no input":
+        for path in drives.folder.iterdir():
+            path.unlink()
+    if trouble == "damaged scores":
+        drives.file.write_bytes(b"PAR1 cut off")
+    before = drives.file.read_bytes()
+    run = drives.run(full_disk=trouble == "full disk")
+    said = {"no input": "was not written", "full disk": "OSError", "damaged scores": "move the file away"}[trouble]
+    expect(run.returncode != 0 and said in run.stderr, f"exit code {run.returncode}: {run.stderr}")
+    expect(drives.file.read_bytes() == before and os.listdir(drives.file.parent) == [drives.file.name],
+           "the stored file changed, or a part of a file was left behind")
 
 
 # ------------------------------------------------------------------ camera perception

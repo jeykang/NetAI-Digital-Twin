@@ -42,6 +42,8 @@ from pyspark.sql.types import (
     ArrayType, BooleanType, IntegerType, LongType, StringType, StructField, StructType,
 )
 
+from .catalog_errors import is_absent
+from .register_bronze import warn_of_name_clashes
 from .table_updates import ensure_table, replace_groups
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
 
@@ -131,6 +133,21 @@ class CanonicalBronzeBuilder:
 
     def _full(self, name: str) -> str:
         return f"{self.cat}.{self.ns}.{name}"
+
+    def _raw_sensor(self, name: str) -> Optional[DataFrame]:
+        """The raw table of one sensor, or None when that sensor was never registered.
+
+        Any other failure is raised. Leaving a sensor out because the catalog did not
+        answer would write a table that looks complete and lacks that sensor's rows.
+        """
+        full = self._raw(name)
+        try:
+            return self.spark.table(full)
+        except Exception as e:
+            if not is_absent(e, full):
+                raise
+            print(f"  [SKIP] {full}: {str(e)[:80]}", flush=True)
+            return None
 
     def _write(self, df: DataFrame, table: str) -> int:
         """createOrReplace via writeTo, then count."""
@@ -261,20 +278,23 @@ class CanonicalBronzeBuilder:
         removal upstream) has no chunk there, so for those rows only the chunk
         directory of the timestamp file itself is used; without either, filename
         stays NULL rather than naming a path that was never checked.
+
+        In fuse mode the timestamp file of a chunk that is still zipped lies in the
+        mounted archive, <mount>/camera/<sensor>/<sensor>.chunk_NNNN.zip/, and the
+        video beside it. There is no extracted chunk directory under source_path to
+        point at, so those rows name the video in the mounted archive.
         """
         t0 = self._begin("canonical-camera", "Camera")
         clip_index = self.spark.table(self._raw("clip_index")).select("clip_id", "chunk")
         src_root = self.cfg.nvidia.source_path
         parts: List[DataFrame] = []
         for sensor in CAMERA_SENSORS:
-            tbl = self._raw(f"cam_{sensor}_ts")
-            try:
-                src = self.spark.table(tbl)
-            except Exception as e:
-                print(f"  [SKIP] {tbl}: {str(e)[:80]}", flush=True)
+            src = self._raw_sensor(f"cam_{sensor}_ts")
+            if src is None:
                 continue
             clip_col = _clip_id_from_path(F.input_file_name())
             path_chunk = F.regexp_extract(F.input_file_name(), r"chunk_(\d+)", 1)
+            archive = F.regexp_extract(F.input_file_name(), r"^file:/*(/.*\.zip)/[^/]+$", 1)
             df = (
                 src.select(
                     clip_col.alias("clip_id"),
@@ -283,17 +303,22 @@ class CanonicalBronzeBuilder:
                     F.col("timestamp").alias("sensor_timestamp"),
                     F.lit(sensor).alias("camera_name"),
                     F.when(path_chunk != "", path_chunk.cast("long")).alias("path_chunk"),
+                    F.when(archive != "", archive).alias("archive"),
                 ).filter(F.col("clip_id") != "")
             )
             chunk = F.coalesce(F.col("chunk").cast("long"), F.col("path_chunk"))
+            chunk_dir = F.concat(
+                F.lit(f"{src_root}/camera/{sensor}/{sensor}.chunk_"),
+                F.lpad(chunk.cast("string"), 4, "0"),
+            )
             df = (
                 df.join(clip_index, on="clip_id", how="left")
                 .select(
                     "clip_id", "frame_id", "system_timestamp",
                     "sensor_timestamp", "camera_name",
                     F.concat(
-                        F.lit(f"file:{src_root}/camera/{sensor}/{sensor}.chunk_"),
-                        F.lpad(chunk.cast("string"), 4, "0"),
+                        F.lit("file:"),
+                        F.coalesce(F.col("archive"), chunk_dir),
                         F.lit("/"),
                         F.col("clip_id"),
                         F.lit(f".{sensor}.mp4"),
@@ -301,6 +326,9 @@ class CanonicalBronzeBuilder:
                 )
             )
             parts.append(df)
+        if not parts:
+            raise RuntimeError(f"no raw camera table ({self._raw('cam_<sensor>_ts')}): register the "
+                               f"camera archives first. Without them every clip would lack its cameras.")
         df = parts[0]
         for p in parts[1:]:
             df = df.unionByName(p)
@@ -335,11 +363,8 @@ class CanonicalBronzeBuilder:
         t0 = self._begin("canonical-radar", "Radar")
         parts: List[DataFrame] = []
         for sensor in RADAR_SENSORS:
-            tbl = self._raw(f"radar_{sensor}")
-            try:
-                src = self.spark.table(tbl)
-            except Exception as e:
-                print(f"  [SKIP] {tbl}: {str(e)[:80]}", flush=True)
+            src = self._raw_sensor(f"radar_{sensor}")
+            if src is None:
                 continue
             path = F.input_file_name()
             df = src.select(
@@ -415,10 +440,8 @@ class CanonicalBronzeBuilder:
         # Cameras
         cam_pairs_list: List[DataFrame] = []
         for sensor in CAMERA_SENSORS:
-            tbl = self._raw(f"cam_{sensor}_ts")
-            try:
-                src = self.spark.table(tbl)
-            except Exception:
+            src = self._raw_sensor(f"cam_{sensor}_ts")
+            if src is None:
                 continue
             cam_pairs_list.append(src.select(
                 _clip_id_from_path(F.input_file_name()).alias("clip_id"),
@@ -428,10 +451,8 @@ class CanonicalBronzeBuilder:
         # Radar
         rad_pairs_list: List[DataFrame] = []
         for sensor in RADAR_SENSORS:
-            tbl = self._raw(f"radar_{sensor}")
-            try:
-                src = self.spark.table(tbl)
-            except Exception:
+            src = self._raw_sensor(f"radar_{sensor}")
+            if src is None:
                 continue
             rad_pairs_list.append(src.select(
                 _clip_id_from_path(F.input_file_name()).alias("clip_id"),
@@ -479,12 +500,18 @@ class CanonicalBronzeBuilder:
         """Refresh supplied obstacle labels, retaining annotations for other clips.
 
         NVIDIA distributes per-clip Parquets inside per-chunk ZIPs. Expanded
-        Parquets and files already in canonical form are also valid input.
+        Parquets and files already in canonical form are also valid input. Hidden
+        folders are not read: an extraction that is still running, or was stopped,
+        keeps its incomplete files in one (.<chunk>.extracting).
         """
         root = Path(self.cfg.nvidia.source_path) / "labels" / "obstacle.offline"
         full = self._full("DynamicObject")
         ensure_table(self.spark, full, _dynamic_object_schema())
-        for archive_path in sorted(root.rglob("*.zip")):
+
+        def visible(path: Path) -> bool:
+            return not any(part.startswith(".") for part in path.relative_to(root).parts)
+
+        for archive_path in sorted(filter(visible, root.rglob("*.zip"))):
             if not archive_path.is_file():
                 continue
             with tempfile.TemporaryDirectory(prefix="nvidia-labels-") as scratch:
@@ -502,7 +529,7 @@ class CanonicalBronzeBuilder:
                         members.append(str(dest))
                 if members:
                     self._refresh_object_files(full, members)
-        expanded = sorted(str(path) for path in root.rglob("*.parquet") if path.is_file())
+        expanded = sorted(str(path) for path in filter(visible, root.rglob("*.parquet")) if path.is_file())
         if expanded:
             self._refresh_object_files(full, expanded)
         return self.spark.table(full).count()
@@ -676,6 +703,7 @@ def run_canonical_build(
             print("\n[FINALIZE] dropping old Bronze tables ...", flush=True)
             dropped = b.drop_old_tables()
             print(f"  dropped {len(dropped)} old tables", flush=True)
+        warn_of_name_clashes(spark, f"{b.cat}.{b.ns}")
         return results
     finally:
         spark.stop()

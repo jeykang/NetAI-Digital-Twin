@@ -216,9 +216,11 @@ class QualityChecker:
         sp = self.spark.table(self._bronze("aux_sensor_presence"))
         radar_cols = [c for c in sp.columns
                       if c.startswith("radar_") and c != "radar_config"]
+        # A flag without a value declares nothing. It must not make the whole sum NULL,
+        # which would exempt the clip from the radar check.
         expected_radars = reduce(
             lambda a, b: a + b,
-            [F.col(c).cast("int") for c in radar_cols],
+            [F.coalesce(F.col(c).cast("int"), F.lit(0)) for c in radar_cols],
         ) if radar_cols else F.lit(0)
         # The lidar presence flag is `lidar_top_360fov` in v25.10 sensor_presence;
         # detect it defensively in case v26.03 feature_presence renamed it. If no

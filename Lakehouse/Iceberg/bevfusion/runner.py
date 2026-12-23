@@ -4,7 +4,8 @@ Runs in the bevfusion-runner container. Reads a CSV of clip_ids to score
 (produced by a Spark query in spark-iceberg), opens the corresponding
 camera mp4s + lidar parquets on NFS, samples N frames per clip, runs
 BEVFusion inference, and writes per-clip difficulty scores to a parquet
-under <NFS>/.perception/.
+in --output-dir. Gold reads <NFS>/.perception/ (the default); run_cascade.sh
+writes to <NFS>/.perception_bevfusion/, from where the shards are copied.
 
 The "difficulty score" is a temporal-consistency signal — high jitter
 in detection counts / class distribution / confidence across the sampled

@@ -1301,8 +1301,9 @@ class EdgeCaseScorer:
         return (
             f"none of the {total:,} scored clips has a traffic conflict or a perception score. Searched "
             + " and ".join(f"{d} ({len(_shard_paths(d))} parquet files)" for d in folders)
-            + ". planning/conflict_runner.py writes the first and bevfusion/runner.py the second. If the "
-              "files are there, they are about other clips, or a limit left out the clips they are about."
+            + ". planning/conflict_runner.py writes the first; the second holds copies of the shards that "
+              "bevfusion/run_cascade.sh writes to .perception_bevfusion. If the files are there, they are "
+              "about other clips, or a limit left out the clips they are about."
         )
 
     def build_gold_subset(self, scores_df: DataFrame, top_pct: float = 10.0,

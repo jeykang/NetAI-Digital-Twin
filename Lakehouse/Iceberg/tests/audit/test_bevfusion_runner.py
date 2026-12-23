@@ -1,6 +1,7 @@
 """The parts of the BEVFusion runner that do not need a GPU: which frames are
 paired, what a shard file looks like, and what a run does to the scores already in it."""
 import os
+import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -352,3 +353,62 @@ def test_the_launcher_passes_no_resume_on(tmp_path):
            and calls.count("--frames-per-clip 5 ") == 2, f"cohort or N did not reach the runner: {calls}")
     code, calls = launch("--no-resum")
     expect(code != 0 and calls == "", f"a mistyped option started a run: exit {code}, {calls}")
+
+
+def test_the_launcher_says_how_the_scores_get_to_gold(tmp_path):
+    """The containers write next to the folder that Gold reads. The command that the launcher
+    prints for the step in between has to work as it is."""
+    tree = tmp_path / "somebody's checkout"
+    (tree / "bevfusion").mkdir(parents=True)
+    shutil.copy(LAKEHOUSE / "bevfusion" / "run_cascade.sh", tree / "bevfusion")
+    docker = tmp_path / "docker"
+    docker.write_text("#!/bin/sh\n")
+    docker.chmod(0o755)
+    run = subprocess.run(["bash", str(tree / "bevfusion" / "run_cascade.sh")], capture_output=True, text=True,
+                         env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"})
+    command = [line for line in run.stdout.splitlines() if " cp " in line]
+    expect(run.returncode == 0 and len(command) == 1, f"exit {run.returncode}: {run.stdout}")
+
+    dataset = tree / "netai-e2e/nvidia-physicalai-av-subset"
+    (dataset / ".perception_bevfusion").mkdir(parents=True)
+    names = ["bevfusion_shard_00_of_02.parquet", "bevfusion_shard_01_of_02.parquet"]
+    for name in names:
+        (dataset / ".perception_bevfusion" / name).write_text("new")
+    subprocess.run(["bash", "-c", command[0]], check=True, cwd=tmp_path)
+    copied = {p.name: p.read_text() for p in (dataset / ".perception").iterdir()}
+    expect(copied == dict.fromkeys(names, "new"), f"Gold would find {copied}")
+
+
+@pytest.mark.parametrize("fault", [None, "insufficient", "no verdict", "no shards", "still running"])
+def test_a_validation_without_a_result_does_not_look_like_one(tmp_path, fault):
+    """finish_validation.sh said "verdict written" whatever had happened before. Exit code 1 of
+    the analysis is no failure: it stands for "insufficient" too."""
+    pa, pq = pytest.importorskip("pyarrow"), pytest.importorskip("pyarrow.parquet")
+    validation = tmp_path / "Iceberg/bevfusion/validation"
+    validation.mkdir(parents=True)
+    script = (LAKEHOUSE / "bevfusion/validation/finish_validation.sh").read_text()
+    (validation / "finish.sh").write_text(script.replace("/tmp/val_gpu", f"{tmp_path}/val_gpu"))
+    (validation / "VERDICT.txt").write_text("of an earlier run")
+    for shard in (0, 1):
+        if fault != "still running" or shard == 0:
+            (tmp_path / f"val_gpu{shard}.log").write_text(f"ALL_DONE_SHARD_{shard}\n")
+        for n in (10, 20, 40):
+            if fault != "no shards" or n != 40:
+                (validation / f"n{n}").mkdir(exist_ok=True)
+                pq.write_table(pa.table({"clip_id": [f"{shard}"]}), validation / f"n{n}/{shard}.parquet")
+    said = {None: "VERDICT: N=10 sufficient", "insufficient": "VERDICT: N=10 insufficient"}.get(fault, "Traceback")
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for name, text in {"docker": f"echo '{said}'; exit {int(fault is not None)}", "sleep": "exit 0",
+                       "python3": f"exec '{sys.executable}' \"$@\""}.items():
+        (tools / name).write_text(f"#!/bin/sh\n{text}\n")
+        (tools / name).chmod(0o755)
+    run = subprocess.run(["bash", str(validation / "finish.sh")], capture_output=True, text=True, timeout=60,
+                         env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"})
+    verdict = (validation / "VERDICT.txt").read_text()
+    if fault in (None, "insufficient"):
+        expect(run.returncode == 0 and verdict == said + "\n", f"exit {run.returncode}, {verdict}: {run.stderr}")
+    else:
+        expect(run.returncode == 1 and verdict == "of an earlier run" and "verdict written" not in run.stdout
+               and "is not from this run" in run.stderr, f"exit {run.returncode}, {verdict}: {run.stdout}")
+    expect(not (validation / "VERDICT.tmp").exists(), "a temporary file is left")

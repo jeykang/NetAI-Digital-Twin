@@ -17,6 +17,9 @@
 #
 # Output: <NFS>/.perception_bevfusion/bevfusion_shard_NN_of_02.parquet
 # (kept separate from the retired YOLO scorer's .perception/ — see §12).
+# Gold reads <NFS>/.perception: when both containers are done, copy the shards there
+# (the command is printed at the end) and run Gold scoring again. Until then Gold keeps
+# the scores of the earlier run, without a message.
 #
 # Clips withdrawn upstream (nvidia_ingestion/withdrawn_clips.csv) and clips that
 # nvidia_ingestion.audit_local_copy listed under <NFS>/.withdrawn are not read.
@@ -63,3 +66,8 @@ docker rm -f bevfusion_cascade_0 bevfusion_cascade_1 >/dev/null 2>&1 || true
 run_shard 0 0
 run_shard 1 1
 echo "launched cascade shards:"; docker ps --filter name=bevfusion_cascade --format '{{.Names}} {{.Status}}'
+NFS="$ROOT/netai-e2e/nvidia-physicalai-av-subset"
+echo "Gold does not see the new scores yet. When both containers are done, copy them to where it reads them,"
+echo "and run Gold scoring again:"
+printf '  mkdir -p %q && cp %q/bevfusion_shard_*_of_02.parquet %q\n' \
+  "$NFS/.perception" "$NFS/.perception_bevfusion" "$NFS/.perception/"

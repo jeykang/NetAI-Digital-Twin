@@ -23,11 +23,23 @@ metadata:
   labels: {{- include "lakehouse.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.spark.replicas }}
+  # An update ends the old pod first: the cluster may not have room for a second one.
+  # (`Recreate` would do that too, but Helm 4 cannot give it to a release that it has
+  # installed without it.)
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 0, maxUnavailable: 1 }
   selector:
     matchLabels: { app: spark }
   template:
     metadata:
       labels: { app: spark }
+      annotations:
+        # Settings and code are read only when the pod or a program in it starts: a
+        # change in one of them replaces the pod.
+        checksum/config: {{ include (print $.Template.BasePath "/config.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        checksum/code: {{ include (print $.Template.BasePath "/ingestion-code.yaml") . | sha256sum }}
     spec:
       containers:
         - name: spark
@@ -36,7 +48,10 @@ spec:
           workingDir: /opt/spark
           command: ["sleep", "infinity"]
           env:
-            - { name: PYTHONPATH, value: /opt/spark }
+            # /opt/spark: the ingestion packages. The rest is the image's own value, which
+            # plain `python` needs to import pyspark (Spark 3.5.5 ships this py4j).
+            - name: PYTHONPATH
+              value: /opt/spark:/opt/spark/python:/opt/spark/python/lib/py4j-0.10.9.7-src.zip
           envFrom: {{- include "lakehouse.envFrom" . | nindent 12 }}
           resources: {{- toYaml .Values.spark.resources | nindent 12 }}
           volumeMounts:

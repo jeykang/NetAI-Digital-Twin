@@ -27,6 +27,19 @@ helm upgrade --install lakehouse deploy/helm/lakehouse -n lakehouse \
   -f deploy/helm/lakehouse/values-prod.yaml
 ```
 
+An upgrade that changes a setting, a chart-managed secret or the mounted code restarts the
+pods that read it. A pipeline that is running in the Spark pod ends with the pod, so upgrade
+between runs. The first upgrade from a chart whose pods do not have the `checksum/`
+annotations restarts all of them, whatever it changes. The content of an external secret is
+not compared: after a change in it, restart the pods with
+`kubectl rollout restart deployment,statefulset -n lakehouse`.
+
+Helm 3 reports success even if the Spark pod cannot start, also with `--wait` or
+`--atomic`. So check it after an install or upgrade:
+```bash
+kubectl rollout status deployment/lakehouse-spark -n lakehouse
+```
+
 ## Run ingestion after uploading the data
 
 The default pod uses the public Spark/Iceberg image with the core Python packages

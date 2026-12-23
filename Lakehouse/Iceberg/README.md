@@ -90,15 +90,35 @@ You can verify the installed software versions using the following commands:
 3. **Verify initial provisioning**
 
     ```bash
-    docker compose ps --all preflight polaris-bootstrap setup_bucket polaris-setup
+    docker compose ps --all preflight polaris-bootstrap setup_bucket polaris-setup superset-init
     ```
 
-    The four one-shot services should exit successfully. `preflight` fails, and no
-    service that publishes a port starts, when the ports are published beyond this
-    machine while the default passwords are still in use (`docker compose logs
-    preflight` names them). The bucket and named
+    The five one-shot services should exit successfully. `preflight` fails, and no
+    service that publishes a port or stores a password starts, when the ports are
+    published beyond this machine while the default passwords are still in use
+    (`docker compose logs preflight` names them). The bucket and named
     Polaris catalog are created during setup. Open the MinIO console at
     `http://localhost:9001` to inspect the configured bucket.
+
+    To change a password or key later, set it in `.env` and run `./start.sh` again. For
+    some there is more to do or to know:
+
+    - Put a value that contains `$`, or `#` after a space, in single quotes. Without them
+      Compose drops that part. Write a single quote inside them as `\'`.
+    - `SUPERSET_ADMIN_PASSWORD` is applied at every start, except for the default
+      `admin`. Change it in `.env`: a password that is changed inside Superset lasts
+      only until the next start. Earlier versions of this stack applied it only at the
+      very first start. So after an update from one of them, put the password that you log
+      in with into `.env` before you start: an older one there would replace it.
+    - After a change of `SUPERSET_SECRET_KEY`, `superset-init` encrypts the passwords of
+      the saved database connections again. It knows the key of `example.env`; any other
+      former key has to be in `SUPERSET_PREVIOUS_SECRET_KEY` for that start.
+    - `POLARIS_ROOT_CLIENT_SECRET`, `POLARIS_PG_PASSWORD` and `SUPERSET_DB_PASSWORD` are
+      stored in the databases at the first start, and have to be changed there first:
+      the first one as `.env.example` describes, the other two in `psql` with
+      `ALTER ROLE <user> PASSWORD '<new password>'`. Do not use `$` in
+      `POLARIS_PG_PASSWORD`, nor `@` or `%` in `SUPERSET_DB_PASSWORD`: Polaris and
+      Superset would read them as something else.
 
     `polaris-bootstrap` also succeeds when `polaris_pg_data/` already holds the
     catalog. It fails, and Polaris does not start, when that catalog was created by

@@ -41,6 +41,11 @@ if [ -n "$unchanged" ]; then
         echo "  Set them in .env (see .env.example), or leave LAKEHOUSE_BIND_ADDR at 127.0.0.1"
         echo "  and reach the stack through an SSH tunnel:"
         echo "      ssh -L 8088:localhost:8088 -L 9001:localhost:9001 <this host>"
+        case "$unchanged" in
+            *POLARIS_ROOT_CLIENT_SECRET*)
+                echo "  A Polaris catalog that exists already keeps the root secret it was created with."
+                echo "  Change it there first: .env.example says how, at POLARIS_ROOT_CLIENT_SECRET." ;;
+        esac
     } >&2
     exit 1
 fi

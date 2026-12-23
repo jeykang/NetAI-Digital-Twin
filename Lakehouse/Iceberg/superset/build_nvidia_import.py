@@ -30,6 +30,8 @@ only, and Trino cannot read them.
 
 import io
 import json
+import os
+import sys
 import uuid
 import zipfile
 
@@ -38,7 +40,7 @@ import yaml
 
 SUPERSET_URL = "http://localhost:8088"
 USERNAME = "admin"
-PASSWORD = "admin"
+PASSWORD = os.environ.get("SUPERSET_ADMIN_PASSWORD") or "admin"
 
 # Fixed UUIDs so re-imports overwrite rather than duplicate (uuid5-derived)
 DB_UUID = "ee777ec4-517c-4386-92af-21cc43684489"  # existing Trino connection
@@ -594,6 +596,9 @@ def main():
         "username": USERNAME, "password": PASSWORD,
         "provider": "db", "refresh": True,
     })
+    if r.status_code == 401:
+        sys.exit(f"Superset refused the password of the user {USERNAME}. It is taken from the environment\n"
+                 "variable SUPERSET_ADMIN_PASSWORD (default: admin). Set it to the value in your .env file.")
     token = r.json()["access_token"]
     S.headers["Authorization"] = f"Bearer {token}"
 

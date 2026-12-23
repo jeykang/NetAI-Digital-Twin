@@ -14,6 +14,7 @@ config:
   polarisUri: "http://polaris:8181/api/catalog"
   polarisCatalogName: "lakehouse_catalog"
   polarisScope: "PRINCIPAL_ROLE:ALL"
+  polarisOauth2ServerUri: ""  # "" = polarisUri + /v1/oauth/tokens
   awsS3Endpoint: "http://minio:9000"
   awsRegion: "us-east-1"
   s3Bucket: "warehouse"
@@ -31,15 +32,26 @@ config:
   nvidiaLidarMode: "blob"
   nvidiaSilverMode: "view"
   nvidiaGoldMode: "materialized"
+  nvidiaGoldAllowBronze: ""   # "1" = let Gold scoring read unfiltered Bronze when no
+                              # Silver layer exists (experiments only)
+  nvidiaFuseRoot: ""          # fuse mode only: where the zips are mounted ("" = /mnt/nvidia-fuse)
 
 # --- Secrets (override in prod; NEVER commit real values) --------------------
+# `helm upgrade` restarts pods so that they read a changed value: all of them after a change
+# here, the Spark pod after one in `config` above, which ends a pipeline that is running in
+# it. Two values are stored in a database at the first install, and a new value here does not
+# change them there: postgresPassword (use ALTER ROLE ... PASSWORD in Postgres first) and
+# polarisRootClientSecret (.env.example describes how to change it in Polaris).
 secrets:
-  existingSecret: ""          # if set, use this pre-created Secret and ignore values below
+  # If set, use this pre-created Secret and ignore the values below. Helm does not notice
+  # when its content changes, so the pods keep the old one until you restart them:
+  #   kubectl rollout restart deployment,statefulset -n <namespace>
+  existingSecret: ""
   polarisCredential: "root:s3cr3t"      # client_id:client_secret
   awsAccessKeyId: "minioadmin"
   awsSecretAccessKey: "minioadmin"
   postgresUser: "polaris"
-  postgresPassword: "polaris"
+  postgresPassword: "polaris"           # no `$` in it: Polaris changes `$$`, `${` and `\$`
   minioRootUser: "minioadmin"
   minioRootPassword: "minioadmin"
   polarisRootClientId: "root"

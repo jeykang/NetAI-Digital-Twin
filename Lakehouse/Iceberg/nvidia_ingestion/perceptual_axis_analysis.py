@@ -110,15 +110,21 @@ def main():
     P = {r["clip_id"]: r for r in pr}
     # join with time_of_day / hour
     tod, conf, ndet, pscore, confl = [], [], [], [], []
+    unscored = 0
     for cid, r in P.items():
         s = sc.get(cid)
         if not s or s.get("time_of_day") is None:
+            continue
+        # Without a value no frame of the clip could be scored, which is not the same as no
+        # detection (0.0): the clip says nothing about darkness and is left out.
+        if r["mean_max_conf"] is None or r["mean_n_detections"] is None or r["perception_score"] is None:
+            unscored += 1
             continue
         tod.append(s["time_of_day"]); conf.append(r["mean_max_conf"])
         ndet.append(r["mean_n_detections"]); pscore.append(r["perception_score"])
         confl.append(s["conflict"] if s.get("conflict") is not None else 0.0)
     n = len(tod)
-    print(f"  cohort n={n}")
+    print(f"  cohort n={n}" + (f" ({unscored} more clips could not be scored and are left out)" if unscored else ""))
     print(f"  spearman(time_of_day, mean_max_conf)     = {spearman(tod, conf):+.3f}   (neg = dark degrades confidence)")
     print(f"  spearman(time_of_day, mean_n_detections) = {spearman(tod, ndet):+.3f}   (neg = dark = fewer detections)")
     print(f"  spearman(time_of_day, perception_score)  = {spearman(tod, pscore):+.3f}   (does the damper call dark harder?)")

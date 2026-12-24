@@ -19,7 +19,7 @@ def dets(mp4):
         cap.set(cv2.CAP_PROP_POS_FRAMES, i); ok, f = cap.read()
         if not ok:
             continue
-        f = cv2.resize(cv2.cvtColor(f, cv2.COLOR_BGR2RGB), SZ)   # common grid -> comparable coords
+        f = cv2.resize(f, SZ)   # common grid -> comparable coords; B,G,R, as ultralytics expects
         r = m.predict(f, conf=0.05, classes=AD, verbose=False, device="cpu")
         b = r[0].boxes; keep = b.conf.cpu().numpy() > 0.25
         out[i] = b.xyxy.cpu().numpy()[keep]

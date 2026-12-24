@@ -35,8 +35,10 @@ def _ndet(frame, thr=0.3):
 
 
 def _grab(cap, idx):
+    """Frame `idx` as OpenCV decodes it, None if it cannot be decoded. Its channel order
+    (B, G, R) is the one ultralytics expects of a numpy image."""
     cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx)); ok, f = cap.read()
-    return cv2.cvtColor(f, cv2.COLOR_BGR2RGB) if ok else None
+    return f if ok else None
 
 
 def find_agent_window(mp4, win=WIN, samples=12, gate_idxs=GATE_IDXS, proposals=3):

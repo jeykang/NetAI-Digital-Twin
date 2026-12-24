@@ -5,7 +5,9 @@
 services:
   # 0. Start-up check (one-shot). Refuses to bring the stack up when its ports are
   # published beyond this machine while it still uses the development credentials
-  # that an empty .env gives it. See deploy/compose-preflight.sh.
+  # that an empty .env gives it. See deploy/compose-preflight.sh. Every service that is
+  # given a credential waits for it: the databases, Polaris and Superset store theirs at
+  # their first start, and a start that is refused must not leave the development ones there.
   preflight:
     image: alpine/curl:8.24.0
     container_name: lakehouse_preflight
@@ -93,6 +95,9 @@ services:
   postgres:
     image: postgres:16
     container_name: polaris_postgres
+    depends_on:
+      preflight:
+        condition: service_completed_successfully
     networks:
       - lakehouse_net
     environment:
@@ -114,11 +119,13 @@ services:
   # 1.5.0) into success, so that `polaris` starts on an existing catalog, and lets
   # every other failure through. The root secret is stored at the first bootstrap:
   # changing POLARIS_ROOT_CLIENT_SECRET afterwards does not change it in an existing
-  # realm.
+  # realm (.env.example describes how to do that).
   polaris-bootstrap:
     image: apache/polaris-admin-tool:${POLARIS_ADMIN_VERSION:-${POLARIS_VERSION:-1.5.0}}
     container_name: polaris_bootstrap
     depends_on:
+      preflight:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
     networks:
@@ -213,9 +220,17 @@ services:
         apk add --no-cache jq
 
         echo "Obtaining Polaris root access token..."
+        # Encoded, because `&`, `+` and `%` have a meaning of their own in a form.
         TOKEN_RESPONSE=$$(curl --fail-with-body -s -S -X POST http://polaris:8181/api/catalog/v1/oauth/tokens \
-          -H 'Content-Type: application/x-www-form-urlencoded' \
-          -d "grant_type=client_credentials&client_id=$$POLARIS_ROOT_CLIENT_ID&client_secret=$$POLARIS_ROOT_CLIENT_SECRET&scope=PRINCIPAL_ROLE:ALL")
+          -d grant_type=client_credentials \
+          --data-urlencode "client_id=$$POLARIS_ROOT_CLIENT_ID" \
+          --data-urlencode "client_secret=$$POLARIS_ROOT_CLIENT_SECRET" \
+          -d scope=PRINCIPAL_ROLE:ALL) || {
+          echo "Polaris gave no access token: $$TOKEN_RESPONSE" >&2
+          echo "If POLARIS_ROOT_CLIENT_SECRET was changed: an existing catalog keeps the secret it was" >&2
+          echo "created with, and .env.example describes how to change it there." >&2
+          exit 1
+        }
         TOKEN=$$(echo "$$TOKEN_RESPONSE" | jq -r '.access_token')
         if [ -z "$$TOKEN" ] || [ "$$TOKEN" = "null" ]; then
           echo "Failed to obtain token" >&2
@@ -281,8 +296,10 @@ services:
       - POLARIS_URI=http://polaris:8181/api/catalog
       - POLARIS_CATALOG_NAME=${POLARIS_CATALOG_NAME:-lakehouse_catalog}
       - POLARIS_CREDENTIAL=${POLARIS_ROOT_CLIENT_ID:-root}:${POLARIS_ROOT_CLIENT_SECRET:-s3cr3t}
-      - POLARIS_SCOPE=PRINCIPAL_ROLE:ALL
-      - KAIST_SOURCE_PATH=/user_data/kaist-simulated
+      - POLARIS_SCOPE=${POLARIS_SCOPE:-PRINCIPAL_ROLE:ALL}
+      - KAIST_SOURCE_PATH=${KAIST_SOURCE_PATH:-/user_data/kaist-simulated}
+      # A name without a value hands the setting over as .env has it. While it has none,
+      # the container does not get the variable, and the program's own default applies.
       - S3_BUCKET
       - SPARK_CATALOG_NAME
       # The name of the same catalog in Trino (trino/etc/catalog/<name>.properties):
@@ -294,9 +311,13 @@ services:
       - NVIDIA_NS_GOLD
       - NVIDIA_SILVER_MODE
       - NVIDIA_GOLD_MODE
+      - NVIDIA_GOLD_ALLOW_BRONZE
       - NVIDIA_LIDAR_MODE
+      - NVIDIA_FUSE_ROOT
       - SPARK_DRIVER_MEMORY
-      - PYTHONPATH=/opt/spark
+      # /opt/spark: the packages mounted below. The rest is the image's own value, which
+      # plain `python` needs to import pyspark (Spark 3.5.5 ships this py4j).
+      - PYTHONPATH=/opt/spark:/opt/spark/python:/opt/spark/python/lib/py4j-0.10.9.7-src.zip
     depends_on:
       preflight:
         condition: service_completed_successfully
@@ -392,6 +413,9 @@ services:
   superset-db:
     image: postgres:15
     container_name: superset-db
+    depends_on:
+      preflight:
+        condition: service_completed_successfully
     networks:
       - lakehouse_net
     environment:
@@ -418,6 +442,7 @@ services:
       timeout: 10s
       retries: 30
 
+  # Sets up Superset at every `compose up` (one-shot): database schema, `admin` login, roles.
   superset-init:
     build:
       context: ./superset
@@ -427,12 +452,15 @@ services:
     networks:
       - lakehouse_net
     depends_on:
+      preflight:
+        condition: service_completed_successfully
       superset-db:
         condition: service_healthy
       redis:
         condition: service_healthy
     environment:
       - SUPERSET_SECRET_KEY=${SUPERSET_SECRET_KEY:-this_is_a_very_secret_key}
+      - SUPERSET_PREVIOUS_SECRET_KEY
       - SUPERSET_CONFIG_PATH=/app/superset_config.py
       - SUPERSET__SQLALCHEMY_DATABASE_URI=postgresql+psycopg2://${SUPERSET_DB_USER:-superset}:${SUPERSET_DB_PASSWORD:-superset}@superset-db:5432/${SUPERSET_DB_NAME:-superset}
       - ADMIN_PASSWORD=${SUPERSET_ADMIN_PASSWORD:-admin}
@@ -443,7 +471,20 @@ services:
     volumes:
       - superset_home:/app/superset_home
       - ./superset/superset_config.py:/app/superset_config.py:ro
-    command: ["/app/docker/docker-init.sh"]
+      - ./superset/reencrypt_secrets.py:/app/reencrypt_secrets.py:ro
+    # First the stored secrets are brought to the current SUPERSET_SECRET_KEY, because the
+    # image's set-up script stops at one that it cannot decrypt. That script creates the
+    # `admin` login but leaves an existing one alone, so a password from .env is set after
+    # it. The development default is not: it would undo a password changed inside Superset.
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        python /app/reencrypt_secrets.py
+        /app/docker/docker-init.sh
+        if [ "$$ADMIN_PASSWORD" != admin ]; then
+          superset fab reset-password --username admin --password "$$ADMIN_PASSWORD"
+        fi
     restart: "no"
 
   superset:

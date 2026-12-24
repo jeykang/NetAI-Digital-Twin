@@ -26,7 +26,7 @@ from scipy.stats import spearmanr
 
 def load_scores(path: str) -> pd.Series:
     df = pd.read_parquet(path)
-    return df.set_index("clip_id")["perception_score"]
+    return df.set_index("clip_id")["perception_score"].dropna()      # NULL: could not be scored
 
 
 def jaccard_topk(s1: pd.Series, s2: pd.Series, top_pct: float) -> float:

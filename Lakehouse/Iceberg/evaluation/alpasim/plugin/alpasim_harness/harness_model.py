@@ -21,11 +21,17 @@ IMPORTANT — what does and does not transfer:
     * track-consuming policies (reactive_idm) CANNOT transfer faithfully — they are
       given an empty agent set here and will behave as their track-free fallback.
       They are excluded rather than silently degraded; see HARNESS_POLICY_DENY.
+
+What AlpaSim hands over (0.134.0; the same in every release up to 0.224.0): a pose is a
+`PoseAtTime` message with `timestamp_us`, `pose.vec` and `pose.quat`, a camera frame is a
+(timestamp_us, image) pair. Anything else stops the rollout with an error. A policy that is
+given a made-up position, speed or time still drives, and its score means nothing.
 """
 from __future__ import annotations
 
 import importlib
 import logging
+import math
 import os
 from typing import Any
 
@@ -40,6 +46,14 @@ from alpasim_driver.models.base import (
 from alpasim_driver.schema import ModelConfig
 
 logger = logging.getLogger(__name__)
+
+# Which bridge drove a rollout. Raise it with every change of what a policy is given or of how
+# its plan is handed back: evaluation/rollouts.py reads it from the driver's log, so that
+# rollouts of different bridges are not compared. A bridge that logs no version is an older
+# one, which did not find the poses in AlpaSim's messages.
+BRIDGE_VERSION = 3
+# The run's own folder as the driver sees it (`output_dir` in configs/driver/harness.yaml).
+DRIVER_DIR = "/mnt/output/driver"
 
 # Policies that read ground-truth agent tracks cannot be run faithfully here.
 HARNESS_POLICY_DENY = {"reactive_idm", "replay_human"}
@@ -60,28 +74,38 @@ class _AlpaSimSensorReader:
         return list(self._by_cam)
 
     def _history_frames(self, camera: str, t_us):
+        """(capture time, image) of the newest frame at or before each requested time."""
         if any(t > self.max_t_us for t in t_us):
             raise ValueError(f"{camera}: request past decision time {self.max_t_us}")
-        history = self._by_cam.get(camera) or []
+        # Not a ValueError: policies take that for a decision without enough history and
+        # return no plan, and the vehicle would stand still for the whole rollout.
+        if camera not in self._by_cam:
+            raise LookupError(f"{camera} is not among the cameras AlpaSim delivers "
+                              f"({self.available()}; inference.use_cameras in the driver config)")
+        try:
+            history = [(int(t), image) for t, image in self._by_cam[camera]]
+        except (TypeError, ValueError) as e:
+            raise TypeError(f"{camera}: AlpaSim's frames are not (timestamp_us, image) pairs: {e}") from e
         selected = []
         for t in t_us:
-            frame = max((f for f in history if f.timestamp_us <= t),
-                        key=lambda f: f.timestamp_us, default=None)
+            frame = max((f for f in history if f[0] <= t), key=lambda f: f[0], default=None)
             if frame is None:
                 return []
             selected.append(frame)
         return selected
 
     def frame_times(self, camera: str, t_us):
-        return [f.timestamp_us for f in self._history_frames(camera, t_us)]
+        return [t for t, _ in self._history_frames(camera, t_us)]
 
     def frames(self, camera: str, t_us):
         out = []
-        for f in self._history_frames(camera, t_us):
-            img = f.image
+        for _, img in self._history_frames(camera, t_us):
             if isinstance(img, torch.Tensor):
                 img = img.detach().cpu().numpy()
-            out.append(np.asarray(img, dtype=np.uint8))
+            img = np.asarray(img)
+            if img.ndim != 3 or img.shape[2] != 3 or img.dtype != np.uint8:
+                raise TypeError(f"{camera}: AlpaSim's image is {img.dtype} {img.shape}, not HxWx3 uint8")
+            out.append(img)
         return out
 
     def lidar(self, t_us: int, sensor: str = "lidar_top_360fov"):
@@ -110,11 +134,26 @@ class HarnessPolicyModel(BaseTrajectoryModel):
         if harness_dir and os.path.isdir(harness_dir) and harness_dir not in sys.path:
             sys.path.insert(0, harness_dir)
         self._policy = self._build_policy(policy_spec)
+        from metrics import vehicle_headings
+        self._headings = vehicle_headings
         self._device = device
         self._camera_ids = list(camera_ids)
         self._context_length = int(context_length or 1)
         self._freq = int(output_frequency_hz or 2)
-        logger.info("HarnessPolicyModel wrapping %s", getattr(self._policy, "name", policy_spec))
+        self._log_version(getattr(self._policy, "name", policy_spec))
+
+    @staticmethod
+    def _log_version(policy_name: str) -> None:
+        """Say in the driver's log which bridge drives. Also in a file in the run's folder,
+        because a local run keeps its log only when the console output is redirected."""
+        line = f"policy bridge version {BRIDGE_VERSION}, wrapping {policy_name}"
+        logger.info(line)
+        if os.path.isdir(DRIVER_DIR):
+            try:
+                with open(os.path.join(DRIVER_DIR, "policy-bridge.log"), "a") as fh:
+                    fh.write(line + "\n")
+            except OSError as e:
+                logger.warning("bridge: its version is in this log only: %s", e)
 
     @staticmethod
     def _build_policy(spec: str):
@@ -142,27 +181,42 @@ class HarnessPolicyModel(BaseTrajectoryModel):
         # The harness Observation has no command channel; policies assume STRAIGHT.
         return int(command)
 
+    @staticmethod
+    def _pose(p) -> tuple:
+        """(t_us, x, y, z, qx, qy, qz, qw) of one entry of ego_pose_history: the vehicle in
+        AlpaSim's local frame."""
+        try:
+            t_us, v, q = int(p.timestamp_us), p.pose.vec, p.pose.quat
+            xyz, quat = [float(c) for c in (v.x, v.y, v.z)], [float(c) for c in (q.x, q.y, q.z, q.w)]
+        except AttributeError as e:
+            raise TypeError("ego_pose_history does not hold PoseAtTime messages with timestamp_us, "
+                            f"pose.vec and pose.quat, but {type(p).__name__}: {e}") from e
+        norm = math.hypot(*quat)
+        if not all(map(math.isfinite, (*xyz, norm))) or norm < 1e-6:
+            raise ValueError(f"AlpaSim's pose at {t_us} us is not usable: position {xyz}, rotation {quat}")
+        return (t_us, *xyz, *(c / norm for c in quat))
+
     def _observation(self, pi: PredictionInput):
         """PredictionInput -> harness Observation, with NO agent tracks (see docstring)."""
         from scenario import EgoState, Observation
 
-        hist = []
-        for p in pi.ego_pose_history:
-            t_us = int(getattr(p, "timestamp_us", 0))
-            pos = getattr(p, "position", None)
-            rot = getattr(p, "rotation", None)
-            x, y, z = (float(pos[0]), float(pos[1]), float(pos[2])) if pos is not None else (0.0, 0.0, 0.0)
-            yaw = float(np.arctan2(rot[1][0], rot[0][0])) if rot is not None else 0.0
-            hist.append(EgoState(t_us, x, y, yaw, 0.0, 0.0, z))
-        if not hist:
+        poses = [self._pose(p) for p in pi.ego_pose_history]
+        if not poses:
             raise ValueError("AlpaSim supplied an empty ego_pose_history")
+        hist = []
+        for (t_us, x, y, z, qx, qy, qz, qw), after in zip(poses, [*poses[1:], poses[-1]]):
+            yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+            # AlpaSim gives the speed of now only: earlier ones follow from the next pose.
+            dt = (after[0] - t_us) / 1e6
+            vx, vy = ((after[1] - x) / dt, (after[2] - y) / dt) if dt > 0 else (0.0, 0.0)
+            hist.append(EgoState(t_us, x, y, yaw, vx, vy, z, qx, qy, qz, qw))
 
         # speed/acceleration arrive as scalars in the rig frame; project onto heading.
         # While AlpaSim forces the recorded trajectory (force_gt_duration_us, 3 s in our runs) its
         # dynamic state reports zero speed, and `_get_speed_and_acceleration` documents a
         # finite-difference fallback for that case but does not implement it. A policy that reads
-        # speed then plans to stand still at handover and AlpaSim brakes to a crawl (found
-        # 2026-10-07: every constant_velocity rollout before then). Fall back to the ego's own pose
+        # speed then plans to stand still at handover and AlpaSim brakes to a crawl (every
+        # constant_velocity rollout of a bridge before version 3). Fall back to the ego's own pose
         # history over the last ~0.5 s.
         e = hist[-1]
         speed = float(pi.speed)
@@ -184,6 +238,8 @@ class HarnessPolicyModel(BaseTrajectoryModel):
             clip_id=os.environ.get("ALPASIM_SCENE", "alpasim"),
             dataset="alpasim_nurec", t0_us=t0,
             ego_history=hist, agent_history={},          # deliberately empty
+            # AlpaSim tells a model nothing about the vehicle's box: the size is the usual car's,
+            # and ego_center keeps its default. Only policies that read actor tracks use them.
             ego_length=4.87, ego_width=2.12,
             horizon_s=horizon_s, dt_s=1.0 / self._freq,
             sensors=_AlpaSimSensorReader(pi.camera_images, t0),
@@ -208,14 +264,15 @@ class HarnessPolicyModel(BaseTrajectoryModel):
         if n <= 0:
             raise ValueError(f"bridge computed n_steps={n} (horizon={obs.horizon_s}, dt={obs.dt_s})")
         if traj is None:
+            logger.warning("bridge: the policy returned no plan, the vehicle is told to stand still")
             traj = [(0.0, 0.0)] * n                      # refuse to move rather than guess
-        pos = np.zeros((1, n, 3), dtype=np.float32)
-        for k, (x, y) in enumerate(list(traj)[:n]):
-            pos[0, k, 0] = x
-            pos[0, k, 1] = y
-        rot = np.tile(np.eye(3, dtype=np.float32), (1, n, 1, 1))
-        return ModelPrediction(candidate_positions=pos, candidate_rotations=rot,
-                               selected_index=0)
+        plan = [(float(x), float(y)) for x, y in list(traj)[:n]]
+        if len(plan) < n or not np.isfinite(plan).all():
+            raise ValueError(f"the policy's plan has {len(plan)} of {n} points or a value that is not finite: {plan}")
+        # The controller follows the plan's headings as well as its positions. They are the ones the
+        # open-loop metrics give the same plan, which starts at the vehicle, facing along x.
+        headings = self._headings([(0.0, 0.0), *plan], 0.0)
+        return ModelPrediction.from_planar(np.array(plan), np.array(headings))
 
     @property
     def camera_ids(self) -> list[str]:

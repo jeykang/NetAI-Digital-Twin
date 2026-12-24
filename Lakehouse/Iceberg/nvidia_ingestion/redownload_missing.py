@@ -5,8 +5,12 @@ extracted files, download from HuggingFace to local /tmp staging, extract,
 move extracted files to NFS at the manifest's dst path, delete the staged zip.
 
 Safety:
-  * Never deletes a zip until `mv` succeeds AND file count matches
-  * Skips entries that already have >1 KB files on NFS
+  * Never deletes a zip until `mv` succeeds AND the files match the archive
+  * Moves to a hidden name next to the target and renames at the end, so a move that
+    stops halfway (disk full, Ctrl-C) never looks like a finished chunk
+  * Skips entries that already have >1 KB files on NFS. If the download is still in the
+    staging directory, an earlier run stopped before it was done with it: the files
+    must then match the archive as well
   * Honours --max-gb ceiling (raw bytes downloaded this run)
   * Respects --modalities filter so radar-first runs don't touch lidar
 """
@@ -56,6 +60,50 @@ def nfs_dst(entry: dict) -> Path:
     return SUBSET_ROOT / hf_relpath(entry)
 
 
+def staged_download(entry: dict) -> Path:
+    """Where `hf download` puts the file of this entry."""
+    return STAGING / "dl" / entry["sensor"] / hf_relpath(entry)
+
+
+def matches_archive(directory: Path, archive: Path) -> bool:
+    """Is every file of the archive in the directory, with the right size?"""
+    try:
+        with zipfile.ZipFile(archive) as z:
+            return all((directory / m.filename).stat().st_size == m.file_size
+                       for m in z.infolist() if not m.is_dir())
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
+def is_complete(entry: dict) -> bool:
+    """Are the files of this entry in the dataset? A download is removed from staging once
+    its files are in place; one that is still there is compared with them."""
+    target, downloaded = nfs_dst(entry), staged_download(entry)
+    if target.suffix == ".zip":
+        target = target.with_suffix("")
+        return has_real_data(target) and (not downloaded.is_file() or matches_archive(target, downloaded))
+    if not target.is_file() or target.stat().st_size <= 1024:
+        return False
+    return not downloaded.is_file() or downloaded.stat().st_size == target.stat().st_size
+
+
+def move_to_hidden(staged: Path, target: Path) -> Path:
+    """Move a staged file or directory next to `target`, under a hidden name that no
+    reader takes for a chunk. The caller checks it and gives it its real name."""
+    incoming = target.with_name(f".{target.name}.incoming")
+    if incoming.is_dir():
+        shutil.rmtree(incoming)         # shutil.move would put the staged directory INSIDE it
+    try:
+        shutil.move(str(staged), str(incoming))
+    except OSError:
+        if incoming.is_dir():
+            shutil.rmtree(incoming, ignore_errors=True)
+        else:
+            incoming.unlink(missing_ok=True)
+        raise
+    return incoming
+
+
 def process_one(entry: dict) -> tuple[str, str, int]:
     """Download → extract → move. Returns (status, zip_path, bytes).
 
@@ -73,9 +121,7 @@ def process_one(entry: dict) -> tuple[str, str, int]:
         # Bare-file entry: target is the file path itself, "ready" check looks at file
         extract_dir = dst_zip_on_nfs
 
-    if is_zip and has_real_data(extract_dir):
-        return ("SKIP", rel, 0)
-    if not is_zip and extract_dir.is_file() and extract_dir.stat().st_size > 1024:
+    if is_complete(entry):
         return ("SKIP", rel, 0)
 
     local_zip = STAGING / "zips" / rel
@@ -94,7 +140,7 @@ def process_one(entry: dict) -> tuple[str, str, int]:
     )
     if proc.returncode != 0:
         return ("DL_FAIL", rel, 0)
-    downloaded = STAGING / "dl" / entry["sensor"] / rel
+    downloaded = staged_download(entry)
     if not downloaded.exists():
         return ("DL_MISSING", rel, 0)
     dl_bytes = downloaded.stat().st_size
@@ -103,11 +149,12 @@ def process_one(entry: dict) -> tuple[str, str, int]:
     if not is_zip:
         extract_dir.parent.mkdir(parents=True, exist_ok=True)
         try:
-            shutil.move(str(downloaded), str(extract_dir))
+            incoming = move_to_hidden(downloaded, extract_dir)
+            if incoming.stat().st_size != dl_bytes:
+                return ("VERIFY_FAIL:size mismatch", rel, dl_bytes)
+            os.replace(incoming, extract_dir)
         except OSError as e:
             return (f"MV_FAIL:{e}", rel, dl_bytes)
-        if not extract_dir.is_file() or extract_dir.stat().st_size != dl_bytes:
-            return (f"VERIFY_FAIL:size mismatch", rel, dl_bytes)
         try:
             downloaded.parent.rmdir()
         except OSError:
@@ -122,22 +169,25 @@ def process_one(entry: dict) -> tuple[str, str, int]:
     except Exception as e:
         return (f"UNZIP_FAIL:{e}", rel, dl_bytes)
 
-    nfiles_staged = sum(1 for _ in local_extract.rglob("*") if _.is_file())
+    # What is in the directory now (0-byte files, or a part of the chunk) gets replaced.
+    # Files that the archive does not have would be lost: leave such a directory alone.
+    if extract_dir.is_dir():
+        for old in extract_dir.rglob("*"):
+            if old.is_file() and old.stat().st_size and not (local_extract / old.relative_to(extract_dir)).exists():
+                return (f"NOT_IN_ARCHIVE:{old.name}", rel, dl_bytes)
 
-    # Move to NFS. Parent dir should exist (0-byte files there now — remove them first).
+    # Move to NFS, verify, and only then give it the name of the chunk
     extract_dir.parent.mkdir(parents=True, exist_ok=True)
-    if extract_dir.exists():
-        shutil.rmtree(extract_dir, ignore_errors=True)
     try:
-        shutil.move(str(local_extract), str(extract_dir))
+        incoming = move_to_hidden(local_extract, extract_dir)
+        if not matches_archive(incoming, downloaded):
+            return ("VERIFY_FAIL:files differ from the archive", rel, dl_bytes)
+        if extract_dir.exists():
+            shutil.rmtree(extract_dir)
+        os.replace(incoming, extract_dir)
     except OSError as e:
-        # Staging retained for retry
+        # The download stays in staging for the retry
         return (f"MV_FAIL:{e}", rel, dl_bytes)
-
-    # Verify
-    nfiles_moved = sum(1 for _ in extract_dir.rglob("*") if _.is_file())
-    if nfiles_moved < nfiles_staged:
-        return (f"VERIFY_FAIL:{nfiles_moved}<{nfiles_staged}", rel, dl_bytes)
 
     # Cleanup downloaded zip
     downloaded.unlink(missing_ok=True)
@@ -175,8 +225,7 @@ def main() -> int:
     # Filter to missing
     todo_missing = []
     for e in todo:
-        ext = nfs_dst(e).with_suffix("")
-        if not has_real_data(ext):
+        if not is_complete(e):
             todo_missing.append(e)
     # Smallest-first so quick validation wins
     todo_missing.sort(key=lambda e: e["size"])

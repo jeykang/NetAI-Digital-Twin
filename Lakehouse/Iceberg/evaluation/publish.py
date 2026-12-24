@@ -13,6 +13,13 @@ successive runs of the same policy accumulate rather than overwrite, and a run c
 be joined against nvidia_gold.clip_scores on clip_id to ask the question the
 lakehouse exists to answer: does this policy do worse on the clips we curated as
 hard?
+
+Publishing under a run_id that the table already has for the policy, as a retried job
+does, replaces those rows and no others. So give each part of a run that was evaluated in
+several parts a run_id of its own; they can be published at the same time.
+`evaluator_version` says by which rules a row was scored: compare rows of one version only.
+Rows published before the evaluator wrote that column have null there, which stands for
+version 1.
 """
 from __future__ import annotations
 
@@ -24,6 +31,13 @@ import time
 
 NAMESPACE = os.environ.get("EVAL_NS", "eval")
 TABLE = "policy_runs"
+# Iceberg notes the smallest and largest value of a column in each file, of a text only the
+# first 16 characters. Run ids that begin alike would look the same, and of two jobs that
+# publish at the same time one would fail.
+WHOLE_RUN_ID = ("write.metadata.metrics.column.run_id", "full")
+# What Spark and Iceberg say when another job has just created the table, added the same column
+# or changed the table's metadata.
+OVERTAKEN = ("already exists", "ALREADY_EXISTS", "CommitFailedException")
 
 
 def _git_sha() -> str:
@@ -61,6 +75,43 @@ def build_spark(app="eval-publish"):
     return b.getOrCreate()
 
 
+def replace_run(spark, table, df, run_id, policies):
+    """Put `df`, the rows of one run, in the place of those the table holds for the same run_id
+    and policies, in one commit. A run that is published for the first time has none there.
+
+    A column that the table lacks is added to it, null in the rows it has. One that only the
+    table has, because the file is from an older evaluator, is null in the new rows."""
+    from pyspark.sql import functions as F
+
+    key, value = WHOLE_RUN_ID
+    if (key, value) not in {(r["key"], r["value"]) for r in spark.sql(f"SHOW TBLPROPERTIES {table}").collect()}:
+        spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('{key}' = '{value}')")
+    held = spark.table(table)
+    again = held.where((F.col("run_id") == run_id) & F.col("policy").isin(policies)).count()
+    if again:
+        print(f"[publish] {table} has {again} rows of this run_id and policy: they are replaced")
+    added = ", ".join(f"`{f.name}` {f.dataType.simpleString()}"
+                      for f in df.schema if f.name not in held.columns)
+    if added:
+        spark.sql(f"ALTER TABLE {table} ADD COLUMNS ({added})")
+
+    # Next to the rows to insert, the source has one row per policy that marks what to delete.
+    clearing = df.select("policy").distinct().withColumn("clearing", F.lit(True))
+    (df.withColumn("clearing", F.lit(False)).unionByName(clearing, allowMissingColumns=True)
+       .createOrReplaceTempView("published_run"))
+    columns = ", ".join(f"`{c}`" for c in df.columns)
+    names = {f"policy_{i}": policy for i, policy in enumerate(policies)}
+    # Run and policies are given as values, so that only files that can hold such rows are read
+    # and a job that publishes another run or policy at the same time is not in the way.
+    spark.sql(f"""
+        MERGE INTO {table} t USING published_run s
+        ON s.clearing AND t.policy = s.policy
+           AND t.run_id = :run_id AND t.policy IN ({", ".join(f":{n}" for n in names)})
+        WHEN MATCHED THEN DELETE
+        WHEN NOT MATCHED AND NOT s.clearing THEN INSERT ({columns}) VALUES ({columns})
+    """, args={"run_id": run_id, **names})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("results", help="parquet written by run_eval.py")
@@ -71,11 +122,11 @@ def main():
 
     import pyarrow.parquet as pq
     rows = pq.read_table(a.results).to_pylist()
-    run_id = a.run_id or f"{rows[0]['policy']}-{int(time.time())}"
+    run_id = a.run_id or f"{rows[0]['policy']}-{int(time.time())}-{os.urandom(3).hex()}"
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     sha = _git_sha()
     for r in rows:
-        # Pairing evidence stays in the run parquet; keep the Iceberg append schema stable.
+        # Pairing evidence stays in the run parquet; keep the Iceberg schema stable.
         r.pop("decision_ids", None)
         r.update(run_id=run_id, evaluated_at=stamp, code_sha=sha)
     print(f"[publish] {len(rows)} rows  run_id={run_id}  policy={rows[0]['policy']}")
@@ -86,9 +137,24 @@ def main():
     fq = f"iceberg.{a.namespace}.{TABLE}"
     spark.sql(f"CREATE NAMESPACE IF NOT EXISTS iceberg.{a.namespace}")
     df = spark.createDataFrame(rows)
-    (df.writeTo(fq).tableProperty("format-version", "2")
-       .partitionedBy(df.policy).createOrReplace() if not spark.catalog.tableExists(fq)
-     else df.writeTo(fq).append())
+    for last_try in (False, True):
+        try:
+            if spark.catalog.tableExists(fq):
+                replace_run(spark, fq, df, run_id, sorted({r["policy"] for r in rows}))
+            else:
+                (df.writeTo(fq).tableProperty("format-version", "2").tableProperty(*WHOLE_RUN_ID)
+                   .partitionedBy(df.policy).create())
+            break
+        except Exception as error:
+            # Another job that publishes right now may just have created the table or added a
+            # column to it. No row can end up there twice: a run replaces its own rows. Any other
+            # error ends the program, also because PySpark can turn Ctrl-C into one.
+            reason = " ".join(str(error).split("\n\tat ")[0].split())        # without the Java stack
+            if last_try or not any(sign in reason for sign in OVERTAKEN):
+                raise
+            print(f"[publish] another job was quicker, trying once more: {reason}")
+            if spark.catalog.tableExists(fq):
+                spark.catalog.refreshTable(fq)
     print(f"[publish] wrote {fq}")
     spark.stop()
 

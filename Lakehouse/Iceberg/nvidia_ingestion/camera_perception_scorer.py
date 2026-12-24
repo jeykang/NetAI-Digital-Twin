@@ -24,6 +24,9 @@ Design notes
     perception_score    double    # composite ∈ [0, 1]
     yolo_model          string
     source_mp4          string
+    bgr_input           bool      # true: the detector got BGR frames, as it expects.
+                                  # False, or no such column: it got RGB and saw red
+                                  # and blue swapped; not comparable with the others
 
 CLI
 ---
@@ -54,7 +57,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .withdrawn import drop_withdrawn
+from .withdrawn import drop_withdrawn, withdrawn_clip_ids
 
 
 # COCO classes commonly relevant on-road. Indices from the standard 80-class
@@ -145,9 +148,10 @@ def score_clip(
     if frames is None or len(frames) == 0:
         return None
 
-    # Batched YOLO inference. `detector.predict` accepts a list of ndarrays.
+    # Batched YOLO inference. `detector.predict` accepts a list of ndarrays in BGR
+    # order, like OpenCV's, and swaps the channels itself. The frames here are RGB.
     results = detector.predict(
-        list(frames),
+        [np.ascontiguousarray(f[..., ::-1]) for f in frames],
         verbose=False,
         conf=conf_threshold,
         device=device,
@@ -207,6 +211,7 @@ def score_clip(
         "driving_obj_count": float(np.mean(drv)),
         "perception_score": float(perception),
         "source_mp4": mp4_path,
+        "bgr_input": True,
     }
 
 
@@ -266,16 +271,31 @@ def main() -> int:
         digest = hashlib.md5(cid.encode("utf-8")).digest()[:4]
         return int.from_bytes(digest, "big") % args.num_shards == args.shard
 
-    # Optional: skip clips already scored in existing parquet(s) (fill-in runs)
+    # Optional: skip clips already scored in existing parquet(s) (fill-in runs). A row of
+    # this scorer counts only if `bgr_input` is true; other clips are scored again.
     already_scored: set = set()
     if args.skip_existing_glob:
         for p in _glob.glob(args.skip_existing_glob):
             try:
-                existing = pq.read_table(p, columns=["clip_id"]).column("clip_id").to_pylist()
-                already_scored.update(existing)
+                already_scored.update(
+                    r["clip_id"] for r in pq.read_table(p).to_pylist()
+                    if r.get("bgr_input") or r.get("yolo_model") is None)
             except Exception as e:
                 print(f"  warn: could not read {p}: {e}", flush=True)
         print(f"  skip-existing: {len(already_scored):,} clip_ids already scored", flush=True)
+
+    # Rows that an earlier run left in the output file stay unless they are scored now
+    # (a fill-in run, --limit and an unreadable video leave some out).
+    stored: Dict[str, Dict] = {}
+    if os.path.exists(out_path):
+        withdrawn = withdrawn_clip_ids(args.source_path)
+        try:
+            stored = {r["clip_id"]: {**r, "bgr_input": bool(r.get("bgr_input"))}
+                      for r in pq.read_table(out_path).to_pylist() if r["clip_id"] not in withdrawn}
+        except Exception as e:
+            print(f"  cannot read the earlier scores in {out_path} ({type(e).__name__}: {e}). Nothing "
+                  "was scored; move the file away to start without them.", flush=True)
+            return 1
 
     todo = [cid for cid in target_clips
             if cid in mp4_index and _shard_pred(cid) and cid not in already_scored]
@@ -332,10 +352,19 @@ def main() -> int:
     if not records:
         print("  no records produced.", flush=True)
         return 1
-    tbl = pa.Table.from_pylist(records)
-    pq.write_table(tbl, out_path, compression="zstd")
-    print(f"[{time.strftime('%H:%M:%S')}] wrote {len(records)} rows → {out_path}",
-          flush=True)
+    for rec in records:
+        stored.pop(rec["clip_id"], None)
+    tbl = pa.Table.from_pylist(records + list(stored.values()))
+    tmp_path = out_path + ".tmp"      # not *.parquet: the Gold scorer reads all of those
+    try:
+        pq.write_table(tbl, tmp_path, compression="zstd")
+        os.replace(tmp_path, out_path)
+    except BaseException:             # a full disk, for one: the old file stays as it is
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+    print(f"[{time.strftime('%H:%M:%S')}] wrote {len(records)} rows → {out_path}"
+          + (f" ({len(stored)} of an earlier run kept)" if stored else ""), flush=True)
     return 0
 
 

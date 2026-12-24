@@ -38,7 +38,7 @@ from nvidia_ingestion.benchmark import BenchmarkTracker
 
 from .config import CosmosPipelineConfig, CosmosConfig, build_spark_session, create_namespace
 from .extract import ClipRecord, extract_clips
-from .generate import CosmosClient, generate_variations
+from .generate import CosmosClient, generate_variations, needs_input_video
 from .ingest_results import CosmosResultIngester
 
 
@@ -104,6 +104,14 @@ def cmd_generate(cfg: CosmosPipelineConfig, tracker: BenchmarkTracker, dry_run: 
     print(f"  infer_url  = {cfg.cosmos.infer_url}")
     print("=" * 70)
 
+    if needs_input_video(cfg.cosmos.model):
+        # No step below reads a clip's camera video, so there is nothing to hand to these models.
+        print(f"  ERROR: model '{cfg.cosmos.model}' works on an input video, and this command "
+              f"does not pass one yet.")
+        print("  Use --model text2world (or COSMOS_MODEL=text2world), which generates from the "
+              "prompt alone.")
+        sys.exit(1)
+
     total_start = time.time()
 
     # Phase 1: Extract clips from Gold
@@ -154,9 +162,8 @@ def cmd_generate(cfg: CosmosPipelineConfig, tracker: BenchmarkTracker, dry_run: 
     gen_s = store_s = 0.0
     for i, clip in enumerate(clips):
         print(f"\n  [{i+1}/{len(clips)}] Clip {clip.clip_id[:12]}...")
-        # For text2world, no input video is needed.
-        # For transfer/video2world, input_video_b64 would come from
-        # camera frame assembly — left as None here (falls back to text2world).
+        # The transfer and video2world models would need the clip's camera video here;
+        # they were refused above, and text2world works without one.
         t = time.time()
         videos = generate_variations(
             client,
@@ -200,8 +207,9 @@ def cmd_generate(cfg: CosmosPipelineConfig, tracker: BenchmarkTracker, dry_run: 
     print(f"{'=' * 70}")
 
     spark.stop()
-    if not_stored:
-        # generated videos that reached neither MinIO nor the catalog are not a success
+    if n_failed or not_stored:
+        # a variation that was not generated, or a video that reached neither MinIO nor
+        # the catalog, is not a success
         sys.exit(1)
 
 
@@ -235,7 +243,9 @@ def main():
     parser.add_argument("--variations", type=str, default=None,
                         help="Comma-separated variation names (default: config)")
     parser.add_argument("--model", choices=["transfer", "transfer2.5", "text2world", "video2world"],
-                        default=None, help="Override Cosmos model")
+                        default=None,
+                        help="Override Cosmos model. 'generate' accepts only text2world so far: "
+                             "the others work on an input video, which it does not pass yet")
     parser.add_argument("--seed", type=int, default=None,
                         help="Reproducibility seed")
     parser.add_argument("--endpoint", type=str, default=None,
@@ -252,9 +262,13 @@ def main():
         cmd_extract_only(cfg)
     elif args.command == "generate":
         tracker = BenchmarkTracker(f"cosmos-{cfg.cosmos.model}")
-        cmd_generate(cfg, tracker, dry_run=args.dry_run)
-        tracker.print_summary()
-        tracker.flush()
+        try:
+            cmd_generate(cfg, tracker, dry_run=args.dry_run)
+        finally:
+            # a run that ends with an error code keeps the measurements it made
+            if tracker.steps:
+                tracker.print_summary()
+                tracker.flush()
     elif args.command == "ingest-only":
         cmd_ingest_only(cfg)
 

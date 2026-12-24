@@ -4,9 +4,9 @@
 # Pretrained checkpoint expected at /workspace/checkpoints/bevfusion_lidar_voxel0075.pth
 # (mounted from host or downloaded by entrypoint on first run).
 #
-# Communicates with the rest of the pipeline by writing per-clip perception
-# scores to <NFS>/.perception/bevfusion_shard_NN.parquet — same convention as
-# the existing camera_perception_scorer.py.
+# Communicates with the rest of the pipeline through per-clip perception scores:
+# run_cascade.sh writes <NFS>/.perception_bevfusion/bevfusion_shard_NN_of_02.parquet,
+# and Gold reads the copies of these files in <NFS>/.perception/.
 FROM pytorch/pytorch:2.1.2-cuda12.1-cudnn8-devel
 
 ENV DEBIAN_FRONTEND=noninteractive \

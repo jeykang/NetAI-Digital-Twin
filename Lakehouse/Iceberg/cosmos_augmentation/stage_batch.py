@@ -8,6 +8,9 @@ finished videos (about 8 GPU-minutes each) stay. A finished output is discarded 
 when what it was generated from has changed since: another clip, window or spec under
 the same name. Staging records that per variant in batch_stamps/ on the cluster.
 
+A clip whose window cannot be trimmed is left out of the job; the others are submitted. The
+program then ends with exit code 1, as it does when the cluster does not accept the job.
+
     python stage_batch.py            # continue: keep what is finished
     python stage_batch.py --fresh    # discard every output and log, generate all again
 """
@@ -66,10 +69,8 @@ def main(argv=None):
                 f"&& rm -f {H}/batch_specs/*.json")
     for e in man:
         cluster.put(e["local_mp4"], f"{H}/batch_inputs_full/{e['short']}.mp4")
-    for f in glob.glob(f"{HERE}/batch_specs/*.json"):
-        cluster.put(f, f"{H}/batch_specs/{os.path.basename(f)}")
     cluster.put(f"{HERE}/../cosmos_batch.sbatch", f"{H}/cosmos_batch.sbatch")
-    print(f"uploaded {len(man)} clips + specs")
+    print(f"uploaded {len(man)} clips")
 
     # trim each clip's agent window (start = window_start/fps seconds) to 121 frames
     lines = ["S=/scratch/autodr_test"]
@@ -82,8 +83,28 @@ def main(argv=None):
             f"&& echo trimmed {e['short']}@{ss:.1f}s || echo TRIMFAIL {e['short']}")
     out, _ = cluster.run("\n".join(lines), timeout=600)
     print(out.strip())
+    trimmed = {}
+    for line in out.splitlines():
+        word, _, name = line.partition(" ")
+        if word in ("trimmed", "TRIMFAIL"):
+            trimmed[name.partition("@")[0]] = word == "trimmed"
+    staged = [e for e in man if trimmed.get(e["short"])]
+    failed = [e for e in man if not trimmed.get(e["short"])]
+    if not staged:
+        sys.exit("no window was trimmed: nothing was submitted, and the finished outputs on "
+                 "the cluster were left alone")
 
-    out, err = cluster.run(reconcile_script(man, f"{HERE}/batch_specs", fresh=a.fresh))
+    # The specs go up last, because the job generates every variant that has one, from
+    # whatever window lies in batch_inputs/. Where the trim failed that is the window of an
+    # earlier staging, or half a file: without a spec the job leaves the variant out, and
+    # without a new stamp its earlier output is not taken for one of the new window.
+    left_out = {e["short"] for e in failed}
+    for f in glob.glob(f"{HERE}/batch_specs/*.json"):
+        if os.path.basename(f).rpartition("_")[0] not in left_out:
+            cluster.put(f, f"{H}/batch_specs/{os.path.basename(f)}")
+
+    out, err = cluster.run(
+        reconcile_script(staged, f"{HERE}/batch_specs", home=H, fresh=a.fresh))
     state = {"KEPT": [], "CHANGED": [], "UNTRACKED": []}
     for line in out.splitlines():
         word, _, name = line.partition(" ")
@@ -100,8 +121,16 @@ def main(argv=None):
               f"tracked and could not be checked: {state['UNTRACKED']}. If the selection, the "
               f"windows or the prompts changed since they were generated, stage with --fresh.")
 
-    out2, _ = cluster.run(f"cd {H} && sbatch cosmos_batch.sbatch")
+    if failed:
+        print(f"NOT in the job, because their window could not be trimmed: "
+              f"{[e['short'] + '_' + e['cond'] for e in failed]}")
+
+    out2, err2 = cluster.run(f"cd {H} && sbatch cosmos_batch.sbatch")
     print(out2.strip())
+    if "Submitted batch job" not in out2:
+        sys.exit(f"the job was NOT submitted: {err2.strip() or 'sbatch did not confirm it'}")
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

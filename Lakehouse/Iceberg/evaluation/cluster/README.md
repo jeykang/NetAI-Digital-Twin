@@ -40,11 +40,14 @@ python cosmos_augmentation/cluster.py \
 python evaluation/cluster/stage_slice.py --limit 60 --cameras 4
 python evaluation/cluster/stage_slice.py --limit 60 --cameras 4 --upload
 
-# 4. ship the harness itself (pure python + pyarrow + cv2)
+# 4. ship the evaluator (pure python + pyarrow + cv2) and, next to it, the list of clips
+#    that were withdrawn from the dataset: without these two files the evaluation does not start
 #    scp evaluation/*.py -> $E/evaluation/
+#    scp nvidia_ingestion/withdrawn.py nvidia_ingestion/withdrawn_clips.csv -> $E/nvidia_ingestion/
 
-# 5. run
+# 5. run: the first LIMIT clips of the slice, or those a file names (one id per line)
 sbatch --export=ALL,MODEL=r1,LIMIT=60 evaluation/cluster/eval.sbatch
+sbatch --export=ALL,MODEL=r1,CLIPS_FILE=$E/clips.txt evaluation/cluster/eval.sbatch
 ```
 
 ## Confirmed working (2026-08-19)

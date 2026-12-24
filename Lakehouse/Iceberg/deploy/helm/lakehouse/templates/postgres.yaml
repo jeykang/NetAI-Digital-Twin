@@ -11,6 +11,9 @@ spec:
   template:
     metadata:
       labels: { app: postgres }
+      annotations:
+        # The Secret is read only when the pod starts: a change in it replaces the pod.
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
     spec:
       containers:
         - name: postgres

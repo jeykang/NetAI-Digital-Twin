@@ -189,12 +189,33 @@ rate, which is what a policy that can actually steer should do.
 > whatever speed was left. Rollout logs show the speed handed to the policy at 0.00 from 0.5 to
 > 3.0 s, and in every constant-velocity rollout the speed after handover is 3–6 m/s below the
 > speed before it; slow clips crawl (1920170b 19.2 → 14.5 m/s, 2ce64e22 4.2 → 0.7 m/s here).
-> The bridge now falls back to the ego's pose history (`plugin/alpasim_harness/harness_model.py`).
 > So the table above compares VaVAM with "brake at handover, then hold", not with constant
 > velocity; VaVAM's 10-of-10 lead in progress and distance is at least partly that braking, and
-> the policy-level reversal below needs a rerun of these ten scenes with the fixed bridge (they
-> are no longer cached; the rerun waits on disk space). VaVAM's own numbers are unaffected: its
-> AlpaSim wrapper does not read the reported speed.
+> the policy-level reversal below needs a rerun of these ten scenes (they are no longer cached;
+> the rerun waits on disk space). VaVAM's own numbers are unaffected: its AlpaSim wrapper does
+> not read the reported speed.
+
+> **Correction (2026-12-23): every AlpaSim run of a reference policy has to be repeated.** The
+> change of 2026-10-07 lets the bridge take the speed from the ego's pose history where AlpaSim
+> reports zero, but it had no effect: the bridge asked AlpaSim's poses for `position` and
+> `rotation`, which they do not have (they carry `pose.vec` and `pose.quat`), and without a word
+> went on with a vehicle that stands at the origin and faces along x. The policy therefore still
+> got zero speed at handover, `constant_turn_rate` saw no turn, a camera policy could not read
+> the images, and the returned plan kept the starting heading at every waypoint.
+> Version 3 of the bridge (`BRIDGE_VERSION` in `alpasim/plugin/alpasim_harness/harness_model.py`)
+> reads the fields AlpaSim sends, gives each waypoint the heading of the plan, and stops the
+> rollout when it cannot read its input.
+>
+> - *Install it:* copy `alpasim/plugin/` over `alpasim/repo/plugins/harness_driver/`, run
+>   `alpasim/setup_local.sh` (it also refreshes the policies in `repo/data/drivers/harness/`), and
+>   install the plugin again in the image `alpasim-harness-base:0.134.0` if that holds its own copy.
+> - *Repeat:* `rerun_after_fixes.sh` drives constant velocity on the nine twin clips into
+>   `alpasim/runs/<short>_nvidia_cv3/` and stops when the driver still has an older bridge. The ten
+>   scenes above and the constant-velocity runs over our own twins are not on its list.
+> - *Tell them apart:* the bridge writes its version into the driver's log and into
+>   `<run>/driver/policy-bridge.log`. `rollouts.py` labels a rollout `fixed` from version 3 on,
+>   `poses not read` when a run after 2026-10-07 names no version, and `zero-speed bug` before
+>   that; `compare_simulators.py` counts only `fixed` ones.
 
 It also collides *more*, and at fault where `constant_velocity` never was. That is not
 a contradiction: `constant_velocity` leaves the road almost immediately, and the run is
@@ -256,7 +277,7 @@ two also disagree at the policy level, in the direction that matters:
 
 Open-loop ranks a policy that cannot steer *above* a real driving model. Closed-loop
 reverses it. (Unconfirmed since 2026-10-07: the closed-loop `constant_velocity` here braked at
-handover because of a zero-speed bug in our bridge; see the correction under Batch 2.) The mechanism is not subtle: open-loop resets the ego to ground truth at
+handover because of a zero-speed bug in our bridge; see the corrections under Batch 2.) The mechanism is not subtle: open-loop resets the ego to ground truth at
 every decision point, so heading error never compounds, and it scores a policy by
 similarity to the human trajectory rather than by whether the result is drivable.
 

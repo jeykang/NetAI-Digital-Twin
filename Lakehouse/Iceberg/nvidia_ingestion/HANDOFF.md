@@ -62,7 +62,7 @@ The pipeline supports two ways to call Cosmos:
 - Runs on-prem, requires NVIDIA GPU + `nvidia-container-toolkit`
 - Endpoint: `http://cosmos:8000/v1/infer`
 - Auth: NGC API key in environment
-- **Status**: Docker compose config exists (commented out in `docker-compose.yml` lines 199-221) but **was never successfully run** — the DGX Spark we initially tried didn't support the NIM container image (see Blocker section below)
+- **Status**: Docker compose config exists (the commented-out `cosmos` service in `docker-compose.yml`) but **was never successfully run** — the DGX Spark we initially tried didn't support the NIM container image (see Blocker section below)
 
 #### Backend 2: API Catalog (build.nvidia.com)
 
@@ -152,7 +152,7 @@ The NIM container blocker should be resolved on this hardware, but it has not be
    # 2. Login to NGC container registry
    docker login nvcr.io -u '$oauthtoken' -p <NGC_API_KEY>
    
-   # 3. Uncomment the cosmos service in docker-compose.yml (lines 199-221)
+   # 3. Uncomment the cosmos service and the cosmos_cache volume in docker-compose.yml
    # 4. Set NGC_API_KEY in .env
    echo "NGC_API_KEY=<your-key>" >> .env
    
@@ -223,7 +223,7 @@ python -m cosmos_augmentation.cosmos_runner generate \
 
 ### Step 2: Enable Video-to-Video Transfer
 
-Currently, `generate_variations()` in `generate.py` passes `input_video_b64=None`, which means it always falls back to `text2world` (text-only generation). For higher-quality results:
+Currently, `cosmos_runner.py` does not pass on an input video. Its `generate` command therefore accepts only `text2world` (text-only generation) and refuses the other models. For higher-quality results:
 
 1. Extract camera frames from the source clip's MP4 file
 2. Encode as base64
@@ -289,7 +289,7 @@ See `nvidia_ingestion/DATASET.md` for the full dataset breakdown including schem
 
 | File | Relevance |
 |------|-----------|
-| `docker-compose.yml` | Cosmos NIM service definition (commented out, lines 199-221) |
+| `docker-compose.yml` | Cosmos NIM service definition (commented out) |
 | `docker-compose.yml` | spark-iceberg container mounts `cosmos_augmentation/` at `/opt/spark/cosmos_augmentation` |
 | `nvidia_ingestion/config.py` | `NvidiaConfig` — provides Gold namespace name, Spark settings |
 | `nvidia_ingestion/DATASET.md` | Full dataset breakdown (sensors, schemas, coverage, scale) |

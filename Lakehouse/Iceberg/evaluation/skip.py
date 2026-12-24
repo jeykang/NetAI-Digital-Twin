@@ -65,15 +65,24 @@ def one_rollout_per_clip(t: pd.DataFrame) -> pd.DataFrame:
 
     alpasim/per_clip.py writes a row per (clip, rollout). The feature table is one row
     per clip, so a clip rolled out three times would otherwise appear three times with
-    identical features: leave-one-out would then train on the clip it is testing. The
-    row kept is the lowest rollout_id, the same single draw that `prospective` scores
-    as its `single` label and that every single-rollout batch is.
+    identical features: leave-one-out would then train on the clip it is testing. Each
+    outcome is taken from the lowest rollout_id that has one (a rollout that broke off
+    has none), the same single draw that `prospective` scores as its `single` label and
+    that every single-rollout batch is.
     """
     order = ["clip_id"] + (["rollout_id"] if "rollout_id" in t.columns else [])
-    t = t.reset_index(drop=True).sort_values(order, kind="stable")
-    first = t.drop_duplicates("clip_id", keep="first").copy()
-    first["n_rollouts"] = t.groupby("clip_id", sort=False)["clip_id"].transform("size")[first.index]
-    return first.reset_index(drop=True)
+    clips = t.sort_values(order, kind="stable").groupby("clip_id", sort=False)
+    first = clips.first()           # column by column, the first value that is not missing
+    first["n_rollouts"] = clips.size()
+    return first.reset_index()
+
+
+def evaluator_versions(t: pd.DataFrame) -> list[int]:
+    """The versions of the evaluator that scored the rows of an open-loop file
+    (evaluator.EVALUATOR_VERSION). Rows from before it was recorded are of version 1."""
+    if "evaluator_version" not in t:
+        return [1]
+    return sorted(int(v) for v in t["evaluator_version"].fillna(1).unique())
 
 
 # ----------------------------------------------------------------------------- features
@@ -100,11 +109,20 @@ def build_features(axes_root: str, open_loop: list[str], closed: list[tuple[str,
 
     p = f"{axes_root}/.camera_perception/camera_perception.parquet"
     if os.path.exists(p):
-        frames.append(_read(p).add_prefix("ax_").rename(columns={"ax_clip_id": "clip_id"}))
+        # bgr_input says how the detector was fed, not what the road is like
+        cam = _read(p).drop(columns=["bgr_input"], errors="ignore")
+        frames.append(cam.add_prefix("ax_").rename(columns={"ax_clip_id": "clip_id"}))
     p = f"{axes_root}/.camera_perception/camera_gated.parquet"
     if os.path.exists(p):
         g = _read(p)[["clip_id", "low_conf"]].rename(columns={"low_conf": "ax_cam_gated_low_conf"})
         frames.append(g)
+
+    versions = {f: evaluator_versions(_read(f)) for f in [*open_loop, *(per_decision or [])]}
+    if len({v for found in versions.values() for v in found}) > 1:
+        print("WARNING: the open-loop files were scored by different versions of the evaluator, and "
+              "scores of different versions must not be compared:")
+        for f, found in versions.items():
+            print(f"  {os.path.basename(f)}: version {' and '.join(map(str, found))}")
 
     have_tracks = False
     for f in open_loop:
@@ -129,8 +147,8 @@ def build_features(axes_root: str, open_loop: list[str], closed: list[tuple[str,
         t = one_rollout_per_clip(_read(f))
         repeated = int((t["n_rollouts"] > 1).sum())
         if repeated:
-            print(f"closed-loop {name}: {repeated} clip(s) have more than one rollout; "
-                  f"the lowest rollout_id is the label (n_rollouts keeps the count)")
+            print(f"closed-loop {name}: {repeated} clip(s) have more than one rollout; the label is "
+                  f"that of the lowest rollout_id with an outcome (n_rollouts keeps the count)")
         keep = ["clip_id"] + [c for c in CL_COLS + ["n_rollouts"] if c in t.columns]
         cl = t[keep].add_prefix(f"cl_{name}_").rename(columns={f"cl_{name}_clip_id": "clip_id"})
         cl[f"has_cl_{name}"] = True

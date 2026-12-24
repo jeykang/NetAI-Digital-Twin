@@ -34,8 +34,10 @@ def grab_frame(mp4, idx=30, w=640):
 
 
 def score(model, img):
-    """Camera-only perception strength: mean confidence of AD detections + count."""
-    r = model.predict(img, conf=0.05, classes=AD, verbose=False, device="cpu")
+    """Camera-only perception strength of an RGB image: mean confidence of AD detections
+    + count. The image is handed over as B, G, R, which ultralytics expects of numpy."""
+    bgr = np.ascontiguousarray(img[..., ::-1])
+    r = model.predict(bgr, conf=0.05, classes=AD, verbose=False, device="cpu")
     c = r[0].boxes.conf.cpu().numpy()
     c = c[c > 0.25]
     return (float(c.mean()) if len(c) else 0.0), int(len(c))

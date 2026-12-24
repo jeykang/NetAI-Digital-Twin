@@ -8,7 +8,7 @@ then writes 1:1 Iceberg tables in the nvidia_bronze namespace.
 Tables produced:
   - clip_index          (from clip_index.parquet)
   - data_collection     (from metadata/data_collection.parquet)
-  - sensor_presence     (from metadata/sensor_presence.parquet)
+  - sensor_presence     (from metadata/sensor_presence.parquet, or feature_presence.parquet)
   - camera_intrinsics   (from calibration/camera_intrinsics/*.parquet)
   - sensor_extrinsics   (from calibration/sensor_extrinsics/*.parquet)
   - vehicle_dimensions  (from calibration/vehicle_dimensions/*.parquet)
@@ -22,6 +22,7 @@ Tables produced:
 import glob
 import io
 import os
+import sys
 import tempfile
 from itertools import islice
 import zipfile
@@ -32,6 +33,8 @@ import pyarrow.parquet as pq
 
 from .benchmark import BenchmarkTracker
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
+from .parquet_registration import read_parquet_files
+from .register_bronze import SET_SOURCE, check_catalog, metadata_path, require_rows
 from .table_updates import StagedLoad
 
 try:
@@ -153,6 +156,12 @@ class NvidiaBronzeIngester:
             paths = paths[: self._limit_chunks]
         return paths
 
+    def _chunks_without_zip(self, subdir: str, suffix_filter: str) -> List[str]:
+        """The unpacked chunk directories under <src>/<subdir> whose zip is gone."""
+        chunks = glob.glob(os.path.join(self.src, subdir, "*", ""))
+        return [d for d in map(os.path.dirname, chunks) if not os.path.exists(f"{d}.zip")
+                and any(glob.iglob(os.path.join(glob.escape(d), f"*{suffix_filter}")))]
+
     def _parquet_paths(self, subdir: str) -> List[str]:
         """Return sorted list of parquet file paths under <src>/<subdir>."""
         pattern = os.path.join(self.src, subdir, "*.parquet")
@@ -173,10 +182,10 @@ class NvidiaBronzeIngester:
         bytes_in = sum(os.path.getsize(p) for p in paths)
 
         # Let Spark read the parquets directly (parallel across cores)
-        df = self.spark.read.parquet(*(f"file://{p}" for p in paths))
+        full = self._full(table)
+        df = read_parquet_files(self.spark, full, paths)
         rows_in = df.count()
 
-        full = self._full(table)
         df.writeTo(full).using("iceberg").tableProperty(
             "format-version", "2"
         ).createOrReplace()
@@ -209,6 +218,9 @@ class NvidiaBronzeIngester:
         The batches are collected on a branch of the table and published in one
         step after the last one (see StagedLoad), so a run that fails part-way
         leaves the table as it was instead of holding only the first batches.
+
+        The table then has the clips of the zips and no others. Beside chunks that are
+        unpacked and have no zip any more, it is left as it is, and the result is -1.
         """
         import gc
         import shutil
@@ -217,6 +229,12 @@ class NvidiaBronzeIngester:
         if not zips:
             print(f"  [SKIP] no zips in {subdir}")
             return 0
+        unpacked = self._chunks_without_zip(subdir, suffix_filter)
+        if unpacked and not self._limit_chunks:     # with a limit, a part is what was asked for
+            print(f"  [ERROR] {table}: {len(unpacked)} chunks in {subdir} are unpacked and have no zip, and this "
+                  f"load reads only the {len(zips)} zips. The table was left as it is. To load all chunks, unpack "
+                  "the others too (extract_zips.sh) and run python -m nvidia_ingestion.register_bronze nfs.")
+            return -1
 
         if self.tracker:
             self.tracker.begin("bronze", table)
@@ -299,21 +317,31 @@ class NvidiaBronzeIngester:
 
     # -- per-table ingestors ------------------------------------------------
 
+    def _read_metadata(self, path: str):
+        """A metadata file with every column that is stored in it.
+
+        pandas wrote these files with clip_id as the index. It stores the index as a column
+        and takes it out of the columns again on reading, so clip_id is lost on the way
+        through pandas; Spark reads it as the column it is. An index without a name
+        (__index_level_0__) is only a row number and is left out.
+        """
+        df = self.spark.read.parquet(f"file://{path}")
+        return df.drop(*(c for c in df.columns if c.startswith("__index_level_")))
+
     def ingest_clip_index(self) -> int:
         path = os.path.join(self.src, "clip_index.parquet")
         if not os.path.exists(path):
             return 0
         if self.tracker:
             self.tracker.begin("bronze", "clip_index")
-        tbl = pq.read_table(path)
-        df = self.spark.createDataFrame(tbl.to_pandas())
+        df = self._read_metadata(path)
         full = self._full("clip_index")
         df.writeTo(full).using("iceberg").tableProperty(
             "format-version", "2"
         ).createOrReplace()
         rows = self.spark.table(full).count()
         if self.tracker:
-            self.tracker.end(rows_in=tbl.num_rows, rows_out=rows,
+            self.tracker.end(rows_in=pq.read_metadata(path).num_rows, rows_out=rows,
                              bytes_in=os.path.getsize(path))
         print(f"  [DONE] {full}: {rows} rows")
         return rows
@@ -321,22 +349,21 @@ class NvidiaBronzeIngester:
     def ingest_metadata(self) -> Dict[str, int]:
         results = {}
         for name in ["data_collection", "sensor_presence"]:
-            path = os.path.join(self.src, "metadata", f"{name}.parquet")
+            path = metadata_path(self.src, f"metadata/{name}.parquet")
             if not os.path.exists(path):
                 print(f"  [SKIP] {name}: file not found")
                 results[name] = 0
                 continue
             if self.tracker:
                 self.tracker.begin("bronze", name)
-            tbl = pq.read_table(path)
-            df = self.spark.createDataFrame(tbl.to_pandas())
+            df = self._read_metadata(path)
             full = self._full(name)
             df.writeTo(full).using("iceberg").tableProperty(
                 "format-version", "2"
             ).createOrReplace()
             rows = self.spark.table(full).count()
             if self.tracker:
-                self.tracker.end(rows_in=tbl.num_rows, rows_out=rows,
+                self.tracker.end(rows_in=pq.read_metadata(path).num_rows, rows_out=rows,
                                  bytes_in=os.path.getsize(path))
             print(f"  [DONE] {full}: {rows} rows")
             results[name] = rows
@@ -426,7 +453,8 @@ class NvidiaBronzeIngester:
     # -- orchestrator -------------------------------------------------------
 
     def ingest_all(self) -> Dict[str, int]:
-        """Run full Bronze ingestion and return table → row-count map."""
+        """Run full Bronze ingestion and return table → row-count map. Raises
+        FileNotFoundError when there is nothing to ingest."""
         import gc
         results: Dict[str, int] = {}
 
@@ -456,7 +484,7 @@ class NvidiaBronzeIngester:
         print("[BRONZE] camera metadata (timestamps + blurred boxes)")
         results.update(self.ingest_camera_metadata())
 
-        return results
+        return require_rows(results, self.src, SET_SOURCE)
 
 
 # ---------------------------------------------------------------------------
@@ -473,7 +501,9 @@ def run_bronze_ingestion(
     try:
         create_namespaces(spark, config)
         ingester = NvidiaBronzeIngester(spark, config, tracker=tracker)
-        return ingester.ingest_all()
+        results = ingester.ingest_all()
+        check_catalog(spark, config)
+        return results
     finally:
         spark.stop()
 
@@ -490,3 +520,5 @@ if __name__ == "__main__":
     for table, count in results.items():
         status = "✓" if count >= 0 else "✗"
         print(f"  {status} {table}: {count} rows")
+    if min(results.values()) < 0:
+        sys.exit(1)

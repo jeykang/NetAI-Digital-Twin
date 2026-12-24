@@ -33,6 +33,21 @@ def test_midsummer_midnight_in_finland_is_twilight_not_night():
     expect(daylight.DAY_FLOOR < score < 1.0, f"scored {score:.2f}")
 
 
+@pytest.mark.parametrize("country, month, noon", [
+    ("Germany", 1, 12.46), ("Germany", 3, 12.46), ("Germany", 4, 13.31), ("Germany", 7, 13.41),
+    ("Germany", 10, 13.07), ("Germany", 11, 12.05),
+    ("United States", 2, 12.24), ("United States", 3, 13.15), ("United States", 10, 12.77),
+    ("United States", 11, 11.74),
+])
+def test_clock_hours_are_read_as_summer_time_in_summer(country, month, noon):
+    """The hour at which the sun is highest on the 15th. `noon` does not come from this
+    code: 12 + distance to the zone's meridian (15 degrees an hour) - equation of time,
+    + 1 in summer time. In March, only the United States have changed their clocks by
+    the 15th; in November nobody has summer time any more."""
+    highest = max((h / 50 for h in range(24 * 50)), key=lambda h: daylight.sun_elevation(country, month, h))
+    expect(abs(highest - noon) < 0.05, f"{country}, month {month}: sun highest at {highest:.2f}, not {noon:.2f}")
+
+
 def test_placeholder_time_is_unknown_not_midnight():
     score, info = daylight.clip_darkness(0, 1, "United States")
     expect(info["source"] == "unknown", f"month 1, hour 0 was read as {info}")

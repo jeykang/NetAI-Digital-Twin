@@ -11,6 +11,8 @@ Two modes are supported, controlled by ``NvidiaConfig.silver_mode``:
     zip.  After this step the files on disk *are* the Silver data — no
     Iceberg views or tables are needed, and downstream Bronze registration
     via ``add_files()`` will pick up the enriched columns automatically.
+    Files of withdrawn clips are not unpacked, and a zip with files of clips
+    that only the audit's list names is kept, as in ``extract_zips.sh``.
 
 **view** (default)
     Creates zero-copy SQL views over Bronze tables.  No data is duplicated;
@@ -23,6 +25,7 @@ import io
 import logging
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 import zipfile
@@ -33,7 +36,10 @@ import pyarrow.parquet as pq
 from pyspark.sql import SparkSession
 
 from .benchmark import BenchmarkTracker
+from .build_gold import named_columns, stores_clip_id
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
+from .trino_views import warn_of_misnamed_views
+from .withdrawn import tracked_withdrawn, withdrawn_clip_ids
 
 log = logging.getLogger("nvidia.silver")
 
@@ -105,6 +111,8 @@ class InplaceSilverTransformer:
                  tracker: Optional[BenchmarkTracker] = None):
         self.src = source_path
         self.tracker = tracker
+        self.withdrawn = withdrawn_clip_ids(source_path)
+        self.in_doubt = self.withdrawn - set(tracked_withdrawn())
 
     # -- helpers ------------------------------------------------------------
 
@@ -112,6 +120,7 @@ class InplaceSilverTransformer:
                     sensor_name: Optional[str], suffixes: tuple[str, ...]) -> Dict[str, int]:
         """Publish a complete chunk before releasing its archive."""
         counts = dict.fromkeys(suffixes, 0)
+        left_out = set()
         with tempfile.TemporaryDirectory(prefix=".silver-", dir=target.parent) as tmp:
             staged = Path(tmp) / "chunk"
             staged.mkdir()
@@ -129,6 +138,9 @@ class InplaceSilverTransformer:
                     if name.is_absolute() or ".." in name.parts:
                         raise ValueError(f"Invalid chunk member: {member.filename!r}")
                     if member.is_dir():
+                        continue
+                    if _clip_id_from_filename(name.name) in self.withdrawn:
+                        left_out.add(_clip_id_from_filename(name.name))
                         continue
                     dest = staged / name
                     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -167,6 +179,11 @@ class InplaceSilverTransformer:
                         child.mkdir(exist_ok=True)
                     for name in files:
                         (Path(parent) / name).replace(destination / name)
+        if left_out:
+            print(f"  {archive.name}: left out the files of {len(left_out)} withdrawn clips")
+        if left_out & self.in_doubt and os.environ.get("EXTRACT_TRUST_AUDIT") != "1":
+            print(f"  [KEPT] {archive}: only the audit's list names some of these clips")
+            return counts
         try:
             current = archive.stat()
         except FileNotFoundError:
@@ -276,6 +293,11 @@ class NvidiaSilverTransformer:
     def _bronze(self, t: str) -> str:
         return f"{self.cat}.{self.bronze_ns}.{t}"
 
+    def _columns(self, table: str) -> str:
+        """The columns of a Bronze table by name. With SELECT *, a table that is registered
+        again with one more column put the values of that column under clip_id."""
+        return named_columns(self.spark, self._bronze(table), "b")
+
     def _silver(self, t: str) -> str:
         return f"{self.cat}.{self.silver_ns}.{t}"
 
@@ -287,11 +309,7 @@ class NvidiaSilverTransformer:
     def _needs_clip_id(self, table: str) -> bool:
         if table in self._HAS_CLIP_ID or table in self._NO_CLIP_ID:
             return False
-        try:
-            cols = [f.name for f in self.spark.table(self._bronze(table)).schema]
-            return "clip_id" not in cols
-        except Exception:
-            return True
+        return not stores_clip_id(self.spark, self._bronze(table))
 
     # -- per-table transforms ------------------------------------------------
 
@@ -300,7 +318,7 @@ class NvidiaSilverTransformer:
             self.tracker.begin("silver", table)
         sql = (
             f"CREATE OR REPLACE VIEW {self._silver(table)} "
-            f"AS SELECT * FROM {self._bronze(table)}"
+            f"AS SELECT {self._columns(table)} FROM {self._bronze(table)} b"
         )
         rows_out = self._create_view(table, sql)
         if self.tracker:
@@ -313,8 +331,8 @@ class NvidiaSilverTransformer:
             self.tracker.begin("silver", table)
         sql = (
             f"CREATE OR REPLACE VIEW {self._silver(table)} "
-            f"AS SELECT *, {_CLIP_ID_EXPR} AS clip_id "
-            f"FROM {self._bronze(table)}"
+            f"AS SELECT {self._columns(table)}, {_CLIP_ID_EXPR} AS clip_id "
+            f"FROM {self._bronze(table)} b"
         )
         rows_out = self._create_view(table, sql)
         if self.tracker:
@@ -335,15 +353,15 @@ class NvidiaSilverTransformer:
         if self._needs_clip_id(table):
             sql = (
                 f"CREATE OR REPLACE VIEW {self._silver(table)} "
-                f"AS SELECT *, '{sensor_name}' AS sensor_name, "
+                f"AS SELECT {self._columns(table)}, '{sensor_name}' AS sensor_name, "
                 f"{_CLIP_ID_EXPR} AS clip_id "
-                f"FROM {self._bronze(table)}"
+                f"FROM {self._bronze(table)} b"
             )
         else:
             sql = (
                 f"CREATE OR REPLACE VIEW {self._silver(table)} "
-                f"AS SELECT *, '{sensor_name}' AS sensor_name "
-                f"FROM {self._bronze(table)}"
+                f"AS SELECT {self._columns(table)}, '{sensor_name}' AS sensor_name "
+                f"FROM {self._bronze(table)} b"
             )
 
         rows_out = self._create_view(table, sql)
@@ -358,56 +376,34 @@ class NvidiaSilverTransformer:
     # -- orchestrator --------------------------------------------------------
 
     def transform_all(self) -> Dict[str, int]:
-        results: Dict[str, int] = {}
-
-        for tbl in ["clip_index", "data_collection", "sensor_presence",
-                     "camera_intrinsics", "sensor_extrinsics",
-                     "vehicle_dimensions", "egomotion"]:
-            try:
-                print(f"[SILVER] {tbl}")
-                results[tbl] = self._transform_auto(tbl)
-            except Exception as e:
-                print(f"  [ERROR] {tbl}: {e}")
-                results[tbl] = -1
-
+        """Create the view of every raw Bronze table. Returns its rows, -1 for a view that
+        failed, and 0 for a table that Bronze does not have: not every dataset has every file."""
+        namespace = f"{self.cat}.{self.bronze_ns}"
+        present = [r[1] for r in self.spark.sql(f"SHOW TABLES IN {namespace}").collect()]
         lidar_tbl = ("lidar_decoded"
                       if self.config.nvidia.lidar_mode == "decoded"
                       else "lidar")
-        try:
-            print(f"[SILVER] {lidar_tbl}")
-            results[lidar_tbl] = self._transform_auto(lidar_tbl)
-        except Exception as e:
-            print(f"  [ERROR] {lidar_tbl}: {e}")
-            results[lidar_tbl] = -1
+        steps = {t: self._transform_auto for t in [
+            "clip_index", "data_collection", "sensor_presence",
+            "camera_intrinsics", "sensor_extrinsics",
+            "vehicle_dimensions", "egomotion", lidar_tbl]}
+        steps.update({t: self._transform_radar for t in sorted(present) if t.startswith("radar_")})
+        steps.update({t: self._transform_camera_meta for t in sorted(present) if t.startswith("cam_")})
+        if not set(steps).intersection(present):
+            raise RuntimeError(f"no raw sensor or metadata table in {namespace}: fill Bronze first")
 
-        try:
-            bronze_tables = [
-                r[1] for r in
-                self.spark.sql(
-                    f"SHOW TABLES IN {self.cat}.{self.bronze_ns}"
-                ).collect()
-            ]
-        except Exception:
-            bronze_tables = []
-
-        for t in sorted(bronze_tables):
-            if t.startswith("radar_"):
-                try:
-                    print(f"[SILVER] {t}")
-                    results[t] = self._transform_radar(t)
-                except Exception as e:
-                    print(f"  [ERROR] {t}: {e}")
-                    results[t] = -1
-
-        for t in sorted(bronze_tables):
-            if t.startswith("cam_"):
-                try:
-                    print(f"[SILVER] {t}")
-                    results[t] = self._transform_camera_meta(t)
-                except Exception as e:
-                    print(f"  [ERROR] {t}: {e}")
-                    results[t] = -1
-
+        results: Dict[str, int] = {}
+        for table, transform in steps.items():
+            print(f"[SILVER] {table}")
+            if table not in present:
+                print(f"  [SKIP] {self._bronze(table)} does not exist")
+                results[table] = 0
+                continue
+            try:
+                results[table] = transform(table)
+            except Exception as e:
+                print(f"  [ERROR] {table}: {e}")
+                results[table] = -1
         return results
 
 
@@ -436,7 +432,9 @@ def run_silver_transformation(
     try:
         create_namespaces(spark, config)
         transformer = NvidiaSilverTransformer(spark, config, tracker=tracker)
-        return transformer.transform_all()
+        results = transformer.transform_all()
+        warn_of_misnamed_views(spark, config, silver=False)
+        return results
     finally:
         spark.stop()
 
@@ -453,3 +451,5 @@ if __name__ == "__main__":
     for table, count in results.items():
         status = "+" if count >= 0 else "-"
         print(f"  {status} {table}: {count} files")
+    if min(results.values()) < 0:
+        sys.exit(1)

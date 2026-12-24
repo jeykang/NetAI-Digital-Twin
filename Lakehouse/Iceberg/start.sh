@@ -10,9 +10,24 @@ chmod -R 777 ./archive/python-scripts
 chmod -R 777 ./trino_data
 chmod -R 777 ./user_data
 
+failed() {    # service: did its container end with an error?
+    local code
+    code=$(docker inspect --format '{{.State.ExitCode}}' "$(docker compose ps --all --quiet "$1" 2>/dev/null)" 2>/dev/null)
+    [ "${code:-0}" != 0 ]
+}
+
 if ! docker compose up -d; then
     echo "The stack did not start. Output of the start-up check (deploy/compose-preflight.sh):" >&2
     docker compose logs preflight >&2 || true
+    # After a refusal by the check nothing else has run. Otherwise one of the other
+    # services that run once at every start may have stopped it.
+    failed preflight && exit 1
+    for service in polaris-bootstrap setup_bucket polaris-setup superset-init; do
+        failed "$service" || continue
+        echo "Set-up service $service failed. The end of its output:" >&2
+        # Superset's set-up script prints the admin password in the line left out here.
+        docker compose logs --tail 40 "$service" 2>&1 | grep -v 'Setting up admin user' >&2
+    done
     exit 1
 fi
 

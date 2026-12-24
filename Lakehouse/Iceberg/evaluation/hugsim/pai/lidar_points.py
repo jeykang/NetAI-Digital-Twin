@@ -137,11 +137,13 @@ def main():
     L = SequenceLoaderV4(SequenceComponentGroupsReader([UPath(a.ncore)]))
     front = L.get_camera_sensor(meta["source"]["cameras"]["CAM_FRONT"])
     stride = int(meta["source"]["stride"])
-    f_ts = np.asarray(front.frames_timestamps_us)[:, 1]
+    # NCore stores times as uint64, in which an earlier one minus a later one wraps around to a
+    # huge number: signed here, so that the nearest sample can also be the earlier one.
+    f_ts = np.asarray(front.frames_timestamps_us)[:, 1].astype(np.int64)
     sample_us = f_ts[np.arange(0, len(f_ts), stride)][: len(samples)]
     lid = L.get_lidar_sensor(L.lidar_ids[0])
     T_lid_rig = np.asarray(lid.T_sensor_rig, dtype=np.float64)
-    l_ts = np.asarray(lid.frames_timestamps_us)[:, 1]
+    l_ts = np.asarray(lid.frames_timestamps_us)[:, 1].astype(np.int64)
 
     scene_xyz, scene_rgb, ground_xyz, ground_rgb = [], [], [], []
     stats = dict(total=0, ego=0, far=0, dynamic=0, unseen=0, sky_or_ego=0, ground=0, scene=0)

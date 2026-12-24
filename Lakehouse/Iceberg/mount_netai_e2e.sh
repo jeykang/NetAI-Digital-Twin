@@ -47,12 +47,18 @@ else
   fi
 fi
 
+failed=0
 mkdir -p "$REPO_TARGET"
 if mountpoint -q "$REPO_TARGET"; then
   echo "[skip] $REPO_TARGET already mounted"
+  # A bind mount is the same directory on the same device. Anything else can be a mount
+  # from before the server moved.
+  [[ "$REPO_TARGET" -ef "$SYS_TARGET" ]] \
+    || echo "[warn] $REPO_TARGET does not show $SYS_TARGET; check: findmnt $REPO_TARGET" >&2
 else
   echo "[bind ] $SYS_TARGET -> $REPO_TARGET"
-  sudo mount --bind "$SYS_TARGET" "$REPO_TARGET" || echo "[FAIL] bind mount failed" >&2
+  sudo mount --bind "$SYS_TARGET" "$REPO_TARGET" || { echo "[FAIL] bind mount failed" >&2; failed=1; }
 fi
 
 echo "Final status:"; status
+exit "$failed"

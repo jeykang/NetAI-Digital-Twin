@@ -1,6 +1,7 @@
 import errno
 import io
 import os
+import re
 import tempfile
 import zipfile
 from pathlib import Path
@@ -108,6 +109,36 @@ def test_camera_enrichment_recovers_partial_output_without_following_links(tmp_p
     assert pq.read_table(chunk / "nested/a.timestamps.parquet")[
         "clip_id"
     ].to_pylist() == ["a"]
+
+
+# extract_zips.sh leaves the files of withdrawn clips in the zip, and keeps a zip with clips that only
+# the audit's list names. This step then unpacked them all and deleted it
+def test_enrichment_does_not_bring_withdrawn_clips_back(tmp_path, monkeypatch):
+    pytest.importorskip("pyspark")
+    from nvidia_ingestion.transform_silver import InplaceSilverTransformer
+
+    tracked = "a87729de-9b43-4e2c-834c-4695ae82c8e4"       # on withdrawn_clips.csv
+    lidar = tmp_path / "lidar/lidar_top_360fov"
+    lidar.mkdir(parents=True)
+    (tmp_path / ".withdrawn").mkdir()
+    (tmp_path / ".withdrawn/not_in_index.csv").write_text(f"clip_id,reason\nunsure,x\n{tracked},x\n")
+    data = io.BytesIO()
+    pq.write_table(pa.table({"sample": [17]}), data)
+    for chunk, clips in {"chunk_0": ["a", tracked], "chunk_1": ["b", "unsure", tracked]}.items():
+        with zipfile.ZipFile(lidar / f"{chunk}.zip", "w") as source:
+            for clip in clips:
+                source.writestr(f"{clip}.lidar_top_360fov.parquet", data.getvalue())
+
+    def clips_and_zips():
+        return (sorted(p.name.split(".")[0] for p in lidar.rglob("*.parquet")),
+                sorted(p.name for p in lidar.glob("*.zip")))
+
+    for _ in range(2):          # the zip that was kept is there again the next time
+        InplaceSilverTransformer(str(tmp_path)).transform_all()
+        expect(clips_and_zips() == (["a", "b"], ["chunk_1.zip"]), f"clips on disk, zips: {clips_and_zips()}")
+    monkeypatch.setenv("EXTRACT_TRUST_AUDIT", "1")
+    InplaceSilverTransformer(str(tmp_path)).transform_all()
+    expect(clips_and_zips() == (["a", "b"], []), f"the list was confirmed: {clips_and_zips()}")
 
 
 @pytest.mark.parametrize(
@@ -327,6 +358,36 @@ def test_failed_materialized_load_never_publishes_a_partial_table(materializing,
            f"then {spark.table(target).count()} rows of {clips()} on branches {branches()}")
 
 
+# The load replaces the table by what the zips hold. After an extraction that kept one zip, or was
+# interrupted, the table went on with the clips of the zips that were left
+def test_materialized_load_beside_unpacked_chunks_keeps_the_table(materializing, iceberg, tmp_path, capsys):
+    from nvidia_ingestion.ingest_bronze import NvidiaBronzeIngester
+
+    spark, target, load, _, clips, _ = materializing
+    for index, clip in enumerate(("clip-a", "clip-b", "clip-c")):
+        egomotion_archive(tmp_path, index, [clip])
+    load()
+    zips = sorted((tmp_path / "labels/egomotion").glob("*.zip"))
+    for path in zips[:2]:
+        with zipfile.ZipFile(path) as archive:
+            archive.extractall(path.with_suffix(""))
+    capsys.readouterr()
+    expect(load() == 6, "a chunk whose zip is still there counts as missing")
+
+    zips[0].unlink()
+    said = []
+    for _ in range(2):
+        rows = load()
+        said.append(capsys.readouterr().out)
+        expect(rows == -1 and "1 chunks in labels/egomotion are unpacked" in said[-1], f"{rows}, {said[-1]}")
+        expect(clips() == ["clip-a", "clip-b", "clip-c"], f"the table went on with {clips()}")
+    # a part of the dataset on purpose
+    cfg = iceberg[1]
+    cfg.nvidia.max_zip_chunks = 1
+    expect(NvidiaBronzeIngester(spark, cfg)._ingest_zipped_parquets("egomotion", "labels/egomotion") == 2
+           and clips() == ["clip-b"], f"one chunk was asked for: {clips()}")
+
+
 def test_materialized_reload_replaces_a_changed_layout_without_partial_rows(materializing, tmp_path):
     spark, target, load, seen, clips, branches = materializing
     narrow = {"timestamp": [0, 1], "gear": pa.array([1, 2], pa.int16()), "x": [1, 2]}
@@ -349,6 +410,132 @@ def test_materialized_reload_replaces_a_changed_layout_without_partial_rows(mate
            and branches() == {"main"},
            f"a changed layout must be taken as it is and never half-loaded: readers saw {seen} "
            f"rows while it ran, then x={values} in {layout}")
+
+
+def test_a_failed_reload_in_a_new_layout_says_where_the_rows_are(materializing, tmp_path, capsys):
+    spark, target, load, *_ = materializing
+    egomotion_archive(tmp_path, 0, ["clip-a"], {"timestamp": [0, 1], "x": [1, 2]})
+    assert load() == 2
+    egomotion_archive(tmp_path, 0, ["clip-a"], {"timestamp": [0, 1], "x": [0.5, 1.5]})
+    (tmp_path / "labels/egomotion/egomotion.chunk_0001.zip").write_bytes(b"not a zip archive")
+    capsys.readouterr()
+    with pytest.raises(zipfile.BadZipFile):
+        load()
+    said = capsys.readouterr().out
+    history = re.search(r"is empty: .* \(VERSION AS OF (\d+)\)", said)
+    expect(spark.table(target).count() == 0 and history
+           and spark.sql(f"SELECT x FROM {target} VERSION AS OF {history[1]}").count() == 2,
+           f"the rows of the previous layout must be in the history: {said}")
+
+
+def test_repeated_load_keeps_the_table_readable(materializing, tmp_path):
+    # The first batch lacks a column that a later one has. That was taken for a new layout,
+    # so every further load began by emptying the table, and one that failed left it empty.
+    spark, target, load, seen, clips, branches = materializing
+    plain, narrow = {"timestamp": [0, 1], "x": [1, 2]}, pa.array([[1], [2]], pa.list_(pa.int32()))
+    egomotion_archive(tmp_path, 0, ["clip-a"], plain)
+    egomotion_archive(tmp_path, 1, ["clip-b"], {**plain, "Note": ["n", "m"], "path": narrow})
+    assert load() == 4
+    for _ in range(2):
+        rows = load()
+        expect(seen == [4, 4] and rows == 4, f"the same files again: readers saw {seen} rows, then {rows}")
+    egomotion_archive(tmp_path, 1, ["clip-b"], {**plain, "note": ["n", "m"], "path": [[2**40], None]})
+    broken = tmp_path / "labels/egomotion/egomotion.chunk_0002.zip"
+    broken.write_bytes(b"not a zip archive")
+    with pytest.raises(zipfile.BadZipFile):
+        load()
+    found = sorted((r.clip_id, r.Note) for r in spark.table(target).collect())
+    expect(seen == [4, 4] and found == [("clip-a", None)] * 2 + [("clip-b", "m"), ("clip-b", "n")],
+           f"a load that failed: readers saw {seen} rows, then the table holds {found}")
+    broken.unlink()
+    assert load() == 4
+    lists = [r.path for r in spark.table(target).collect() if r.path]
+    expect(seen == [4, 4] and lists == [[2**40]],
+           f"a list of wider numbers: readers saw {seen} rows, then {lists}")
+
+    egomotion_archive(tmp_path, 1, ["clip-b"], plain)
+    assert load() == 4
+    columns = spark.table(target).columns
+    expect(seen == [4, 4] and columns == ["timestamp", "x", "clip_id"] and branches() == {"main"},
+           f"no file has Note or path any more: readers saw {seen} rows, then the columns {columns}")
+
+
+# A registered table has no clip_id column: Silver takes the clip from the names of the files. A
+# failed load left the column behind, NULL in every row, and Silver then took it for the clip
+def test_a_load_that_fails_takes_its_columns_with_it(materializing, iceberg, tmp_path, monkeypatch, capsys):
+    from nvidia_ingestion.register_bronze import BronzeRegistrar
+    from nvidia_ingestion.table_updates import StagedLoad
+
+    spark, target, load, _, clips, branches = materializing
+    unpacked = tmp_path / "labels/egomotion/egomotion.chunk_0000/clip-a.egomotion.parquet"
+    unpacked.parent.mkdir(parents=True)
+    pq.write_table(pa.table({"timestamp": pa.array([0, 1], pa.int32()), "x": [1, 2]}), unpacked)
+    registrar = BronzeRegistrar(*iceberg)
+    layout = ["timestamp", "x"]
+
+    def table():
+        spark.catalog.refreshTable(target)
+        return spark.table(target).columns, spark.table(target).count(), branches()
+
+    egomotion_archive(tmp_path, 0, ["clip-a"], {"timestamp": [0, 1], "x": [1, 2], "note": ["n", "m"]})
+    egomotion_archive(tmp_path, 1, ["clip-b"])
+    broken = tmp_path / "labels/egomotion/egomotion.chunk_0002.zip"
+    broken.write_bytes(b"not a zip archive")
+    assert registrar.register_nfs_sensor("egomotion", "labels/egomotion") == 2
+    with pytest.raises(zipfile.BadZipFile):
+        load()
+    said = capsys.readouterr().out
+    expect(table() == (layout, 2, {"main"}), f"the load that failed left {table()}")
+    expect(dict(spark.table(target).dtypes)["timestamp"] == "bigint"
+           and "keeps its rows, now with ALTER COLUMN `timestamp` TYPE bigint. " in said,
+           f"a wider type stays, and the output says so: {said}")
+
+    # The catalog carries a statement out, and the connection ends before its answer
+    broken.unlink()
+    real = spark.sql
+
+    def load_without_answer(to, nor_queries=False):
+        lost = []
+
+        def sql(statement, *args, **kwargs):
+            if lost and nor_queries and statement.startswith("SELECT"):
+                raise ConnectionError("no connection to the catalog")
+            done = real(statement, *args, **kwargs)
+            if to in statement:
+                lost.append(statement)
+                raise ConnectionError("no answer from the catalog")
+            return done
+
+        with monkeypatch.context() as patch:
+            patch.setattr(spark, "sql", sql)
+            with pytest.raises(ConnectionError):
+                load()
+        return capsys.readouterr().out
+
+    said = load_without_answer("ADD COLUMN `clip_id`")
+    expect(table() == (layout, 2, {"main"}), f"the load that failed left {table()}: {said}")
+    for existing, nor_queries in ((True, False), (False, False), (True, True), (False, True)):
+        if existing:
+            assert registrar.register_nfs_sensor("egomotion", "labels/egomotion") == 2
+        else:
+            real(f"DROP TABLE {target}")
+        said = load_without_answer("fast_forward", nor_queries)
+        expect(spark.catalog.tableExists(target) and clips() == ["clip-a", "clip-b"] and "left as it is" in said,
+               f"a load that was published is gone: {said}")
+
+    # Stopped after the publication: these are the columns of the rows that readers see
+    assert registrar.register_nfs_sensor("egomotion", "labels/egomotion") == 2
+
+    def stopped(self):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(StagedLoad, "_drop_columns_of_no_batch", stopped)
+        with pytest.raises(KeyboardInterrupt):
+            load()
+    said = capsys.readouterr().out
+    expect(clips() == ["clip-a", "clip-b"] and "loaded and published before the run stopped" in said,
+           f"the clips of a load that was published: {clips()}; {said}")
 
 
 def test_materialized_load_writes_the_codec_it_was_asked_for(materializing, tmp_path):
@@ -485,3 +672,211 @@ def test_full_ingest_mount_members_keep_archive_identity(tmp_path):
     assert mounted_sensor_files(archives, mount, 1) == [earlier]
     assert mounted_sensor_files(archives, mount) == [earlier, old]
     assert pq.read_table(old)["sample"].to_pylist() == [42]
+
+    # A chunk that was extracted has no archive any more; the mount shows its folder.
+    # While it is extracted it is there twice, and the archive holds all of its files.
+    for chunk in ("chunk_aa", "chunk_b"):
+        for place in (archives, mount):
+            (place / chunk).mkdir()
+            (place / chunk / "frame.parquet").write_bytes(old.read_bytes())
+    extracted = mount / "chunk_aa/frame.parquet"
+    assert mounted_sensor_files(archives, mount) == [earlier, extracted, old]
+    assert mounted_sensor_files(archives, mount, 2) == [earlier, extracted]
+    (archives / "chunk_ab").mkdir()
+    with pytest.raises(FileNotFoundError, match="chunk_ab is missing"):
+        mounted_sensor_files(archives, mount)       # extracted after the sensor was mounted
+
+
+def test_a_file_beside_the_chunks_is_not_taken_for_the_sensor(tmp_path, capsys):
+    """With every chunk extracted there is no archive left. One Parquet file directly in the
+    sensor folder was then registered as the whole sensor."""
+    pytest.importorskip("pyspark")
+    from nvidia_ingestion.full_ingest import mounted_sensor_files
+
+    source, mount = tmp_path / "source", tmp_path / "mounted"
+    for place in (source, mount):
+        (place / "chunk_a").mkdir(parents=True)
+        (place / "copy of a.parquet").write_bytes(b"parquet")
+    expect(mounted_sensor_files(source, mount) == [mount / "copy of a.parquet"],
+           "files directly in the sensor folder are the data when there are no chunks")
+    (mount / "chunk_a/a.parquet").write_bytes(b"parquet")
+    expect(mounted_sensor_files(source, mount) == [mount / "chunk_a/a.parquet"]
+           and "copy of a.parquet" in capsys.readouterr().out, "the chunk is the sensor's data")
+
+
+def column(kind, *values):
+    return {"v": pa.array(values, kind)}
+
+
+@pytest.mark.parametrize("files", [
+    [column(pa.int32(), 1), column(pa.int64(), 2**40)],
+    [column(pa.float32(), 1.5), column(pa.float64(), 0.1)],
+    [column(pa.list_(pa.float32()), [1.5]), column(pa.list_(pa.float64()), [0.1])],
+    [column(pa.int64(), 1), {**column(pa.int64(), 2), "new `one`": ["x"]}],
+    [column(pa.null(), None), column(pa.float64(), 0.5), column(pa.null())],
+    [column(pa.list_(pa.null()), []), column(pa.list_(pa.float64()), [0.5])],
+], ids=["int-bigint", "float-double", "array", "added-column", "column-without-values", "empty-lists"])
+@pytest.mark.parametrize("first_last", [False, True], ids=["as-listed", "reversed"])
+# One file does not know the columns of the others: a later file can store a wider type, which
+# a table laid out for the first file cannot read, or a column that such a table never shows
+def test_a_table_reads_all_of_its_files(iceberg, tmp_path, files, first_last):
+    from nvidia_ingestion.ingest_bronze import NvidiaBronzeIngester
+    from nvidia_ingestion.register_bronze import BronzeRegistrar
+
+    spark, cfg = iceberg
+    for i, columns in enumerate(files[::-1] if first_last else files):
+        for folder in (f"sensor/chunk_{i}", "calibration/mixed"):
+            path = tmp_path / folder / f"clip [{i}].parquet"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            pq.write_table(pa.table(columns), path)
+    reg = BronzeRegistrar(spark, cfg)
+    names = {name: None for columns in files for name in columns}
+    wanted = [tuple(columns[name][i] if name in columns else None for name in names)
+              for columns in ({k: pa.array(v).to_pylist() for k, v in f.items()} for f in files)
+              for i in range(len(columns["v"]))]
+    copying = NvidiaBronzeIngester(spark, cfg)
+    for name, load in (("mixed", lambda: reg.register_nfs_sensor("mixed", "sensor")),
+                       ("mixed", lambda: reg.register_fuse_sensor("mixed", "sensor", ".parquet", str(tmp_path))),
+                       ("copied", lambda: copying._ingest_bare_parquets("copied", "calibration/mixed"))):
+        assert load() == len(wanted)
+        table = spark.table(reg._full(name))
+        found = [tuple(row[name] for name in names) for row in table.collect()]
+        expect(sorted(found, key=str) == sorted(wanted, key=str),
+               f"the files hold {wanted}, the table {table.schema.simpleString()} shows {found}")
+
+
+@pytest.mark.parametrize("first,second", [
+    ({"Width": [1.0]}, {"width": [2.0]}),
+    ({"Width": pa.array([1], pa.int32())}, {"width": [2**40]}),
+    ({"Width": pa.array([None], pa.int64())}, {"width": ["wide"]}),
+    ({"Width": pa.array([[1]], pa.list_(pa.int32()))}, {"width": [[2**40]]}),
+], ids=["same-type", "wider-type", "column-without-values", "array"])
+# To Spark these are one column. Iceberg finds the columns of a registered file by their exact
+# names, so the second file showed NULL, and a copy ended with COLUMN_ALREADY_EXISTS
+def test_names_that_differ_only_in_case_are_one_column(iceberg, tmp_path, first, second):
+    from nvidia_ingestion.ingest_bronze import NvidiaBronzeIngester
+    from nvidia_ingestion.register_bronze import BronzeRegistrar
+
+    spark, cfg = iceberg
+    reg, copying = BronzeRegistrar(spark, cfg), NvidiaBronzeIngester(spark, cfg)
+    values = [pa.table(columns)[0].to_pylist()[0] for columns in (first, second)]
+    for folder, files in (("sensor", (first, second)), ("reversed", (second, first))):
+        (tmp_path / folder / "chunk_0").mkdir(parents=True)
+        for i, columns in enumerate(files):
+            pq.write_table(pa.table({"n": [int(columns is second)], **columns}), tmp_path / folder / f"chunk_0/{i}.parquet")
+        for way, load in (("registered", lambda: reg.register_nfs_sensor("mixed", folder)),
+                          ("copied", lambda: copying._ingest_bare_parquets("mixed", f"{folder}/chunk_0"))):
+            assert load() == 2
+            table = spark.table(reg._full("mixed"))
+            found = [r.width for r in table.selectExpr("n", "width").orderBy("n").collect()]
+            expect(found == values and len(table.columns) == 2,
+                   f"the files hold {values}, the {way} table {table.schema.simpleString()} shows {found}")
+
+
+@pytest.mark.parametrize("other", [
+    column(pa.float64(), 0.5), column(pa.string(), "a"), column(pa.int16(), 1),
+], ids=["double", "string", "smallint"])      # Iceberg fails on declared 16-bit files below a bigint
+def test_registration_refuses_files_that_one_table_cannot_hold(iceberg, tmp_path, other):
+    from nvidia_ingestion.register_bronze import BronzeRegistrar
+
+    spark, cfg = iceberg
+    chunk = tmp_path / "sensor/chunk_0"
+    chunk.mkdir(parents=True)
+    pq.write_table(pa.table(column(pa.int64(), 1)), chunk / "a.parquet")
+    reg = BronzeRegistrar(spark, cfg)
+    assert reg.register_nfs_sensor("mixed", "sensor") == 1
+    pq.write_table(pa.table(other), chunk / "odd file.parquet")
+    with pytest.raises(ValueError, match="mixed: column 'v'.*bigint.*a.parquet.*odd file.parquet"):
+        reg.register_nfs_sensor("mixed", "sensor")
+    expect([r.v for r in spark.table(reg._full("mixed")).collect()] == [1],
+           "the table registered before must stay as it was")
+
+
+def test_registration_names_a_file_that_keeps_a_list_column_from_being_read(iceberg, tmp_path, capsys):
+    # A clip without a single list: pandas stores the column as int. The other columns of
+    # such a table are in use today, so it is registered, and the message says what is not.
+    from nvidia_ingestion.ingest_bronze import NvidiaBronzeIngester
+    from nvidia_ingestion.register_bronze import BronzeRegistrar
+
+    spark, cfg = iceberg
+    chunk = tmp_path / "sensor/chunk_0"
+    chunk.mkdir(parents=True)
+    pq.write_table(pa.table({**column(pa.null(), None), "n": [1]}), chunk / "a.parquet")
+    pq.write_table(pa.table({**column(pa.list_(pa.float64()), [0.5]), "n": [2]}), chunk / "b.parquet")
+    reg = BronzeRegistrar(spark, cfg)
+    assert reg.register_nfs_sensor("mixed", "sensor") == 2
+    table = spark.table(reg._full("mixed"))
+    said = [line for line in capsys.readouterr().out.splitlines() if "[WARN]" in line]
+    expect(sorted(r.n for r in table.select("n").collect()) == [1, 2]
+           and table.schema["v"].dataType.simpleString() == "array<double>"
+           and len(said) == 1 and "'v'" in said[0] and "a.parquet" in said[0],
+           f"{table.schema.simpleString()}: {said}")
+    # a copy has no such column
+    assert NvidiaBronzeIngester(spark, cfg)._ingest_bare_parquets("copied", "sensor/chunk_0") == 2
+    rows = sorted((r.n, r.v) for r in spark.table(reg._full("copied")).collect())
+    expect(rows == [(1, None), (2, [0.5])] and "[WARN]" not in capsys.readouterr().out, f"copied: {rows}")
+
+
+def test_materialized_load_never_changes_a_value(materializing, tmp_path):
+    # Spark casts what is appended to the type of the stored column, and 0.5 became 0 there.
+    spark, target, load, seen, clips, branches = materializing
+
+    def values():
+        return sorted(r.x for r in spark.table(target).collect())
+
+    egomotion_archive(tmp_path, 0, ["clip-a"], {"timestamp": [0, 1], "x": [1, 2]})
+    assert load() == 2
+    egomotion_archive(tmp_path, 1, ["clip-b"], {"timestamp": [0, 1], "x": [0.5, 1.0]})
+    with pytest.raises(ValueError, match=r"column 'x' holds bigint.*clip_id='clip-b', x=0\.5"):
+        load()
+        expect(False, f"values 1, 2, 0.5, 1.0 were stored as {values()}")
+    expect(values() == [1, 2] and branches() == {"main"}, f"after the refused load: {values()}")
+    egomotion_archive(tmp_path, 1, ["clip-b"], {"timestamp": [0, 1], "x": [3.0, None]})
+    assert load() == 4
+    expect(sorted(map(str, (r.x for r in spark.table(target).collect()))) == ["1", "2", "3", "None"],
+           "whole numbers stored as floating point fit an integer column")
+
+
+def test_materialized_load_takes_the_layout_of_every_batch(materializing, tmp_path):
+    spark, target, load, seen, clips, branches = materializing
+    narrow = pa.array([1, 2], pa.int32())
+    egomotion_archive(tmp_path, 0, ["clip-a"], {"timestamp": [0, 1], "x": narrow})
+    egomotion_archive(tmp_path, 1, ["clip-b"], {"timestamp": [0, 1], "x": [2**40, 3]})
+    for before in (0, 4):
+        assert load() == 4
+        expect(seen == [before] * 2 and sorted(r.x for r in spark.table(target).collect()) == [1, 2, 3, 2**40],
+               f"readers saw {seen} rows during the load, then {spark.table(target).collect()}")
+
+    egomotion_archive(tmp_path, 1, ["clip-b"], {"timestamp": [0, 1], "x": narrow, "note": ["n", "m"]})
+    egomotion_archive(tmp_path, 2, ["clip-c"], {"timestamp": [0, 1], "x": narrow})
+    assert load() == 6
+    notes = sorted((r.clip_id, r.note or "") for r in spark.table(target).collect())
+    expect(seen == [4, 4, 4] and notes == [("clip-a", "")] * 2 + [("clip-b", "m"), ("clip-b", "n")]
+           + [("clip-c", "")] * 2, f"readers saw {seen} rows during the load, then {notes}")
+
+
+@pytest.mark.parametrize("index", ["clip_id", None, "row-numbers"])
+# The metadata files of the dataset are written by pandas with clip_id as the index, which
+# pandas takes out of the columns again when it reads them
+def test_metadata_keeps_the_index_that_holds_clip_ids(iceberg, tmp_path, index):
+    pd = pytest.importorskip("pandas")
+    from nvidia_ingestion.ingest_bronze import NvidiaBronzeIngester
+
+    spark, cfg = iceberg
+    frame = pd.DataFrame({"clip_id": ["a", "b", "c"], "chunk": [0, 0, 1]})
+    if index == "clip_id":
+        frame = frame.set_index("clip_id")
+    elif index:
+        frame = frame[frame.chunk == 0]           # rows 0 and 1, whose numbers pandas stores
+        frame.index = [7, 9]
+    (tmp_path / "metadata").mkdir()
+    for name in ("clip_index", "metadata/data_collection"):
+        frame.to_parquet(tmp_path / f"{name}.parquet")
+    ingester = NvidiaBronzeIngester(spark, cfg)
+    ingester.ingest_clip_index()
+    ingester.ingest_metadata()
+    for name in ("clip_index", "data_collection"):
+        table = spark.table(ingester._full(name))
+        expect(sorted(table.columns) == ["chunk", "clip_id"]
+               and [r.clip_id for r in table.orderBy("clip_id").collect()] == ["a", "b", "c"][:len(frame)],
+               f"{name}: {table.collect()}")

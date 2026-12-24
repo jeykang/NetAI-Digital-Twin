@@ -4,7 +4,8 @@ Runs in the bevfusion-runner container. Reads a CSV of clip_ids to score
 (produced by a Spark query in spark-iceberg), opens the corresponding
 camera mp4s + lidar parquets on NFS, samples N frames per clip, runs
 BEVFusion inference, and writes per-clip difficulty scores to a parquet
-under <NFS>/.perception/.
+in --output-dir. Gold reads <NFS>/.perception/ (the default); run_cascade.sh
+writes to <NFS>/.perception_bevfusion/, from where the shards are copied.
 
 The "difficulty score" is a temporal-consistency signal — high jitter
 in detection counts / class distribution / confidence across the sampled
@@ -23,9 +24,20 @@ Output schema (per clip; SHARD_SCHEMA, the same in every shard):
   std_max_conf         float
   class_diversity      float    # entropy of class distribution
   driving_obj_count    float    # mean detections in {car, truck, ped, cyclist}
-  perception_score     float    # composite ∈ [0, 1], higher = harder; 0.5 when unscored
+  perception_score     float    # composite ∈ [0, 1], higher = harder; NULL when unscored
   shard_id             int
   scored_at            str
+  pairing_version      int      # PAIRING_VERSION of the run that scored the clip
+  frames_per_clip      int      # its --frames-per-clip
+  score_thr            float    # its --score-thr
+
+A run adds to the shard file and never starts it over: it loads the stored rows and
+replaces each one when the clip has been scored again, so an interrupted run, a
+--max-clips test or a shorter clip list leaves the other rows alone. With --resume
+(default) a clip is skipped when its row was made with the current pairing and the
+same --frames-per-clip and --score-thr. Rows without these three columns are older
+and are scored again. Scores that differ in any of the three are not comparable; the
+run ends by saying how many such rows the file still holds.
 
 Each sampled moment is one lidar spin plus, from every camera, the frame whose
 timestamp (the `.timestamps.parquet` sidecar next to the video) is closest to it.
@@ -70,6 +82,12 @@ MAX_PAIR_GAP_US = 100_000
 STAT_COLUMNS = ("mean_n_detections", "std_n_detections", "mean_max_conf",
                 "std_max_conf", "class_diversity", "driving_obj_count")
 
+# How the lidar spin and the camera frames of a moment are matched: 1 = by position in
+# the files (rows without the column), 2 = by timestamp, and by position only where a
+# stream has none. Raise it when the matching changes, so that clips scored the old way
+# are scored again.
+PAIRING_VERSION = 2
+
 # Written explicitly: a schema inferred from the rows takes its columns from the
 # first row, and a shard that started with an unscorable clip lost every
 # statistics column for all its clips.
@@ -77,7 +95,8 @@ SHARD_SCHEMA = pa.schema(
     [("clip_id", pa.string()), ("n_frames_sampled", pa.int64())]
     + [(name, pa.float64()) for name in STAT_COLUMNS]
     + [("perception_score", pa.float64()), ("shard_id", pa.int64()),
-       ("scored_at", pa.string())]
+       ("scored_at", pa.string()), ("pairing_version", pa.int64()),
+       ("frames_per_clip", pa.int64()), ("score_thr", pa.float64())]
 )
 
 
@@ -98,19 +117,26 @@ def parse_args():
     p.add_argument("--nfs-root", default=NFS_ROOT_DEFAULT)
     p.add_argument("--max-clips", type=int, default=0,
                    help="Limit for testing")
-    p.add_argument("--batch-size", type=int, default=1)
+    p.add_argument("--batch-size", type=int, default=1,
+                   help="Has no effect: moments are scored one at a time")
     p.add_argument("--score-thr", type=float, default=0.1,
                    help="Min box score counted as a detection. The pretrained "
                         "nuScenes checkpoint has domain shift to PhysicalAI so "
                         "absolute scores are low; tune via validate_sampling.py")
     p.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True,
-                   help="Reload existing shard parquet and skip already-scored "
-                        "clips (default on; use --no-resume to recompute).")
+                   help="Skip clips whose stored row was made with the current "
+                        "camera/lidar pairing, --frames-per-clip and --score-thr "
+                        "(default). --no-resume scores every listed clip again, e.g. "
+                        "after a change of --config or --checkpoint; a stored row "
+                        "stays until the new one exists.")
     p.add_argument("--exclude-list", action="append", default=[],
                    help="CSV with a clip_id column: clips that must not be read "
                         "(e.g. nvidia_ingestion/withdrawn_clips.csv). Repeatable; "
                         "<nfs-root>/.withdrawn/*.csv is always applied.")
-    return p.parse_args()
+    args = p.parse_args()
+    if args.frames_per_clip < 1:
+        p.error("--frames-per-clip must be at least 1")
+    return args
 
 
 def load_excluded(nfs_root: str, lists=()) -> set[str]:
@@ -131,6 +157,34 @@ def write_shard(rows: list[dict], out_path) -> None:
     tmp = f"{out_path}.tmp"
     pq.write_table(pa.Table.from_pylist(rows, schema=SHARD_SCHEMA), tmp)
     os.replace(tmp, str(out_path))
+
+
+def has_score(row: dict) -> bool:
+    """False for a clip that could not be scored. Older shards give such a clip the
+    score 0.5, and some of them lack the frame count for every clip."""
+    return bool(row.get("n_frames_sampled")) or row.get("perception_score") not in (None, 0.5)
+
+
+def load_shard(path: Path) -> dict[str, dict]:
+    """The stored rows by clip id; empty when there is no file yet.
+
+    A file that cannot be read is moved aside, so that this run does not overwrite
+    what may still be in it.
+    """
+    if not path.exists():
+        return {}
+    try:
+        rows = {r["clip_id"]: r for r in pq.read_table(str(path)).to_pylist()}
+    except Exception as e:
+        aside = f"{path}.unreadable-{time.strftime('%Y%m%dT%H%M%S')}"
+        os.replace(path, aside)
+        print(f"[bevfusion-runner] cannot read {path} ({e}); moved it to {aside} and "
+              "starting a new file", flush=True)
+        return {}
+    for row in rows.values():
+        if not has_score(row):
+            row["perception_score"] = None
+    return rows
 
 
 def load_clip_ids(path: str, shard_id: int, n_shards: int, max_clips: int):
@@ -172,6 +226,8 @@ def sample_frame_indices(n_frames: int, total: int) -> list[int]:
     """Evenly-spaced indices across the clip, inclusive of first and last."""
     if total <= n_frames:
         return list(range(total))
+    if n_frames == 1:
+        return [0]
     return [round(i * (total - 1) / (n_frames - 1)) for i in range(n_frames)]
 
 
@@ -329,10 +385,11 @@ def perception_score_from_detections(per_frame_results: list[dict]) -> dict:
       - presence of small/dynamic actors (peds, cyclists)
     """
     if not per_frame_results:
-        # neutral if no data; the statistics are present but NULL so that every
-        # row of a shard has the same columns
+        # Nothing was measured, so there is no score: Gold treats every clip with a
+        # perception score as one whose sensor data were looked at. The columns are
+        # present but NULL so that every row of a shard has the same ones.
         return {"n_frames_sampled": 0, **{name: None for name in STAT_COLUMNS},
-                "perception_score": 0.5}
+                "perception_score": None}
     n_dets = np.array([r["n_detections"] for r in per_frame_results], dtype=np.float32)
     confs = np.array([r["max_conf"] for r in per_frame_results], dtype=np.float32)
 
@@ -405,51 +462,41 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=True)
     out_path = output_dir / f"bevfusion_shard_{args.shard_id:02d}_of_{args.n_shards:02d}.parquet"
 
-    # Resume: reload an existing shard parquet and skip clips already scored, so
-    # a restart of a long run continues instead of recomputing from zero.
-    rows = []
-    done: set[str] = set()
-    if args.resume and out_path.exists():
-        try:
-            # Keep the rows that hold a measurement. A clip that could not be
-            # scored last time (or whose statistics an older shard lost) is tried
-            # again, and a score from before a clip was withdrawn is dropped.
-            stored = pq.read_table(str(out_path)).to_pylist()
-            prev = [r for r in stored
-                    if r["clip_id"] not in excluded and r.get("n_frames_sampled")
-                    and r.get("mean_max_conf") is not None]
-            rows = prev
-            done = {r["clip_id"] for r in prev}
-            print(f"[bevfusion-runner] resume: {len(done):,} clips already scored "
-                  f"in {out_path.name} ({len(stored) - len(prev):,} to retry or drop)",
-                  flush=True)
-        except Exception as e:
-            print(f"[bevfusion-runner] resume read failed ({e}); starting fresh",
-                  flush=True)
+    # Start from the stored rows: each one stays until its clip has been scored
+    # again, whatever ends this run early. Only withdrawn clips are taken out.
+    settings = {"pairing_version": PAIRING_VERSION,
+                "frames_per_clip": args.frames_per_clip, "score_thr": args.score_thr}
+
+    def is_current(row):
+        return all(row.get(name) == value for name, value in settings.items())
+
+    stored = load_shard(out_path)
+    rows = {c: r for c, r in stored.items() if c not in excluded}
+    # A clip that could not be scored last time is tried again.
+    done = {c for c, r in rows.items()
+            if args.resume and r.get("n_frames_sampled") and is_current(r)}
+    if stored:
+        print(f"[bevfusion-runner] {out_path.name} holds {len(stored):,} rows: "
+              f"{len(done):,} up to date, {len(rows) - len(done):,} kept until their clip "
+              f"is scored again, {len(stored) - len(rows):,} dropped (withdrawn)", flush=True)
 
     t0 = time.time()
+    n_tried = 0
     n_index_paired = 0   # clips whose streams had to be paired without timestamps
     for i, clip_id in enumerate(clip_ids):
         if clip_id in done:
             continue
+        n_tried += 1
         cams, lidar_path = find_files_for_clip(args.nfs_root, clip_id)
-        # Need at least front_wide camera + lidar
-        if not cams.get("camera_front_wide_120fov") or not lidar_path:
-            rows.append({
-                "clip_id": clip_id,
-                **perception_score_from_detections([]),  # neutral
-                "shard_id": args.shard_id,
-                "scored_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            })
-            continue
 
-        # Run BEVFusion per sampled moment. We need all CAM_ORDER cameras for
-        # the multimodal fusion path; if any are missing for this clip, fall
-        # through to a neutral score (the model can't run without them).
+        # Run BEVFusion per sampled moment. The multimodal fusion path needs the
+        # lidar and all CAM_ORDER cameras; a clip that lacks one has no score.
         per_frame = []
         missing = [s for s in CAMERA_SENSORS if not cams.get(s)]
+        if not lidar_path:
+            missing.append("lidar")
         if missing:
-            print(f"  [skip-frames] {clip_id}: missing cams {missing}", flush=True)
+            print(f"  [skip-frames] {clip_id}: missing {missing}", flush=True)
         else:
             # One lidar spin and, from every camera, the frame taken closest to
             # it. When a stream has no timestamps, or the timestamps share no
@@ -492,28 +539,36 @@ def main():
                 except Exception as e:
                     print(f"  [WARN] {clip_id} frame {fi}: {e}", flush=True)
 
-        scores = perception_score_from_detections(per_frame)
-        rows.append({
-            "clip_id": clip_id,
-            **scores,
-            "shard_id": args.shard_id,
-            "scored_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        })
+        # A clip that cannot be scored this time keeps the score it has.
+        if per_frame or not has_score(rows.get(clip_id, {})):
+            rows[clip_id] = {
+                "clip_id": clip_id,
+                **perception_score_from_detections(per_frame),
+                "shard_id": args.shard_id,
+                "scored_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                **settings,
+            }
 
-        if (i + 1) % 50 == 0 or (i + 1) == len(clip_ids):
+        if n_tried % 50 == 0 or (i + 1) == len(clip_ids):
             elapsed = time.time() - t0
-            rate = (i + 1) / elapsed if elapsed > 0 else 0
+            rate = n_tried / elapsed if elapsed > 0 else 0
             print(f"  [{i+1}/{len(clip_ids)}] {elapsed:.0f}s, {rate:.2f} clips/s",
                   flush=True)
 
         # Periodic checkpoint write so a crash (with --resume) loses minutes,
         # not hours. At ~39s/clip, every 50 clips ≈ 30 min between writes; each
         # write rewrites the whole (small) shard parquet, which is cheap.
-        if (i + 1) % 50 == 0:
-            write_shard(rows, out_path)
+        if n_tried % 50 == 0:
+            write_shard(list(rows.values()), out_path)
 
-    write_shard(rows, out_path)
+    write_shard(list(rows.values()), out_path)
     print(f"[bevfusion-runner] wrote {len(rows):,} rows to {out_path}", flush=True)
+    n_old = sum(has_score(r) and not is_current(r) for r in rows.values())
+    if n_old:
+        print(f"[bevfusion-runner] {n_old:,} of them still come from another camera/lidar "
+              "pairing or from other --frames-per-clip or --score-thr values and are not "
+              "comparable with the rest. Run the whole clip list to score them again; a "
+              "clip whose files cannot be read keeps its row.", flush=True)
     if n_index_paired:
         print(f"[bevfusion-runner] {n_index_paired:,} clip(s) could not be sampled by "
               "timestamp (a stream without timestamps, or no shared time window) and "

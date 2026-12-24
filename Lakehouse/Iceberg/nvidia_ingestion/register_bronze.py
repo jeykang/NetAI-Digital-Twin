@@ -20,6 +20,25 @@ Usage:
     python -m nvidia_ingestion.register_bronze fuse
     python -m nvidia_ingestion.register_bronze s3
     python -m nvidia_ingestion.register_bronze fuse --max-chunks 2
+
+Started like this, the raw tables go into the Bronze namespace itself, where
+transform_silver, canonical_bronze and the benchmark programs read them. The full pipeline
+(nvidia_ingestion.pipeline) keeps its raw tables apart, in <bronze namespace>_raw, because
+two of the names, lidar and egomotion, differ from the canonical Lidar and EgoMotion only
+in case. Spark can tell them apart, but Trino refuses both of such a pair ("Duplicate
+table names are not supported"), and the same goes for the views over them in Silver and
+Gold. If you use only the pipeline now, drop the raw ones, in this order, in Spark and
+without PURGE, for the tables refer to the dataset's own files (the same for egomotion):
+
+    DROP VIEW iceberg.nvidia_gold.lidar_with_ego;   -- and radar_ego_fusion, if they are views
+    DROP VIEW iceberg.nvidia_gold.lidar;            -- if Gold scoring has made one
+    DROP VIEW iceberg.nvidia_silver.lidar;
+    DROP TABLE iceberg.nvidia_bronze.lidar;
+
+Do not do this from Trino: its DROP TABLE asks the catalog to purge the files. A load
+prints the statements for what is there, never one for a table in <bronze namespace>_raw:
+the pipeline reads those. While nvidia_runner is in use, keep the raw ones: its Gold tables
+are built from these Silver views.
 """
 
 import argparse
@@ -31,6 +50,7 @@ from typing import Dict, List, Optional
 from .parquet_registration import add_parquet_files, register_batches
 from .benchmark import BenchmarkTracker
 from .config import DEFAULT_FUSE_ROOT, NvidiaPipelineConfig, build_spark_session, create_namespaces
+from .trino_views import warn_of_misnamed_views
 
 
 # ---------------------------------------------------------------------------
@@ -43,12 +63,116 @@ BARE_PARQUET_TABLES = {
     "data_collection": "metadata/data_collection.parquet",
     "sensor_presence": "metadata/sensor_presence.parquet",
 }
+# Release 26.03 of the dataset replaced this file by one with the same flags and more
+RENAMED_FILES = {"metadata/sensor_presence.parquet": "metadata/feature_presence.parquet"}
 
 CALIBRATION_TABLES = {
     "camera_intrinsics": "calibration/camera_intrinsics",
     "sensor_extrinsics": "calibration/sensor_extrinsics",
     "vehicle_dimensions": "calibration/vehicle_dimensions",
 }
+
+
+SET_SOURCE = "NVIDIA_SOURCE_PATH has to name the folder that holds clip_index.parquet."
+
+
+def metadata_path(source: str, rel_path: str) -> str:
+    """Where a metadata file is: under its new name if this copy of the dataset has that."""
+    renamed = os.path.join(source, RENAMED_FILES.get(rel_path, rel_path))
+    return renamed if os.path.exists(renamed) else os.path.join(source, rel_path)
+
+
+# What fuse_mount puts under the mount root: the chunk folders of every sensor
+FUSE_CHUNKS = ("labels/egomotion/*", "lidar/lidar_top_360fov/*", "radar/*/*", "camera/*/*")
+
+
+def require_mounts(fuse_root: str, patterns=FUSE_CHUNKS) -> None:
+    """Raise FileNotFoundError when nothing that matches `patterns` is mounted under
+    `fuse_root`.
+
+    Going on with zero rows for every sensor left the tables of an earlier registration
+    in place, and Silver and Gold then ran on old or missing sensor data.
+    """
+    found = (p for pattern in patterns for p in glob.iglob(os.path.join(fuse_root, pattern)))
+    if not any(os.path.isdir(p) or p.endswith(".parquet") for p in found):
+        raise FileNotFoundError(
+            f"no mounted sensor archives under {fuse_root!r} ({', '.join(patterns)}): nothing "
+            f"would be registered. "
+            f"Mount them there first (python -m nvidia_ingestion.fuse_mount mount --all "
+            f"--fuse-root {fuse_root}), or pass the root they are mounted under with "
+            f"--fuse-root / NVIDIA_FUSE_ROOT.")
+
+
+def require_rows(results: Dict[str, int], source: str, advice: str) -> Dict[str, int]:
+    """`results`, or FileNotFoundError when nothing at all was loaded.
+
+    The tables of an earlier load are still there then, and a run that went on built
+    Silver and Gold from them as if the load had succeeded.
+    """
+    if not any(results.values()):
+        raise FileNotFoundError(f"no data of the dataset under {source}: nothing was loaded. {advice}")
+    return results
+
+
+def _objects(spark, namespace: str) -> Dict[str, str]:
+    """name -> TABLE or VIEW, for what a namespace holds. An Iceberg catalog leaves its
+    views out of SHOW TABLES."""
+    kinds = {row[1]: "TABLE" for row in spark.sql(f"SHOW TABLES IN {namespace}").collect()}
+    try:
+        views = spark.sql(f"SHOW VIEWS IN {namespace}").collect()
+    except Exception as exc:
+        if "does not support views" not in str(exc):
+            raise
+        views = []
+    # (namespace, name, isTemporary)
+    kinds.update((row[1], "VIEW") for row in views if not (len(row) > 2 and row[2]))
+    return kinds
+
+
+def warn_of_name_clashes(spark, config: NvidiaPipelineConfig) -> None:
+    """Print which tables and views Trino refuses, because their names differ only in case,
+    and how to drop the raw ones (see the top of this file)."""
+    clashes, held = [], {}
+    for name in (config.nvidia.namespace_bronze, config.nvidia.namespace_silver,
+                 config.nvidia.namespace_gold):
+        namespace = f"{config.spark_catalog_name}.{name}"
+        try:
+            held[namespace] = _objects(spark, namespace)
+        except Exception as exc:
+            print(f"  [WARN] {namespace} was not checked for names that differ only in case: "
+                  f"{type(exc).__name__}: {str(exc).splitlines()[0][:160]}")
+            continue
+        clashes += [(namespace, other) for other in sorted(held[namespace])
+                    if other != other.lower() and other.lower() in held[namespace]]
+    if not clashes:
+        return
+    print(f"  [WARN] Trino refuses these, because their names differ only in case (\"Duplicate table "
+          f"names are not supported\"): "
+          f"{', '.join(f'{namespace}.{name}/{name.lower()}' for namespace, name in clashes)}. "
+          f"Spark can tell them apart. The lower-case ones come from nvidia_runner, register_bronze or "
+          f"full_ingest. If you use only nvidia_ingestion.pipeline now, drop them and what reads them "
+          f"in this order, in Spark and without PURGE (a registered table refers to the dataset's own "
+          f"files), and not from Trino, which purges:")
+    # What reads a table goes before it: Gold scoring copies every view of Silver, and fails
+    # on one whose table is gone. The first two are views if build_gold made them as such.
+    gold = f"{config.spark_catalog_name}.{config.nvidia.namespace_gold}"
+    drops = [(gold, name) for name in ("lidar_with_ego", "radar_ego_fusion")
+             if held.get(gold, {}).get(name) == "VIEW"]
+    for raw in sorted({name.lower() for _, name in clashes}):
+        # A table goes only where it is one of such a pair. The pipeline registers its raw
+        # tables under these names too, in a Bronze namespace of their own.
+        drops += [(namespace, raw) for namespace in reversed(held)
+                  if held[namespace].get(raw) == "VIEW"
+                  or any(where == namespace and name.lower() == raw for where, name in clashes)]
+    for namespace, name in drops:
+        print(f"           DROP {held[namespace][name]} {namespace}.{name};")
+
+
+def check_catalog(spark, config: NvidiaPipelineConfig) -> None:
+    """What a load says about the catalog it leaves behind: names that Trino refuses, and
+    views that do not fit the new tables."""
+    warn_of_name_clashes(spark, config)
+    warn_of_misnamed_views(spark, config)
 
 
 # ---------------------------------------------------------------------------
@@ -94,13 +218,23 @@ class BronzeRegistrar:
         """URI of a table's uploaded files, or None when nothing was uploaded for it.
 
         The upload skips a metadata file that the local dataset does not have (for
-        example `sensor_presence.parquet`, renamed in release 26.03), so its prefix
+        example because only a part of it was downloaded), so its prefix
         does not exist. Registering it anyway raised on the missing path and stopped
         the whole S3 registration before any sensor table.
+
+        The upload puts the Parquet files directly into the folder. A folder that has
+        them only further down (data/, metadata/) is an Iceberg table that the catalog
+        keeps under the same prefix, not an upload.
         """
         uri = f"s3a://{self.config.storage.bucket}/{s3_prefix}/{table}/"
         fs, path = self._s3_filesystem(uri)
-        return uri if fs.exists(path) else None
+        if not fs.exists(path):
+            return None
+        files = fs.listFiles(path, False)
+        while files.hasNext():
+            if files.next().getPath().getName().endswith(".parquet"):
+                return uri
+        return None
 
     # -- Bare Parquet registration ---------------------------------------------
 
@@ -113,7 +247,7 @@ class BronzeRegistrar:
                 self.tracker.begin("bronze", table)
 
             if mode == "fuse":
-                src_path = os.path.join(self.src, rel_path)
+                src_path = metadata_path(self.src, rel_path)
                 if not os.path.exists(src_path):
                     print(f"  [SKIP] {src_path} not found")
                     results[table] = 0
@@ -176,6 +310,23 @@ class BronzeRegistrar:
             results[table] = rows
         return results
 
+    def _chunks_or_flat(self, base: str, chunks: List[str]) -> List[str]:
+        """The chunk folders of a sensor, or the sensor folder itself when its Parquet
+        files lie directly in it.
+
+        With chunk folders present, a Parquet file beside them belongs to no chunk (a copy
+        somebody left there, say). It is named and left out; it must not hide the chunks.
+        """
+        loose = sorted(glob.glob(os.path.join(base, "*.parquet")))
+        if not loose:
+            return chunks
+        if not any(glob.glob(os.path.join(d, "*.parquet")) for d in chunks):
+            return [base]
+        print(f"  [WARN] {base}: the chunk folders are registered, {len(loose)} Parquet file(s) "
+              f"beside them are ignored: {', '.join(os.path.basename(p) for p in loose[:5])}"
+              + (", ..." if len(loose) > 5 else ""))
+        return chunks
+
     # -- FUSE-based sensor registration ----------------------------------------
 
     def _find_fuse_dirs(self, sensor_subdir: str,
@@ -185,19 +336,22 @@ class BronzeRegistrar:
         With ratarmount --recursive, each zip archive in the source dir
         appears as a directory named ``<name>.zip/`` under the mount point,
         containing the zip's files.  E.g.:
-            /tmp/nvidia-fuse/labels/egomotion/egomotion.chunk_0003.zip/
+            <fuse_root>/labels/egomotion/egomotion.chunk_0003.zip/
+
+        A chunk whose extraction is running, or was stopped, is there twice: as the
+        mounted archive and as the plain folder egomotion.chunk_0003/. The archive holds
+        all of its files, the folder perhaps not, so only the archive is used.
         """
         base = os.path.join(fuse_root, sensor_subdir)
         if not os.path.isdir(base):
             return []
-        # If the directory itself contains Parquets (flat mount)
-        if glob.glob(os.path.join(base, "*.parquet")):
-            return [base]
         # ratarmount --recursive: subdirs named *.zip or chunk_* etc
         subdirs = sorted(
             d for d in glob.glob(os.path.join(base, "*"))
             if os.path.isdir(d)
         )
+        zipped = {d.removesuffix(".zip") for d in subdirs if d.endswith(".zip")}
+        subdirs = self._chunks_or_flat(base, [d for d in subdirs if d not in zipped])
         if self._limit_chunks and subdirs:
             subdirs = subdirs[:self._limit_chunks]
         return subdirs
@@ -259,10 +413,6 @@ class BronzeRegistrar:
         base = os.path.join(self.src, sensor_subdir)
         if not os.path.isdir(base):
             return []
-        # If the directory itself contains parquets (flat layout)
-        if glob.glob(os.path.join(base, "*.parquet")):
-            return [base]
-        # Otherwise look for chunk subdirectories
         subdirs = sorted(
             d for d in glob.glob(os.path.join(base, "*"))
             if os.path.isdir(d)
@@ -273,7 +423,7 @@ class BronzeRegistrar:
         def _has_real_parquets(d):
             parquets = glob.glob(os.path.join(d, "*.parquet"))
             return any(os.path.getsize(p) > 0 for p in parquets)
-        subdirs = [d for d in subdirs if _has_real_parquets(d)]
+        subdirs = self._chunks_or_flat(base, [d for d in subdirs if _has_real_parquets(d)])
         if self._limit_chunks and subdirs:
             subdirs = subdirs[:self._limit_chunks]
         return subdirs
@@ -307,7 +457,8 @@ class BronzeRegistrar:
         """Register all Bronze tables from extracted NFS directories.
 
         Uses source_path (config.nvidia.source_path) as the root for both
-        bare parquets and sensor chunk directories.
+        bare parquets and sensor chunk directories. Raises FileNotFoundError
+        when there is nothing to register.
         """
         results = {}
 
@@ -354,7 +505,7 @@ class BronzeRegistrar:
                         suffix_filter=".blurred_boxes.parquet",
                     )
 
-        return results
+        return require_rows(results, self.src, SET_SOURCE)
 
     # -- S3-based sensor registration ------------------------------------------
 
@@ -377,23 +528,9 @@ class BronzeRegistrar:
     def register_all_fuse(self, fuse_root: str = DEFAULT_FUSE_ROOT) -> Dict[str, int]:
         """Register all Bronze tables from FUSE-mounted sources.
 
-        Raises FileNotFoundError when nothing is mounted under `fuse_root`. Returning
-        zero rows for every sensor instead left the tables of an earlier registration
-        in place, and Silver and Gold then ran on old or missing sensor data.
+        Raises FileNotFoundError when nothing is mounted under `fuse_root`.
         """
-        sensor_dirs = [d for group in ("labels/egomotion", "lidar/lidar_top_360fov")
-                       for d in self._find_fuse_dirs(group, fuse_root)]
-        for group in ("radar", "camera"):
-            group_root = os.path.join(fuse_root, group)
-            if os.path.isdir(group_root):
-                sensor_dirs += [d for sensor in sorted(os.listdir(group_root))
-                                for d in self._find_fuse_dirs(f"{group}/{sensor}", fuse_root)]
-        if not sensor_dirs:
-            raise FileNotFoundError(
-                f"no mounted sensor archives under {fuse_root!r}: nothing would be registered. "
-                f"Mount them there first (python -m nvidia_ingestion.fuse_mount mount --all "
-                f"--fuse-root {fuse_root}), or pass the root they are mounted under with "
-                f"--fuse-root / NVIDIA_FUSE_ROOT.")
+        require_mounts(fuse_root)
         results = {}
 
         # Bare Parquets (directly on NFS)
@@ -442,10 +579,13 @@ class BronzeRegistrar:
                         fuse_root=fuse_root,
                     )
 
-        return results
+        return require_rows(results, f"{self.src} and {fuse_root}", SET_SOURCE)
 
     def register_all_s3(self, s3_prefix: str = "nvidia_bronze") -> Dict[str, int]:
-        """Register all Bronze tables from S3 paths (after upload)."""
+        """Register all Bronze tables from S3 paths (after upload).
+
+        Raises FileNotFoundError when nothing was uploaded under `s3_prefix`.
+        """
         results = {}
 
         results.update(self.register_bare_parquets(mode="s3", s3_prefix=s3_prefix))
@@ -461,11 +601,16 @@ class BronzeRegistrar:
         for table_dir in sorted(subdirs):
             if table_dir in skip:
                 continue
+            if self._s3_source(table_dir, s3_prefix) is None:
+                print(f"[SKIP] {s3_prefix}/{table_dir}/ has no Parquet files directly in it: not an upload")
+                continue
             results[table_dir] = self.register_s3_sensor(
                 table_dir, f"{s3_prefix}/{table_dir}/",
             )
 
-        return results
+        return require_rows(
+            results, s3_base, "Upload them first (python -m nvidia_ingestion.nvidia_runner upload-s3), "
+            "or pass the prefix they are under with --s3-prefix.")
 
 
 # ---------------------------------------------------------------------------
@@ -483,7 +628,9 @@ def run_nfs_registration(
     try:
         create_namespaces(spark, config)
         reg = BronzeRegistrar(spark, config, tracker=tracker)
-        return reg.register_all_nfs()
+        results = reg.register_all_nfs()
+        check_catalog(spark, config)
+        return results
     finally:
         spark.stop()
 
@@ -499,7 +646,9 @@ def run_fuse_registration(
     try:
         create_namespaces(spark, config)
         reg = BronzeRegistrar(spark, config, tracker=tracker)
-        return reg.register_all_fuse(fuse_root=fuse_root)
+        results = reg.register_all_fuse(fuse_root=fuse_root)
+        check_catalog(spark, config)
+        return results
     finally:
         spark.stop()
 
@@ -515,7 +664,9 @@ def run_s3_registration(
     try:
         create_namespaces(spark, config)
         reg = BronzeRegistrar(spark, config, tracker=tracker)
-        return reg.register_all_s3(s3_prefix=s3_prefix)
+        results = reg.register_all_s3(s3_prefix=s3_prefix)
+        check_catalog(spark, config)
+        return results
     finally:
         spark.stop()
 

@@ -28,9 +28,9 @@ Usage (inside spark-iceberg container or with PYTHONPATH set):
 
     # Option 1: FUSE-based zero-copy (existing NFS dataset, benchmarking)
     # Step 1: Mount zips on HOST first:
-    #   python -m nvidia_ingestion.fuse_mount mount --sensor radar --max-chunks 2
+    #   python -m nvidia_ingestion.fuse_mount mount --sensor radar
     # Step 2: Register in Iceberg (inside Spark container):
-    python -m nvidia_ingestion.nvidia_runner register-fuse
+    python -m nvidia_ingestion.nvidia_runner register-fuse --max-chunks 2
 
     # Option 2: Byte-stream to MinIO (incoming real-world data)
     # Step 1: Upload Parquet bytes from zips to MinIO:
@@ -43,6 +43,9 @@ Usage (inside spark-iceberg container or with PYTHONPATH set):
 
     # Full streaming medallion pipeline (upload + register + silver + gold)
     python -m nvidia_ingestion.nvidia_runner zerocopy-s3
+
+A Silver or Gold table that fails does not stop the others. The run then ends with exit
+status 1, and so does an upload that found no file for one of the tables.
 """
 
 import argparse
@@ -52,6 +55,8 @@ from typing import Dict
 
 from .benchmark import BenchmarkTracker
 from .config import DEFAULT_FUSE_ROOT, NvidiaPipelineConfig, NvidiaConfig
+
+FAILED = "Not everything succeeded, see the lines marked ✗ above."
 
 
 def _config_from_args(args) -> NvidiaPipelineConfig:
@@ -102,7 +107,8 @@ def run_register_s3(cfg: NvidiaPipelineConfig, tracker: BenchmarkTracker,
 
 def run_upload_s3(cfg: NvidiaPipelineConfig, args) -> Dict:
     from .stream_to_s3 import upload_all
-    return upload_all(
+    not_sent = []
+    results = upload_all(
         source=cfg.nvidia.source_path,
         max_chunks=cfg.nvidia.max_zip_chunks,
         max_clips=cfg.nvidia.max_clips_per_chunk,
@@ -110,16 +116,36 @@ def run_upload_s3(cfg: NvidiaPipelineConfig, args) -> Dict:
         bucket=cfg.storage.bucket,
         prefix=getattr(args, "s3_prefix", "nvidia_bronze"),
         dry_run=getattr(args, "dry_run", False),
+        skipped=not_sent,
     )
+    # A table with some chunks in zips and others unpacked has files, but not all of them
+    return {**results, **{f"not uploaded: {what}": (0, 0) for what in not_sent}}
 
 
-def _print_results(phase: str, results: Dict[str, int]):
+def _print_results(phase: str, results: Dict) -> bool:
+    """Print what became of every table. Returns False if one of them failed.
+
+    A phase counts the rows of a table, with -1 for a failure. The upload counts
+    (files, bytes); no file means that nothing was uploaded for the table.
+    """
     print(f"\n{'=' * 60}")
     print(f"  {phase} SUMMARY")
     print(f"{'=' * 60}")
+    succeeded = bool(results)
+    if not results:
+        print("  ✗ found nothing to do")
     for table, count in results.items():
-        status = "✓" if count >= 0 else "✗"
-        print(f"  {status} {table}: {count} rows")
+        if isinstance(count, tuple):
+            ok, amount = count[0] > 0, f"{count[0]} files, {count[1]:,} bytes"
+        else:
+            ok, amount = count >= 0, f"{count} rows"
+        print(f"  {'✓' if ok else '✗'} {table}: {amount}")
+        succeeded = succeeded and ok
+    return succeeded
+
+
+def _outcome(ok: bool) -> str:
+    return "COMPLETE" if ok else "ENDED WITH FAILURES"
 
 
 def run_all(cfg: NvidiaPipelineConfig, tracker: BenchmarkTracker) -> bool:
@@ -138,9 +164,8 @@ def run_all(cfg: NvidiaPipelineConfig, tracker: BenchmarkTracker) -> bool:
     t = time.time()
     bronze = run_bronze(cfg, tracker)
     print(f"Bronze completed in {time.time()-t:.2f}s")
-    _print_results("BRONZE", bronze)
-
-    if any(v < 0 for v in bronze.values()):
+    ok = _print_results("BRONZE", bronze)
+    if not ok:
         print("[WARN] Some bronze tables failed — continuing anyway")
 
     # Silver
@@ -149,7 +174,7 @@ def run_all(cfg: NvidiaPipelineConfig, tracker: BenchmarkTracker) -> bool:
     t = time.time()
     silver = run_silver(cfg, tracker)
     print(f"Silver completed in {time.time()-t:.2f}s")
-    _print_results("SILVER", silver)
+    ok = _print_results("SILVER", silver) and ok
 
     # Gold
     print("\n[PHASE 3/3] Gold Layer Construction")
@@ -157,13 +182,13 @@ def run_all(cfg: NvidiaPipelineConfig, tracker: BenchmarkTracker) -> bool:
     t = time.time()
     gold = run_gold(cfg, tracker)
     print(f"Gold completed in {time.time()-t:.2f}s")
-    _print_results("GOLD", gold)
+    ok = _print_results("GOLD", gold) and ok
 
     total = time.time() - total_start
     print(f"\n{'=' * 70}")
-    print(f"PIPELINE COMPLETE in {total:.2f}s  (lidar_mode={cfg.nvidia.lidar_mode})")
+    print(f"PIPELINE {_outcome(ok)} in {total:.2f}s  (lidar_mode={cfg.nvidia.lidar_mode})")
     print(f"{'=' * 70}")
-    return True
+    return ok
 
 
 def run_zerocopy_fuse(cfg: NvidiaPipelineConfig, tracker: BenchmarkTracker,
@@ -183,7 +208,7 @@ def run_zerocopy_fuse(cfg: NvidiaPipelineConfig, tracker: BenchmarkTracker,
     t = time.time()
     bronze = run_register_fuse(cfg, tracker, fuse_root=fuse_root)
     print(f"Bronze registration completed in {time.time()-t:.2f}s")
-    _print_results("BRONZE (FUSE)", bronze)
+    ok = _print_results("BRONZE (FUSE)", bronze)
 
     # Silver
     print("\n[PHASE 2/3] Silver Layer Transformation")
@@ -191,7 +216,7 @@ def run_zerocopy_fuse(cfg: NvidiaPipelineConfig, tracker: BenchmarkTracker,
     t = time.time()
     silver = run_silver(cfg, tracker)
     print(f"Silver completed in {time.time()-t:.2f}s")
-    _print_results("SILVER", silver)
+    ok = _print_results("SILVER", silver) and ok
 
     # Gold
     print("\n[PHASE 3/3] Gold Layer Construction")
@@ -199,13 +224,13 @@ def run_zerocopy_fuse(cfg: NvidiaPipelineConfig, tracker: BenchmarkTracker,
     t = time.time()
     gold = run_gold(cfg, tracker)
     print(f"Gold completed in {time.time()-t:.2f}s")
-    _print_results("GOLD", gold)
+    ok = _print_results("GOLD", gold) and ok
 
     total = time.time() - total_start
     print(f"\n{'=' * 70}")
-    print(f"ZERO-COPY PIPELINE COMPLETE in {total:.2f}s")
+    print(f"ZERO-COPY PIPELINE {_outcome(ok)} in {total:.2f}s")
     print(f"{'=' * 70}")
-    return True
+    return ok
 
 
 def run_zerocopy_s3(cfg: NvidiaPipelineConfig, tracker: BenchmarkTracker,
@@ -222,8 +247,9 @@ def run_zerocopy_s3(cfg: NvidiaPipelineConfig, tracker: BenchmarkTracker,
     print("\n[PHASE 1/4] Byte-stream Upload to MinIO")
     print("-" * 50)
     t = time.time()
-    run_upload_s3(cfg, args)
+    uploaded = run_upload_s3(cfg, args)
     print(f"Upload completed in {time.time()-t:.2f}s")
+    ok = _print_results("UPLOAD", uploaded)
 
     # Bronze (register from S3)
     print("\n[PHASE 2/4] Bronze Registration (S3)")
@@ -231,7 +257,7 @@ def run_zerocopy_s3(cfg: NvidiaPipelineConfig, tracker: BenchmarkTracker,
     t = time.time()
     bronze = run_register_s3(cfg, tracker, s3_prefix=getattr(args, "s3_prefix", "nvidia_bronze"))
     print(f"Bronze registration completed in {time.time()-t:.2f}s")
-    _print_results("BRONZE (S3)", bronze)
+    ok = _print_results("BRONZE (S3)", bronze) and ok
 
     # Silver
     print("\n[PHASE 3/4] Silver Layer Transformation")
@@ -239,7 +265,7 @@ def run_zerocopy_s3(cfg: NvidiaPipelineConfig, tracker: BenchmarkTracker,
     t = time.time()
     silver = run_silver(cfg, tracker)
     print(f"Silver completed in {time.time()-t:.2f}s")
-    _print_results("SILVER", silver)
+    ok = _print_results("SILVER", silver) and ok
 
     # Gold
     print("\n[PHASE 4/4] Gold Layer Construction")
@@ -247,20 +273,21 @@ def run_zerocopy_s3(cfg: NvidiaPipelineConfig, tracker: BenchmarkTracker,
     t = time.time()
     gold = run_gold(cfg, tracker)
     print(f"Gold completed in {time.time()-t:.2f}s")
-    _print_results("GOLD", gold)
+    ok = _print_results("GOLD", gold) and ok
 
     total = time.time() - total_start
     print(f"\n{'=' * 70}")
-    print(f"STREAMING PIPELINE COMPLETE in {total:.2f}s")
+    print(f"STREAMING PIPELINE {_outcome(ok)} in {total:.2f}s")
     print(f"{'=' * 70}")
-    return True
+    return ok
 
 
-def run_benchmark(args):
+def run_benchmark(args) -> bool:
     """
     Run the full pipeline twice — once with Draco blobs, once decoded —
     and save comparative benchmarks.
     """
+    ok = True
     for mode in ["blob", "decoded"]:
         print(f"\n{'#' * 70}")
         print(f"#  BENCHMARK RUN: lidar_mode = {mode}")
@@ -273,9 +300,10 @@ def run_benchmark(args):
         cfg.nvidia.namespace_gold = f"nvidia_gold_{mode}"
 
         tracker = BenchmarkTracker(f"nvidia-{mode}")
-        run_all(cfg, tracker)
+        ok = run_all(cfg, tracker) and ok
         tracker.print_summary()
         tracker.flush()
+    return ok
 
 
 # ---------------------------------------------------------------------------
@@ -320,7 +348,8 @@ def main():
     args = parser.parse_args()
 
     if args.phase == "benchmark":
-        run_benchmark(args)
+        if not run_benchmark(args):
+            sys.exit(FAILED)
         return
 
     cfg = _config_from_args(args)
@@ -344,7 +373,9 @@ def main():
         tracker.flush()
 
     if isinstance(result, dict):
-        _print_results(args.phase.upper(), result)
+        result = _print_results(args.phase.upper(), result)
+    if not result:
+        sys.exit(FAILED)
 
 
 if __name__ == "__main__":

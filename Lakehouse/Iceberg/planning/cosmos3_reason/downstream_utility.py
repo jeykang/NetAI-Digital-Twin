@@ -46,7 +46,9 @@ import cosmos3_scorer as cs
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 SCORES = os.path.join(_HERE, ".cohort_scores.json")
-OUTCOME = os.path.join(_HERE, ".cohort_outcome.json")
+# .cohort_outcome.json, without the _bgr, holds the outcomes behind the table in RESULTS.md.
+# The detector got those frames with red and blue swapped, so they are not continued here.
+OUTCOME = os.path.join(_HERE, ".cohort_outcome_bgr.json")
 CONSUMER_W = os.path.join(_HERE, "..", "..", "yolov8n.pt")
 FRACS = [0.15, 0.45, 0.85]          # deliberately NOT the axis's 0.3/0.5/0.7
 AD = [0, 1, 2, 3, 5, 7, 9, 11]      # person,bicycle,car,motorcycle,bus,truck,light,sign
@@ -65,6 +67,8 @@ def agents_present():
 
 
 def grab(path):
+    """The frames at FRACS in OpenCV's channel order (B, G, R), which ultralytics expects
+    of numpy images."""
     cap = cv2.VideoCapture(path)
     n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     out = []
@@ -72,7 +76,7 @@ def grab(path):
         cap.set(cv2.CAP_PROP_POS_FRAMES, int(n * f))
         ok, fr = cap.read()
         if ok:
-            out.append(cv2.cvtColor(fr, cv2.COLOR_BGR2RGB))
+            out.append(fr)
     cap.release()
     return out
 

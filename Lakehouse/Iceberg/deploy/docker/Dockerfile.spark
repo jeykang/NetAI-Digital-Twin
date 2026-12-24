@@ -5,7 +5,9 @@
 FROM tabulario/spark-iceberg:3.5.5_1.8.1
 
 WORKDIR /opt/spark
-ENV PYTHONPATH=/opt/spark
+# Added to the base image's value (/opt/spark/python:/opt/spark/python/lib/py4j-0.10.9.7-src.zip),
+# without which plain `python` cannot import pyspark.
+ENV PYTHONPATH=/opt/spark:$PYTHONPATH
 
 # Ingestion + scoring code (config is env-driven; no secrets baked in).
 COPY nvidia_ingestion/ /opt/spark/nvidia_ingestion/

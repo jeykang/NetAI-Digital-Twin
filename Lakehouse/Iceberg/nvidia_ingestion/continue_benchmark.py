@@ -18,10 +18,10 @@ Remaining:
 """
 
 import gc
-import glob as globmod
 import json
 import os
 import resource
+import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -29,7 +29,15 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 os.environ.setdefault("PYSPARK_SUBMIT_ARGS", "--driver-memory 32g pyspark-shell")
 
-FUSE_ROOT = "/tmp/nvidia-fuse"
+# Started as a file (python nvidia_ingestion/continue_benchmark.py), only this folder is on
+# the import path, not the one above it, which holds the package.
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO not in sys.path:
+    sys.path.append(_REPO)
+from nvidia_ingestion.benchmark import end
+from nvidia_ingestion.config import DEFAULT_FUSE_ROOT as FUSE_ROOT
+
+OUTPUT_PATH = "/tmp/nvidia_continuation_benchmark.json"
 
 
 class MemorySampler:
@@ -109,12 +117,11 @@ def _time_query(spark, fn: Callable, warmup: int = 1, runs: int = 5,
 
 
 def main():
-    from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
-    from .register_bronze import BronzeRegistrar
-    from .benchmark import BenchmarkTracker
+    from nvidia_ingestion.config import NvidiaPipelineConfig, build_spark_session, create_namespaces
+    from nvidia_ingestion.register_bronze import BronzeRegistrar, require_mounts
+    from nvidia_ingestion.benchmark import BenchmarkTracker, print_switch_to_views
 
-    output_path = "/tmp/nvidia_continuation_benchmark.json"
-
+    require_mounts(FUSE_ROOT, ("radar/*/*", "camera/*/*"))
     cfg = NvidiaPipelineConfig()
     cfg.nvidia.silver_mode = "view"
     cfg.nvidia.gold_mode = "materialized"
@@ -159,7 +166,7 @@ def main():
                     bronze_results[table_name] = rows
                 except Exception as e:
                     print(f"  [ERROR] {table_name}: {e}")
-                    bronze_results[table_name] = 0
+                    bronze_results[table_name] = -1
 
     radar_wall = time.time() - radar_t0
     results.append(PhaseResult(
@@ -205,7 +212,7 @@ def main():
                     cam_results[label] = rows
                 except Exception as e:
                     print(f"  [ERROR] {label}: {e}")
-                    cam_results[label] = 0
+                    cam_results[label] = -1
 
     camera_wall = time.time() - camera_t0
     results.append(PhaseResult(
@@ -234,7 +241,7 @@ def main():
     print("-" * 50)
     silver_t0 = time.time()
 
-    from .transform_silver import NvidiaSilverTransformer
+    from nvidia_ingestion.transform_silver import NvidiaSilverTransformer
     cfg.nvidia.silver_mode = "view"
     view_transformer = NvidiaSilverTransformer(spark, cfg)
     silver_results = view_transformer.transform_all()
@@ -256,7 +263,7 @@ def main():
     print("-" * 50)
     gold_t0 = time.time()
 
-    from .build_gold import NvidiaGoldBuilder
+    from nvidia_ingestion.build_gold import NvidiaGoldBuilder
     cfg.nvidia.gold_mode = "materialized"
     gold_tracker = BenchmarkTracker("continuation-gold")
     builder = NvidiaGoldBuilder(spark, cfg, tracker=gold_tracker)
@@ -298,10 +305,7 @@ def main():
         print(f"  Overhead: ~{overhead_pct:.1f}%")
 
         if overhead_pct > 20:
-            print(f"\n  [PIVOT] Overhead > 20% — rebuilding Gold as VIEWS")
-            cfg.nvidia.gold_mode = "view"
-            builder_v = NvidiaGoldBuilder(spark, cfg)
-            builder_v.build_all()
+            print_switch_to_views(f"{CAT}.{NS_G}", gold_results)
     except Exception as e:
         print(f"  Overhead check failed: {e}")
 
@@ -325,11 +329,10 @@ def main():
     print("-" * 50)
 
     ego_fuse = os.path.join(FUSE_ROOT, "labels", "egomotion")
+    chunk_dirs = []
     if os.path.isdir(ego_fuse):
-        chunk_dirs = sorted(
-            d for d in globmod.glob(os.path.join(ego_fuse, "*.zip"))
-            if os.path.isdir(d)
-        )[:10]
+        # as registered: mounted archives, and the folders of chunks that are extracted
+        chunk_dirs = BronzeRegistrar(spark, cfg)._find_fuse_dirs("labels/egomotion", FUSE_ROOT)[:10]
         if chunk_dirs:
             def raw_ego():
                 return spark.read.parquet(*[f"file://{d}" for d in chunk_dirs])
@@ -346,6 +349,8 @@ def main():
             except Exception as e:
                 sampler.stop()
                 print(f"  Raw NFS: FAILED ({e})")
+    if not chunk_dirs:
+        print(f"  Raw NFS: not measured, no mounted archives under {ego_fuse}")
 
     for tier_name, tier_ns in [("Bronze", NS_B), ("Silver", NS_S)]:
         try:
@@ -562,9 +567,10 @@ def main():
     print(f"  Peak RSS: {overall_sampler.peak_mb():.0f} MB")
     print(f"{'='*70}")
 
-    with open(output_path, "w") as f:
+    with open(OUTPUT_PATH, "w") as f:
         json.dump(report, f, indent=2, default=str)
-    print(f"\nFull report saved to {output_path}")
+    print(f"\nFull report saved to {OUTPUT_PATH}")
+    end(bronze_results, silver_results, gold_results)
 
 
 if __name__ == "__main__":

@@ -13,6 +13,9 @@
 # Submit (from the login node, sbatch only):
 #   sbatch --export=ALL,MODEL=r1,LIMIT=60 eval.sbatch
 #   sbatch --export=ALL,MODEL=alpamayo2,LIMIT=60 --gres=gpu:4 eval.sbatch
+#   sbatch --export=ALL,MODEL=r1,CLIPS_FILE=$CLUSTER_HOME/clips.txt eval.sbatch
+# LIMIT takes the first clips of the slice; CLIPS_FILE (clip ids, one per line) takes
+# those it names and leaves LIMIT aside. The container sees only $CLUSTER_HOME.
 #
 # Sizing on A100-SXM4-40GB (confirmed on pod09):
 #   alpamayo_1_5 / alpamayo_r1   ~21-22 GB weights -> 1 GPU
@@ -56,10 +59,17 @@ echo 'autodr_test:x:1065:' > $GR
 SING_USER_BIND="-B $PW:/etc/passwd -B $GR:/etc/group"
 MODEL=${MODEL:-r1}
 LIMIT=${LIMIT:-60}
+CLIPS_FILE=${CLIPS_FILE:-}
+if [ -n "$CLIPS_FILE" ]; then
+  [ -f "$CLIPS_FILE" ] || { echo "no such CLIPS_FILE: $CLIPS_FILE"; exit 2; }
+  CLIPS=(--clips-file "$(realpath "$CLIPS_FILE")")
+else
+  CLIPS=(--limit "$LIMIT")
+fi
 # TAG keeps runs at different horizons from clobbering each other's parquet
 TAG=${TAG:-}
 
-echo "[job] node=$(hostname) model=$MODEL limit=$LIMIT"
+echo "[job] node=$(hostname) model=$MODEL clips: ${CLIPS[*]}"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
 
 case "$MODEL" in
@@ -83,6 +93,12 @@ esac
 [ -s $E/.hf_token ] || { echo "missing $E/.hf_token"; exit 3; }
 HFTOK=$(cat $E/.hf_token)
 
+# The adapter does not start without the list of clips that were withdrawn from the
+# dataset. It looks for it beside $E/evaluation; the bind of $H below covers both.
+for f in withdrawn.py withdrawn_clips.csv; do
+  [ -s $E/nvidia_ingestion/$f ] || { echo "missing $E/nvidia_ingestion/$f (README.md, step 4)"; exit 3; }
+done
+
 singularity exec --nv $SING_USER_BIND -B $H:$H $E/alpamayo_eval.sif bash -c "
   export HF_HOME=$E/hf_cache
   export HF_TOKEN=$HFTOK
@@ -99,7 +115,7 @@ singularity exec --nv $SING_USER_BIND -B $H:$H $E/alpamayo_eval.sif bash -c "
   export PYTHONPATH=\$PYTHONPATH:$E/vavam/repo:$E/vavam/venv/lib/python3.12/site-packages
   python -c 'import importlib; m={\"r1\":\"alpamayo_r1\",\"v15\":\"alpamayo1_5\",\"alpamayo2\":\"alpamayo2_super\",\"vavam\":\"vam.action_expert\"}.get(\"'$MODEL'\"); m and importlib.import_module(m); print(m or \"builtin policy\", \"import OK\")' || exit 4
   cd $E/evaluation && python run_eval.py --policy $POLICY \
-      ${CLIPS_FILE:+--clips-file $CLIPS_FILE} ${CLIPS_FILE:---limit $LIMIT} --workers 1 --require-sensors \
+      $(printf '%q ' "${CLIPS[@]}") --workers 1 --require-sensors \
       --out $E/results_${MODEL}${TAG}.parquet
 "
 echo ">>> EVAL DONE ($MODEL)"

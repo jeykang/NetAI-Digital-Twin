@@ -13,6 +13,7 @@ from __future__ import annotations
 from bisect import bisect_right
 import glob
 import io
+import json
 import math
 import os
 import sys
@@ -29,6 +30,12 @@ _LOCAL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
 NVIDIA_ROOT = os.environ.get("AV_ROOT", _C if os.path.isdir(_C) else _LOCAL)
 
 
+# For a clip without a row in calibration/vehicle_dimensions: length and width of the
+# dataset's usual car, and how far the middle of its box lies ahead of the rear axle. The
+# last one is an estimate, half the wheelbase of a car of that size.
+DEFAULT_VEHICLE = (4.87, 2.12, 1.4)
+
+
 def _yaw_from_quat(qx: float, qy: float, qz: float, qw: float) -> float:
     """Yaw about +z from a unit quaternion."""
     return math.atan2(2.0 * (qw * qz + qx * qy),
@@ -40,7 +47,9 @@ class NvidiaAdapter:
 
     Source layout:
       labels/egomotion/<chunk>/<clip>.egomotion.parquet
-        timestamp(us), x,y,z, qx,qy,qz,qw, vx,vy,vz, ... — already a world/odometry pose.
+        timestamp(us), x,y,z, qx,qy,qz,qw, vx,vy,vz, ax,ay,az — the pose of the rear axle in
+        a world/odometry frame. Velocity and acceleration are in that same world frame, not
+        in the vehicle's (d(x,y)/dt equals vx,vy whichever way the car is heading).
       labels/obstacle.offline/obstacle.offline.chunk_XXXX.zip -> <clip>.obstacle.offline.parquet
         center_*, size_*, orientation_*, label_class, and crucially
         reference_frame='rig' + reference_frame_timestamp_us.
@@ -55,36 +64,35 @@ class NvidiaAdapter:
     def __init__(self, root: str = NVIDIA_ROOT):
         self.root = root
         self._chunk_of: Dict[str, str] = {}
-        self._dims: Dict[str, tuple] = {}
-        self._blocked: Optional[FrozenSet[str]] = None
+        self._dims: Dict[str, dict] = {}
+        self._blocked = self._read_blocked()
 
     def blocked(self) -> FrozenSet[str]:
         """Clips that must not be read although their files are on disk: removed by the
-        publisher, or left behind without an index entry (nvidia_ingestion/withdrawn.py).
-
-        Read once per adapter. When this directory was shipped without the rest of the
-        repository the list is not there; the slice then comes from the current
-        release and nothing needs filtering, which is said once.
-        """
-        if self._blocked is None:
-            repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            if repo not in sys.path:
-                sys.path.append(repo)
-            try:
-                from nvidia_ingestion.withdrawn import withdrawn_clip_ids
-            except ImportError:
-                print("[adapter] nvidia_ingestion.withdrawn is not importable here: "
-                      "clips removed upstream are not filtered", file=sys.stderr)
-                self._blocked = frozenset()
-            else:
-                self._blocked = frozenset(withdrawn_clip_ids(self.root))
+        publisher, or left behind without an index entry (nvidia_ingestion/withdrawn.py)."""
         return self._blocked
+
+    def _read_blocked(self) -> FrozenSet[str]:
+        """Read when the adapter is made, so that a run that cannot tell which clips are
+        withdrawn stops there. Without the list it would score them, and `--limit 60` would
+        name other clips than it does on a machine that has the list."""
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if repo not in sys.path:
+            sys.path.append(repo)
+        try:
+            from nvidia_ingestion.withdrawn import withdrawn_clip_ids
+        except ImportError as error:
+            raise RuntimeError(
+                f"the list of withdrawn clips is missing: {repo}/nvidia_ingestion/withdrawn.py "
+                f"and withdrawn_clips.csv next to it ({error}). Mount or copy Lakehouse/Iceberg "
+                "as a whole, or at least those two files beside evaluation/") from error
+        return frozenset(withdrawn_clip_ids(self.root))
 
     # ── discovery ────────────────────────────────────────────────────────────
     _CLIP_CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".clip_list.json")
 
     def list_clips(self) -> Sequence[str]:
-        """All clip ids, cached to disk.
+        """All clip ids, cached to disk per dataset root.
 
         The underlying glob walks ~33k files over NFS; through a Docker bind-mount
         that took minutes and looked like a hang. Cache it — delete
@@ -93,22 +101,30 @@ class NvidiaAdapter:
         The cache holds what is on disk. Clips that are not part of the published
         dataset any more (`blocked`) are left out of what is returned.
         """
-        import json
-        ids = None
-        if os.path.exists(self._CLIP_CACHE):
-            try:
-                ids = json.load(open(self._CLIP_CACHE))
-            except Exception:
-                pass
-        if ids is None:
+        root = os.path.realpath(self.root)
+        try:
+            with open(self._CLIP_CACHE) as fh:
+                cached = json.load(fh)
+        except (OSError, ValueError):
+            cached = None
+        if not isinstance(cached, dict):
+            cached = {}         # none yet, or a bare list that does not say which root it is of
+        ids = cached.get(root)
+        if not ids:             # an empty list may be from a time when nothing was mounted
+            print(f"[adapter] listing the clips under {self.root}; over NFS this can take "
+                  "minutes, the next run reads the list from a file", file=sys.stderr, flush=True)
             ids = sorted(os.path.basename(p).split(".")[0]
                          for p in glob.glob(f"{self.root}/labels/egomotion/*/*.egomotion.parquet"))
+            cached[root] = ids
+            part = f"{self._CLIP_CACHE}.{os.getpid()}.tmp"
             try:
-                json.dump(ids, open(self._CLIP_CACHE, "w"))
-            except Exception:
-                pass
-        blocked = self.blocked()
-        return [c for c in ids if c not in blocked] if blocked else ids
+                with open(part, "w") as fh:
+                    json.dump(cached, fh)
+                os.replace(part, self._CLIP_CACHE)
+            except OSError:     # a read-only or full disk only costs the cache
+                if os.path.exists(part):
+                    os.remove(part)
+        return [c for c in ids if c not in self._blocked]
 
     def _chunk(self, clip_id: str) -> Optional[str]:
         """Chunk id for a clip, taken from its egomotion path."""
@@ -129,31 +145,37 @@ class NvidiaAdapter:
         out = []
         for i in range(len(d["timestamp"])):
             yaw = _yaw_from_quat(d["qx"][i], d["qy"][i], d["qz"][i], d["qw"][i])
-            # vx/vy are body-frame; rotate into world so every consumer sees one frame.
+            # Both are recorded in the world frame. EgoState keeps the velocity there and
+            # wants the acceleration as the vehicle feels it: x forward, y left.
             c, s = math.cos(yaw), math.sin(yaw)
+            ax, ay = d["ax"][i], d["ay"][i]
             out.append(EgoState(int(d["timestamp"][i]), float(d["x"][i]), float(d["y"][i]),
-                                yaw,
-                                c * d["vx"][i] - s * d["vy"][i],
-                                s * d["vx"][i] + c * d["vy"][i],
+                                yaw, float(d["vx"][i]), float(d["vy"][i]),
                                 float(d["z"][i]), float(d["qx"][i]), float(d["qy"][i]),
                                 float(d["qz"][i]), float(d["qw"][i]),
-                                float(d["ax"][i]), float(d["ay"][i])))
+                                c * ax + s * ay, -s * ax + c * ay))
         out.sort(key=lambda e: e.t_us)
         return out
 
     def _footprint(self, clip_id: str) -> tuple:
+        """(length, width, how far the middle is ahead of the rear axle) of the clip's vehicle."""
         ch = self._chunk(clip_id)
         if ch is None:
-            return (4.87, 2.12)
+            return DEFAULT_VEHICLE
         if ch not in self._dims:
             p = f"{self.root}/calibration/vehicle_dimensions/vehicle_dimensions.chunk_{ch}.parquet"
             table = {}
             if os.path.exists(p):
-                d = pq.read_table(p, columns=["clip_id", "length", "width"]).to_pydict()
-                table = {c: (float(l), float(w))
-                         for c, l, w in zip(d["clip_id"], d["length"], d["width"])}
+                columns = ("length", "width", "rear_axle_to_bbox_center")
+                there = set(pq.read_schema(p).names)
+                d = pq.read_table(p, columns=["clip_id", *(c for c in columns if c in there)]
+                                  ).to_pydict()
+                for i, clip in enumerate(d["clip_id"]):
+                    row = (d[c][i] if c in d else None for c in columns)
+                    table[clip] = tuple(usual if v is None else float(v)
+                                        for v, usual in zip(row, DEFAULT_VEHICLE))
             self._dims[ch] = table
-        return self._dims[ch].get(clip_id, (4.87, 2.12))
+        return self._dims[ch].get(clip_id, DEFAULT_VEHICLE)
 
     # ── agents ───────────────────────────────────────────────────────────────
     def _agents(self, clip_id: str, ego: List[EgoState]) -> Dict[str, List[AgentBox]]:
@@ -211,9 +233,9 @@ class NvidiaAdapter:
         if len(ego) < 10:
             return None
         agents = self._agents(clip_id, ego)
-        length, width = self._footprint(clip_id)
+        length, width, center = self._footprint(clip_id)
         return Scenario(clip_id=clip_id, dataset=self.name, ego=ego, agents=agents,
-                        ego_length=length, ego_width=width,
+                        ego_length=length, ego_width=width, ego_center=center,
                         meta={"n_tracks": len(agents)},
                         sensor_factory=self.sensor_reader,
                         sensor_span_fn=lambda cid=clip_id: self.sensor_span(cid))
@@ -275,6 +297,10 @@ class NvidiaSensorReader:
     def lidar(self, t_us: int, sensor: str = "lidar_top_360fov"):
         """Decoded point cloud (N,3) at or before t_us, or None.
 
+        The points are in the frame of the ego pose: x forward and y left of the rear
+        axle, z up from the ground. They are stored in the sensor's own frame, whose
+        origin is on the roof.
+
         Use the end of the sweep when available so that the whole cloud is in
         the observation history. Without a capture timestamp its age is unknown.
         """
@@ -310,9 +336,30 @@ class NvidiaSensorReader:
             if seen + rows > i:
                 col = f.read_row_group(rg, columns=["draco_encoded_pointcloud"]).column(0)
                 blob = col[i - seen].as_py()
-                return np.asarray(DracoPy.decode(blob).points, np.float32)
+                points = np.asarray(DracoPy.decode(blob).points, np.float64).reshape(-1, 3)
+                q, offset = self._mounting(sensor)
+                turn = 2.0 * np.cross(q[:3], points)        # rotation by a unit quaternion
+                points = points + q[3] * turn + np.cross(q[:3], turn) + offset
+                return points.astype(np.float32)
             seen += rows
         return None
+
+    def _mounting(self, sensor: str):
+        """Rotation (unit quaternion x, y, z, w) and position of a sensor on the vehicle."""
+        import numpy as np
+        p = (f"{self.root}/calibration/sensor_extrinsics/"
+             f"sensor_extrinsics.chunk_{self.chunk}.parquet")
+        if not os.path.exists(p):
+            raise RuntimeError(f"no {p}: without it the {sensor} cloud cannot be placed on the "
+                               "vehicle")
+        rows = pq.read_table(p, columns=["clip_id", "sensor_name", "qx", "qy", "qz", "qw",
+                                         "x", "y", "z"]).to_pylist()
+        row = next((r for r in rows if r["clip_id"] == self.clip_id
+                    and r["sensor_name"] == sensor), None)
+        if row is None:
+            raise RuntimeError(f"{p} has no row for {sensor} of clip {self.clip_id}")
+        q = np.array([row["qx"], row["qy"], row["qz"], row["qw"]], np.float64)
+        return q / np.linalg.norm(q), np.array([row["x"], row["y"], row["z"]], np.float64)
 
     def _history_frames(self, camera: str, t_us: Sequence[int]):
         if any(t > self.max_t_us for t in t_us):
@@ -333,8 +380,9 @@ class NvidiaSensorReader:
         return [stamp for stamp, _ in self._history_frames(camera, t_us)]
 
     def frames(self, camera: str, t_us: Sequence[int]):
+        """RGB frames at or before each time. A frame that cannot be decoded is an error: a
+        black image in its place would be scored as what the policy makes of the night."""
         import cv2
-        import numpy as np
 
         samples = self._history_frames(camera, t_us)
         mp4, _ = self._paths(camera)
@@ -346,8 +394,9 @@ class NvidiaSensorReader:
             for _, frame_index in samples:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_index))
                 ok, fr = cap.read()
-                out.append(cv2.cvtColor(fr, cv2.COLOR_BGR2RGB) if ok
-                           else np.zeros((1080, 1920, 3), np.uint8))
+                if not ok:
+                    raise RuntimeError(f"{camera}: frame {frame_index} of {mp4} cannot be decoded")
+                out.append(cv2.cvtColor(fr, cv2.COLOR_BGR2RGB))
         finally:
             cap.release()
         return out

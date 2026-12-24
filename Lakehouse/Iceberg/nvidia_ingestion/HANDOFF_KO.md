@@ -62,7 +62,7 @@ Cosmos 파이프라인은 medallion 파이프라인과 **완전히 격리**되�
 - 온프레미스 실행, NVIDIA GPU + `nvidia-container-toolkit` 필요
 - Endpoint: `http://cosmos:8000/v1/infer`
 - 인증: 환경 변수에 NGC API key 설정
-- **현재 상태**: Docker Compose 설정 존재 (`docker-compose.yml` 199-221행, 주석 처리됨), 그러나 **실제 실행된 적 없음** — 초기 개발에 사용한 DGX Spark에서 NIM 컨테이너 이미지를 지원하지 않았음 (아래 차단 요인 섹션 참조)
+- **현재 상태**: Docker Compose 설정은 존재하나(`docker-compose.yml`의 `cosmos` 서비스, 주석 처리됨) **실제로 실행된 적 없음**. 초기 개발에 사용한 DGX Spark에서 NIM 컨테이너 이미지를 지원하지 않았기 때문임(아래 차단 요인 섹션 참조)
 
 #### Backend 2: API Catalog (build.nvidia.com)
 
@@ -152,7 +152,7 @@ Lakehouse는 이후 **표준 x86_64 서버**로 이전되었습니다:
    # 2. NGC 컨테이너 레지스트리 로그인
    docker login nvcr.io -u '$oauthtoken' -p <NGC_API_KEY>
    
-   # 3. docker-compose.yml에서 cosmos 서비스 주석 해제 (199-221행)
+   # 3. docker-compose.yml에서 cosmos 서비스와 cosmos_cache 볼륨 주석 해제
    # 4. .env에 NGC_API_KEY 설정
    echo "NGC_API_KEY=<your-key>" >> .env
    
@@ -223,7 +223,7 @@ python -m cosmos_augmentation.cosmos_runner generate \
 
 ### 2단계: 비디오-투-비디오 Transfer 활성화
 
-현재 `generate.py`의 `generate_variations()`는 `input_video_b64=None`을 전달하여 항상 `text2world` (텍스트 전용 생성)로 fallback됩니다. 더 높은 품질의 결과를 위해:
+현재 `cosmos_runner.py`는 입력 영상을 전달하지 않습니다. 따라서 `generate` 명령은 텍스트만으로 영상을 생성하는 `text2world`만 실행하고, 다른 모델을 지정하면 오류 메시지를 출력하고 종료합니다. 더 높은 품질의 결과를 얻으려면:
 
 1. 원본 클립의 MP4 파일에서 카메라 프레임 추출
 2. base64로 인코딩
@@ -289,7 +289,7 @@ Gold 티어는 복합 스코어링(시간대, 계절/지역, 센서 커버리지
 
 | 파일 | 관련성 |
 |------|--------|
-| `docker-compose.yml` | Cosmos NIM 서비스 정의 (주석 처리됨, 199-221행) |
+| `docker-compose.yml` | Cosmos NIM 서비스 정의 (주석 처리됨) |
 | `docker-compose.yml` | spark-iceberg 컨테이너가 `cosmos_augmentation/`을 `/opt/spark/cosmos_augmentation`에 마운트 |
 | `nvidia_ingestion/config.py` | `NvidiaConfig` — Gold 네임스페이스 이름, Spark 설정 제공 |
 | `nvidia_ingestion/DATASET.md` | 전체 데이터셋 세부 정보 (센서, 스키마, 커버리지, 규모) |

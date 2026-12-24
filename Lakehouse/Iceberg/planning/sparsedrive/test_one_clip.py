@@ -58,34 +58,39 @@ def placeholder_projection():
     return np.stack(mats).astype(np.float32)
 
 
-def build_ego_status(ego_parquet, idx_frac=0.5):
+def frame_time(mp4, idx_frac=0.5):
+    """When the frame that load_frame returns was taken (us), from the file next to the video."""
     import pyarrow.parquet as pq
-    d = pq.read_table(ego_parquet,
-                      columns=["timestamp", "x", "y", "vx", "vy", "vz",
-                               "ax", "ay", "az", "curvature"]).to_pydict()
-    o = sorted(range(len(d["timestamp"])), key=lambda k: d["timestamp"][k])
-    g = lambda k: [d[k][i] for i in o]
-    ts, xs, ys = g("timestamp"), g("x"), g("y")
-    vx, vy, vz = g("vx"), g("vy"), g("vz")
-    ax, ay, az = g("ax"), g("ay"), g("az")
-    curv = g("curvature")
-    i = int(len(ts) * idx_frac)
-    speed = math.hypot(vx[i], vy[i])
-    yaw_rate = speed * curv[i]                               # wz ~ v * curvature
-    ego_status = np.array([ax[i], ay[i], az[i],              # accel
-                           0.0, 0.0, yaw_rate,               # rotation_rate
-                           vx[i], vy[i], vz[i],              # velocity
-                           0.0], np.float32)                 # steering (unknown)
-    # nav command from future lateral displacement (ego frame, ~3s ahead)
-    tgt = ts[i] + 3_000_000
-    j = i
-    while j < len(ts) - 1 and ts[j] < tgt:
-        j += 1
-    head = math.atan2(ys[min(i + 5, len(ts) - 1)] - ys[i], xs[min(i + 5, len(ts) - 1)] - xs[i])
-    dx, dy = xs[j] - xs[i], ys[j] - ys[i]
-    lateral = -math.sin(head) * dx + math.cos(head) * dy
-    cmd = [1, 0, 0] if lateral > 3 else ([0, 1, 0] if lateral < -3 else [0, 0, 1])
-    return ego_status, np.array(cmd, np.float32), ts[i] / 1e6
+    d = pq.read_table(mp4[:-len("mp4")] + "timestamps.parquet",
+                      columns=["timestamp", "frame_index"]).to_pydict()
+    return sorted(zip(d["frame_index"], d["timestamp"]))[int(len(d["timestamp"]) * idx_frac)][1]
+
+
+def build_ego_status(ego_parquet, t_us):
+    """Ego status and command at t_us, the time of the images. The middle row of the
+    egomotion is no substitute: the file goes on after the end of the video."""
+    import pyarrow.parquet as pq
+    rows = sorted(pq.read_table(ego_parquet, columns=[
+        "timestamp", "x", "y", "qx", "qy", "qz", "qw", "vx", "vy", "vz",
+        "ax", "ay", "az", "curvature"]).to_pylist(), key=lambda r: r["timestamp"])
+    at = lambda t: min(rows, key=lambda r: abs(r["timestamp"] - t))
+    r = at(t_us)
+    # velocity and acceleration are recorded in the world frame, the model wants the vehicle's
+    yaw = math.atan2(2 * (r["qw"] * r["qz"] + r["qx"] * r["qy"]),
+                     1 - 2 * (r["qy"] ** 2 + r["qz"] ** 2))
+    c, s = math.cos(yaw), math.sin(yaw)
+    turn = lambda x, y: (c * x + s * y, -s * x + c * y)      # -> forward, left
+    yaw_rate = math.hypot(r["vx"], r["vy"]) * r["curvature"]  # wz ~ v * curvature
+    ego_status = np.array([*turn(r["ax"], r["ay"]), r["az"],  # accel
+                           0.0, 0.0, yaw_rate,                # rotation_rate
+                           *turn(r["vx"], r["vy"]), r["vz"],  # velocity
+                           0.0], np.float32)                  # steering (unknown)
+    # nav command from where the car is 3 s later, as in SparseDrive's nuscenes_converter.py:
+    # right, left or straight on, a turn from 2 m to the side
+    ahead = at(t_us + 3_000_000)
+    left = turn(ahead["x"] - r["x"], ahead["y"] - r["y"])[1]
+    cmd = [1, 0, 0] if left <= -2 else ([0, 1, 0] if left >= 2 else [0, 0, 1])
+    return ego_status, np.array(cmd, np.float32), r["timestamp"] / 1e6
 
 
 def main():
@@ -104,16 +109,16 @@ def main():
     model.cuda().eval()
 
     root = args.nfs_root
-    imgs = []
+    imgs, videos = [], []
     for _name, sensor, _yaw in CAM_ORDER:
         m = glob.glob(f"{root}/camera/{sensor}/*/{args.clip_id}.{sensor}.mp4")
         if not m:
             print(f"  MISSING {sensor}"); raise SystemExit(2)
-        imgs.append(load_frame(m[0]))
+        videos.append(m[0]); imgs.append(load_frame(m[0]))
     egop = glob.glob(f"{root}/labels/egomotion/*/{args.clip_id}.egomotion.parquet")
     if not egop:
         print("  MISSING egomotion"); raise SystemExit(2)
-    ego_status, cmd, t = build_ego_status(egop[0])
+    ego_status, cmd, t = build_ego_status(egop[0], frame_time(videos[0]))   # the front camera
     print(f"  ego_status={np.round(ego_status,3)} cmd={cmd}", flush=True)
 
     dev = "cuda:0"

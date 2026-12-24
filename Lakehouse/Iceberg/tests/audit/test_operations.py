@@ -1,4 +1,5 @@
 import ast
+import json
 import os
 import runpy
 import subprocess
@@ -220,3 +221,41 @@ def test_pipeline_provides_required_inputs_at_consumer_entry(
         monkeypatch.setattr(edge_case_scorer, "run_gold_scoring", first_consumer)
     with pytest.raises(ReachedConsumer):
         pipeline.run_pipeline({"bronze": True, "silver": True, "gold": True}, config)
+
+
+def test_benchmark_results_of_earlier_runs_are_kept(tmp_path, monkeypatch, capsys):
+    from nvidia_ingestion import benchmark
+
+    path = tmp_path / "results.json"
+
+    def run(name):
+        tracker = benchmark.BenchmarkTracker(name, str(path))
+        tracker.begin("bronze", "lidar")
+        tracker.end(rows_out=1)
+        tracker.flush()
+
+    def stored():
+        return [r["run_name"] for r in json.loads(path.read_text())]
+
+    run("first")
+    run("second")
+    expect(stored() == ["first", "second"], f"{stored()}")
+
+    # a file that was cut off still holds the results before the damage
+    damaged = path.read_text()[:-20]
+    path.write_text(damaged)
+    run("third")
+    aside = list(tmp_path.glob("results.json.unreadable-*"))
+    expect([p.read_text() for p in aside] == [damaged] and str(aside[0]) in capsys.readouterr().out,
+           f"the damaged file is gone: {sorted(p.name for p in tmp_path.iterdir())}")
+    expect(stored() == ["third"], f"{stored()}")
+
+    # the disk fills up while the results are written
+    def full(results, handle, **options):
+        handle.write("[{")
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(benchmark.json, "dump", full)
+    with pytest.raises(OSError):
+        run("fourth")
+    expect(stored() == ["third"], "the stored results are gone")

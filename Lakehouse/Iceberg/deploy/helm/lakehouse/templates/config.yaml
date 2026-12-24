@@ -22,22 +22,13 @@ data:
   NVIDIA_LIDAR_MODE: {{ .Values.config.nvidiaLidarMode | quote }}
   NVIDIA_SILVER_MODE: {{ .Values.config.nvidiaSilverMode | quote }}
   NVIDIA_GOLD_MODE: {{ .Values.config.nvidiaGoldMode | quote }}
-{{- if not .Values.secrets.existingSecret }}
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ .Release.Name }}-secrets
-  labels: {{- include "lakehouse.labels" . | nindent 4 }}
-type: Opaque
-stringData:
-  POLARIS_CREDENTIAL: {{ .Values.secrets.polarisCredential | quote }}
-  AWS_ACCESS_KEY_ID: {{ .Values.secrets.awsAccessKeyId | quote }}
-  AWS_SECRET_ACCESS_KEY: {{ .Values.secrets.awsSecretAccessKey | quote }}
-  POLARIS_PG_USER: {{ .Values.secrets.postgresUser | quote }}
-  POLARIS_PG_PASSWORD: {{ .Values.secrets.postgresPassword | quote }}
-  MINIO_ROOT_USER: {{ .Values.secrets.minioRootUser | quote }}
-  MINIO_ROOT_PASSWORD: {{ .Values.secrets.minioRootPassword | quote }}
-  POLARIS_ROOT_CLIENT_ID: {{ .Values.secrets.polarisRootClientId | quote }}
-  POLARIS_ROOT_CLIENT_SECRET: {{ .Values.secrets.polarisRootClientSecret | quote }}
-{{- end }}
+  {{- /* Left out while empty: some programs take an empty variable for a value. */}}
+  {{- with .Values.config.nvidiaGoldAllowBronze }}
+  NVIDIA_GOLD_ALLOW_BRONZE: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.nvidiaFuseRoot }}
+  NVIDIA_FUSE_ROOT: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.polarisOauth2ServerUri }}
+  POLARIS_OAUTH2_SERVER_URI: {{ . | quote }}
+  {{- end }}

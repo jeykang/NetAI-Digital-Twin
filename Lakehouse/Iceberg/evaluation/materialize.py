@@ -27,9 +27,10 @@ Selection: --clips-file, or --clips-from-parquet with --rank-col/--top-frac like
 run_eval.py. Rollout triage (the dial): --triage <parquet with clip_id, p_fail> (e.g.
 `skip.py predict` output) with --budget <fraction or count> keeps only the clips the
 screen ranks most likely to fail; clips the screen has no score for are always kept
-(nothing is skipped that the screen cannot judge). Every mode writes a manifest.json
-beside its output naming what was served, what was skipped and why, so the serving step
-is auditable.
+(nothing is skipped that the screen cannot judge). Clips that are not part of the
+published dataset any more (nvidia_ingestion/withdrawn.py) are not served, also when the
+selection names them. Every mode writes a manifest.json beside its output naming what was
+served, what was skipped and why, so the serving step is auditable.
 """
 from __future__ import annotations
 
@@ -50,6 +51,9 @@ import pyarrow.parquet as pq
 from selection import select_clips
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.append(os.path.dirname(HERE))
+from nvidia_ingestion.withdrawn import drop_withdrawn  # noqa: E402
+
 ALPASIM = os.path.join(HERE, "alpasim")
 SIM_SCENES = os.path.join(ALPASIM, "repo", "data", "scenes", "sim_scenes.csv")
 USDZ_CACHE = os.path.join(ALPASIM, "repo", "data", "nre-artifacts", "all-usdzs")
@@ -136,7 +140,7 @@ def publish_nurec(out, staged, manifest):
         os.close(lock)
 
 
-def mode_nurec(clips, out_dir, download: bool, triage_record=None):
+def mode_nurec(clips, out_dir, download: bool, left_out=None):
     cat = newest_artifacts()
     out = Path(out_dir).absolute()
     out.mkdir(parents=True, exist_ok=True)
@@ -176,8 +180,7 @@ def mode_nurec(clips, out_dir, download: bool, triage_record=None):
             "served": served, "not_cached_pass_--download": not_cached,
             "no_nurec_artifact_reconstruct_these": missing_artifact,
         }
-        if triage_record is not None:
-            manifest["triage"] = triage_record
+        manifest.update(left_out or {})
         publish_nurec(out, staged, manifest)
     print(f"[nurec] served {len(served)} scenes -> {out}; "
           f"{len(not_cached)} cached-miss (use --download); "
@@ -216,8 +219,10 @@ def mode_ncore(clips, out_dir, root):
                              "--output-dir", conv, "pai-v4", "--clip-id", c],
                             cwd=NCORE_REPO, env={**os.environ, "PYTHONPATH": NCORE_REPO},
                             capture_output=True, text=True)
-        if cv.returncode == 0:
-            served.append({"clip_id": c, "ncore": os.path.join(conv, f"pai_{c}")})
+        store = os.path.join(conv, f"pai_{c}")
+        # The converter returns 0 also when it does not find the clip. This file is its last one.
+        if cv.returncode == 0 and os.path.exists(os.path.join(store, f"pai_{c}.json")):
+            served.append({"clip_id": c, "ncore": store})
         else:
             failed.append({"clip_id": c, "step": "convert", "rc": cv.returncode, "log": (cv.stdout + cv.stderr)[-600:]})
     manifest = {"mode": "ncore", "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "out_dir": os.path.abspath(out_dir),
@@ -290,22 +295,31 @@ def main():
     ap.add_argument("--budget", type=float, help="with --triage: fraction (<=1) or count of scored clips to keep")
     ap.add_argument("--root", default=os.environ.get("AV_ROOT", "/mnt/netai-e2e/nvidia-physicalai-av-subset"))
     a = ap.parse_args()
+    # The NCore converter runs in a directory of its own, and a staged clip links to the dataset:
+    # a path relative to the directory of the caller would lead them somewhere else.
+    a.out, a.root = os.path.abspath(a.out), os.path.abspath(a.root)
     if not (a.clips_file or a.clips_from_parquet):
         sys.exit("give --clips-file or --clips-from-parquet")
-    clips = select_clips(a)
+    selected = select_clips(a)
+    clips = drop_withdrawn(selected, a.root, "materialize")
     print(f"[materialize] {len(clips)} clips selected, mode={a.mode}")
-    tri = None
+    left_out = {}               # for the manifest: which clips of the selection are not served, and why
+    if len(clips) < len(selected):
+        left_out["withdrawn"] = sorted(set(selected) - set(clips))
     if a.triage:
         if a.budget is None:
             sys.exit("--triage needs --budget")
-        clips, tri = triage(clips, a.triage, a.budget)
+        clips, left_out["triage"] = triage(clips, a.triage, a.budget)
     m = {"openloop": lambda: mode_openloop(clips, a.out),
-     "nurec": lambda: mode_nurec(clips, a.out, a.download, tri),
+     "nurec": lambda: mode_nurec(clips, a.out, a.download, left_out),
      "ncore": lambda: mode_ncore(clips, a.out, a.root),
      "hugsim": lambda: mode_hugsim(clips, a.out, a.build)}[a.mode]()
-    if tri and a.mode != "nurec":
-        m["triage"] = tri
+    if left_out and a.mode != "nurec":
+        m.update(left_out)
         json.dump(m, open(os.path.join(a.out, "manifest.json"), "w"), indent=1)
+    if a.mode == "ncore" and clips and not m["served"]:
+        sys.exit(f"[ncore] none of the {len(clips)} clips was converted; the first one failed at the "
+                 f"step '{m['failed'][0]['step']}', and {a.out}/manifest.json has the log of each")
 
 
 if __name__ == "__main__":

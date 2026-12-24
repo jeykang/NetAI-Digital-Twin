@@ -64,9 +64,10 @@ from pyspark.sql.types import (
     StructType,
 )
 
+from .catalog_errors import is_absent
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
 from .daylight import clip_darkness, season_of
-from .trino_views import ViewWriter, error_line
+from .trino_views import CatalogViews, ViewWriter, error_line
 
 log = logging.getLogger("nvidia.gold_scorer")
 
@@ -589,12 +590,13 @@ class GoldViewError(RuntimeError):
 
 
 # The text of every Gold view this builder has written, whichever axis and release
-# built it: a mirror `s` of one source object, cut down to the clips that clip_scores
-# holds above a literal lower bound. Groups: the source, the scores table, the bound.
+# built it: a mirror `s` of one source object (s.* once, the columns by name now), cut
+# down to the clips that clip_scores holds above a literal lower bound. Groups: the
+# source, the scores table, the bound.
 _GOLD_MIRROR = re.compile(
-    r"SELECT\s+s\.\*\s+FROM\s+(\S+)\s+s\s+WHERE\s+s\.clip_id\s+IN\s*\(\s*"
+    r"SELECT\s+s\.(?:\*|`.+?`)\s+FROM\s+(\S+)\s+s\s+WHERE\s+s\.clip_id\s+IN\s*\(\s*"
     r"SELECT\s+clip_id\s+FROM\s+(\S+)\s+WHERE\s+(\S+\s*>=\s*[-+.\w]+)",
-    re.IGNORECASE,
+    re.IGNORECASE | re.DOTALL,
 )
 
 
@@ -645,22 +647,36 @@ def _read_score_column(spark, paths: List[str], column: str, what: str,
     """{clip_id: value} of `column` over per-clip score files, NULLs left out.
 
     No files means the signal was never produced: the result is empty and the
-    axis is skipped. A file that exists but cannot be read, or lacks `column`,
+    axis is skipped. A file without rows says no more than that, so it is named in
+    the log and skipped. A file that exists but cannot be read, or lacks `column`,
     raises ScoreInputError, because scoring on without it would silently build
     Gold from a different clip population. With `optional_column`, a file
     without the column is skipped instead (shards from an older runner).
     Files are read one at a time so shards with different schemas can coexist.
+    Where several files score the same clip, the last one by name counts, and the
+    log says how many values of each file are used.
     """
     out: Dict[str, float] = {}
+    used: Dict[str, str] = {}        # clip_id -> the file its value comes from
+    held: Dict[str, set] = {}        # file -> the clips it has a value for
+    swapped = set()                  # clips whose detector saw red and blue swapped
     for path in paths:
+        name = os.path.basename(path)
         try:
             df = spark.read.parquet(path)
+            if not df.columns or df.isEmpty():
+                print(f"  [WARN] {what}: {path} has no rows and counts as absent")
+                continue
             if column not in df.columns:
                 if optional_column:
                     print(f"  [WARN] {what}: {path} has no `{column}` column; skipped")
                     continue
                 raise ScoreInputError(f"{what}: {path} has no `{column}` column")
-            rows = df.select("clip_id", column).collect()
+            # The camera programs store bgr_input = true with a score whose pictures had
+            # their colours in the order the detector expects. Older files lack the column.
+            from_camera = column == "low_conf" or "yolo_model" in df.columns
+            bgr = F.col("bgr_input") if "bgr_input" in df.columns else F.lit(None)
+            rows = df.select("clip_id", column, bgr.alias("bgr_input")).collect()
         except ScoreInputError:
             raise
         except Exception as e:
@@ -669,8 +685,27 @@ def _read_score_column(spark, paths: List[str], column: str, what: str,
                 f"Repair or remove the file and score again."
             ) from e
         for r in rows:
-            if r["clip_id"] is not None and r[column] is not None:
-                out[r["clip_id"]] = float(r[column])
+            clip_id = r["clip_id"]
+            if clip_id is None or r[column] is None:
+                continue
+            out[clip_id] = float(r[column])
+            used[clip_id] = name
+            held.setdefault(name, set()).add(clip_id)
+            if from_camera and not r["bgr_input"]:
+                swapped.add(clip_id)
+            else:
+                swapped.discard(clip_id)
+    if sum(len(clips) for clips in held.values()) > len(out):
+        print(f"  [INFO] {what}: several files score the same clips, and the last file by name counts")
+        for name, clips in held.items():
+            n = sum(used[c] == name for c in clips)
+            print(f"         {name}: {n:,} of {len(clips):,} values used" + ("" if n else " (ignored)"))
+    if swapped:
+        redo = ("planning/camera_perception_runner.py and then planning/write_camera_gated.py"
+                if column == "low_conf" else "nvidia_ingestion/camera_perception_scorer.py")
+        print(f"  [WARN] {what}: {len(swapped):,} of {len(out):,} were made with red and blue swapped in "
+              f"the detector's input. They are used all the same; to replace them run {redo}, "
+              "and Gold scoring again")
     return out
 
 
@@ -755,16 +790,6 @@ def _load_sky_values(spark, source_path: str) -> Dict[str, float]:
     return _read_score_column(
         spark, _shard_paths(os.path.join(source_path, ".sky")),
         "sky_value", "sky brightness")
-
-
-def _is_not_found(exc: Exception) -> bool:
-    """True when an AnalysisException says the table, view or namespace is absent."""
-    get = getattr(exc, "getErrorClass", None)
-    error_class = (get() if callable(get) else None) or ""
-    return error_class in ("TABLE_OR_VIEW_NOT_FOUND", "SCHEMA_NOT_FOUND") or any(
-        marker in str(exc) for marker in
-        ("TABLE_OR_VIEW_NOT_FOUND", "SCHEMA_NOT_FOUND", "NoSuchNamespace",
-         "NoSuchTable", "NoSuchView"))
 
 
 _UUID_IN_PATH = r"/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\."
@@ -859,20 +884,21 @@ class EdgeCaseScorer:
 
         Bronze is read instead only when the Silver object does not exist AND
         NVIDIA_GOLD_ALLOW_BRONZE is set. Any other failure (a catalog timeout,
-        a permission error) is raised: falling back to Bronze on it would score
-        clips that Silver had excluded.
+        a permission error, a Silver view that misses a table it reads) is raised:
+        falling back to Bronze on it would score clips that Silver had excluded. So is
+        a Silver view that shows values under the wrong names.
         """
         try:
-            return self.spark.table(self._silver(name))
+            return self.spark.table(CatalogViews(self.spark).rightly_named(self._silver(name)))
         except AnalysisException as e:
-            if not _is_not_found(e):
+            if not is_absent(e, self._silver(name)):
                 raise
             missing = e
         if self.config.nvidia.gold_allow_bronze:
             try:
                 table = self.spark.table(self._bronze(name))
             except AnalysisException as e:
-                if not _is_not_found(e):
+                if not is_absent(e, self._bronze(name)):
                     raise
                 table = None
             if table is not None:
@@ -1267,6 +1293,19 @@ class EdgeCaseScorer:
 
         return self.spark.createDataFrame(scores, SCORE_SCHEMA)
 
+    def _why_nothing_is_covered(self, total: int) -> str:
+        """The reason for a scoring run without a single sensor-covered clip."""
+        if not isinstance(self.backend, MetadataBackend):
+            return "no clip with Camera or Lidar rows was scored."
+        folders = [os.path.join(self.config.nvidia.source_path, d) for d in (".conflict", ".perception")]
+        return (
+            f"none of the {total:,} scored clips has a traffic conflict or a perception score. Searched "
+            + " and ".join(f"{d} ({len(_shard_paths(d))} parquet files)" for d in folders)
+            + ". planning/conflict_runner.py writes the first; the second holds copies of the shards that "
+              "bevfusion/run_cascade.sh writes to .perception_bevfusion. If the files are there, they are "
+              "about other clips, or a limit left out the clips they are about."
+        )
+
     def build_gold_subset(self, scores_df: DataFrame, top_pct: float = 10.0,
                           gold_axis: str = "camera") -> Dict[str, int]:
         """Select the hardest clips as the Gold subset.
@@ -1280,6 +1319,9 @@ class EdgeCaseScorer:
         earlier run of this builder left in Gold and that has no Silver source now is
         dropped, since it would keep that run's threshold; other views in Gold are
         not touched.
+
+        Without a sensor-covered clip, or without anything to build a view from, this
+        raises before it writes, and Gold stays as the last run left it.
 
         Args:
             scores_df: DataFrame with difficulty scores
@@ -1297,20 +1339,16 @@ class EdgeCaseScorer:
         diff_col = axes[gold_axis]
         print(f"[GOLD] Building Gold subset (top {top_pct}%, axis={gold_axis} -> {diff_col})")
 
-        # Write scores table (both difficulty columns persisted)
-        scores_table = self._gold("clip_scores")
-        scores_df.writeTo(scores_table).using("iceberg").tableProperty(
-            "format-version", "2"
-        ).createOrReplace()
-        total_scored = self.spark.table(scores_table).count()
-        print(f"  Wrote {total_scored:,} scores to {scores_table}")
-
         # Determine threshold — over the SENSOR-COVERED clips only (the on-disk
         # 10TB sample). Catalog-only clips lack a validated signal and are
         # excluded from the difficulty tier (battery, 2026-06-23).
+        total_scored = scores_df.count()
         covered = scores_df.filter(F.col("sensor_covered"))
         n_covered = covered.count()
         print(f"  Sensor-covered (on-disk) clips: {n_covered:,} of {total_scored:,}")
+        if not n_covered:
+            raise RuntimeError(
+                f"Gold would be empty, so nothing was written: {self._why_nothing_is_covered(total_scored)}")
 
         # Report BOTH tiers (camera + lidar) so each Gold subset is quantified.
         q = 1.0 - top_pct / 100.0
@@ -1353,7 +1391,7 @@ class EdgeCaseScorer:
                     self.spark.sql(f"SHOW TABLES IN {self.cat}.{ns}").collect()
                 )
             except AnalysisException as e:
-                if not _is_not_found(e):
+                if not is_absent(e, f"{self.cat}.{ns}"):
                     raise
                 return []
             try:
@@ -1366,7 +1404,10 @@ class EdgeCaseScorer:
                 )
             except AnalysisException as e:
                 log.info("SHOW VIEWS IN %s.%s not available: %s", self.cat, ns, e)
-            return sorted(names)
+            # Report tables and Silver helper views (e.g. `_failed_clips`) are internal:
+            # they get no Gold mirror, and a layer that holds nothing else is empty.
+            return sorted(n for n in names
+                          if n not in ("quality_report", "clip_scores") and not n.startswith("_"))
 
         results = {}
         source_tables = _list_all(self.ns_s)
@@ -1374,13 +1415,23 @@ class EdgeCaseScorer:
         if not source_tables:
             if not self.config.nvidia.gold_allow_bronze:
                 raise RuntimeError(
-                    f"no tables or views in {self.cat}.{self.ns_s}. Gold views are "
+                    f"no tables or views of clips in {self.cat}.{self.ns_s}. Gold views are "
                     f"built over Silver: run the Silver stage first, or set "
                     f"NVIDIA_GOLD_ALLOW_BRONZE=1 to build them over unfiltered Bronze.")
             print(f"  [WARN] {self.cat}.{self.ns_s} is empty; building Gold views over "
                   f"UNFILTERED {self.cat}.{self.ns_b} (NVIDIA_GOLD_ALLOW_BRONZE is set)")
             source_tables = _list_all(self.ns_b)
             source_ns = self.ns_b
+            if not source_tables:
+                raise RuntimeError(f"nothing to build Gold views from: {self.cat}.{self.ns_s} "
+                                   f"and {self.cat}.{self.ns_b} are both empty")
+
+        # Write scores table (both difficulty columns persisted)
+        scores_table = self._gold("clip_scores")
+        scores_df.writeTo(scores_table).using("iceberg").tableProperty(
+            "format-version", "2"
+        ).createOrReplace()
+        print(f"  Wrote {self.spark.table(scores_table).count():,} scores to {scores_table}")
 
         # Each view carries its query for Spark and for Trino (trino_views.py): `d` is
         # the dialect a text is written for. The threshold is written through it,
@@ -1388,18 +1439,13 @@ class EdgeCaseScorer:
         views = ViewWriter(self.spark, self.config)
         failed: Dict[str, str] = {}
         for tbl in source_tables:
-            # Skip report tables and Silver helper views (e.g. `_failed_clips`),
-            # which are internal and shouldn't get a Gold mirror.
-            if tbl in ("quality_report", "clip_scores") or tbl.startswith("_"):
-                continue
-
             try:
-                source = f"{self.cat}.{source_ns}.{tbl}"
-                cols = [f.name for f in self.spark.table(source).schema]
+                source = views.rightly_named(f"{self.cat}.{source_ns}.{tbl}")
+                cols = self.spark.table(source).columns
                 if "clip_id" in cols:
-                    def select(d, source=source):
+                    def select(d, source=source, cols=cols):
                         return (
-                            f"SELECT s.* "
+                            f"SELECT {', '.join('s.' + d.column(c) for c in cols)} "
                             f"FROM {d.table(source)} s "
                             f"WHERE s.clip_id IN ("
                             f"  SELECT clip_id FROM {d.table(scores_table)} "
@@ -1409,8 +1455,8 @@ class EdgeCaseScorer:
                             f")"
                         )
                 else:
-                    def select(d, source=source):
-                        return f"SELECT * FROM {d.table(source)}"
+                    def select(d, source=source, cols=cols):
+                        return f"SELECT {', '.join(map(d.column, cols))} FROM {d.table(source)}"
                 views.create_or_replace(self._gold(tbl), select)
                 count = self.spark.table(self._gold(tbl)).count()
                 results[tbl] = count
@@ -1422,8 +1468,11 @@ class EdgeCaseScorer:
 
         # Views this builder made in an earlier run and has no source for now would
         # keep that run's threshold: remove them, so that every score-selected view in
-        # Gold describes the selection of this run.
-        stale, other = self._views_not_rebuilt(results)
+        # Gold describes the selection of this run. If no view at all could be built, the
+        # fault is a common one, and nothing is taken away.
+        stale, other = {}, []
+        if any(count >= 0 for count in results.values()):
+            stale, other = self._views_not_rebuilt(results)
         refused_by_catalog = False
         for name, condition in sorted(stale.items()):
             try:

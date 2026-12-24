@@ -51,8 +51,7 @@ def compose(**settings):
     return json.loads(data)["services"]
 
 
-@pytest.fixture
-def chart(tmp_path):
+def rendered(tmp_path, *options, source="deploy/helm/lakehouse"):
     if not shutil.which("helm"):
         pytest.skip("requires the local Helm template renderer")
     yaml = pytest.importorskip("yaml")
@@ -64,11 +63,16 @@ def chart(tmp_path):
         },
     }
     data = subprocess.check_output(
-        ["helm", "template", "fixture", str(LAKEHOUSE / "deploy/helm/lakehouse")],
+        ["helm", "template", "fixture", str(LAKEHOUSE / source), *options],
         env=env,
         stderr=subprocess.DEVNULL,
     )
     return {m["metadata"]["name"]: m for m in yaml.safe_load_all(data) if m}
+
+
+@pytest.fixture
+def chart(tmp_path):
+    return rendered(tmp_path)
 
 
 def container(manifests, name):
@@ -628,8 +632,7 @@ def test_polaris_is_started_so_that_it_drops_a_view(request, deployment):
 def test_s3_registration_skips_tables_that_were_not_uploaded(config, monkeypatch):
     from nvidia_ingestion.register_bronze import BronzeRegistrar
 
-    # release 26.03 ships feature_presence.parquet, so sensor_presence is never uploaded;
-    # one calibration table is missing as well
+    # one metadata file and one calibration table were never downloaded, so never uploaded
     uploaded = {"clip_index", "data_collection", "camera_intrinsics", "sensor_extrinsics", "egomotion"}
     fs = MagicMock()
     fs.exists.side_effect = lambda uri: uri.rstrip("/").rsplit("/", 1)[1] in uploaded
@@ -695,3 +698,440 @@ def test_fuse_registration_reads_where_the_mount_tool_mounts(config, tmp_path, m
     (archive / "clip.egomotion.parquet").write_bytes(b"parquet bytes")
     results = reg.register_all_fuse(str(tmp_path / "fuse"))
     expect(results["egomotion"] == 1 and "egomotion" in registered, f"mounted archives were not registered: {results}")
+
+
+def superset_setup(tmp_path, failing="", **settings):
+    """Run the command of the service superset-init; its exit status, and how it called what."""
+    calls = tmp_path / "calls"
+    calls.write_text("")
+    for program in ("bin/python", "bin/superset", "app/docker/docker-init.sh"):
+        executable(tmp_path / program,
+                   f'printf "%s|" "${{0##*/}}" "$@" >> "{calls}"; echo >> "{calls}"\n'
+                   f'[ "${{0##*/}}" != "{failing}" ]')
+    spec = compose(**settings)["superset-init"]
+    command = [part.replace("$$", "$").replace("/app/", f"{tmp_path}/app/") for part in spec["command"]]
+    env = {name: value.replace("$$", "$") for name, value in spec["environment"].items() if value is not None}
+    run = subprocess.run(command, env={**env, "PATH": f"{tmp_path}/bin{os.pathsep}{os.defpath}"},
+                         capture_output=True, timeout=20)
+    return run.returncode, [line.split("|")[:-1] for line in calls.read_text().splitlines()]
+
+
+# The image's set-up script creates the `admin` login and leaves one that exists alone
+def test_superset_admin_password_is_applied_at_every_start(tmp_path):
+    password = "a new & better+1 $word%41"
+    reset = ["superset", "fab", "reset-password", "--username", "admin", "--password", password]
+    status, calls = superset_setup(tmp_path, SUPERSET_ADMIN_PASSWORD=password)
+    expect(status == 0 and calls[-2:] == [["docker-init.sh"], reset],
+           f"SUPERSET_ADMIN_PASSWORD is not applied to an existing login: {calls}")
+
+    for default in ("", "admin"):
+        status, calls = superset_setup(tmp_path, SUPERSET_ADMIN_PASSWORD=default)
+        expect(status == 0 and calls[-1] == ["docker-init.sh"],
+               f"a start without a password in .env undoes one that was changed inside Superset: {calls}")
+    status, calls = superset_setup(tmp_path, "docker-init.sh", SUPERSET_ADMIN_PASSWORD=password)
+    expect(status != 0 and reset not in calls, f"a set-up that failed counts as done: {status} {calls}")
+
+
+# PostgreSQL, Polaris and Superset store what they are given at their first start. Before
+# the check has passed, that can be the development credentials.
+def test_a_refused_start_stores_no_credential():
+    services = compose()
+    credential = re.compile("PASSWORD|SECRET|CREDENTIAL|DATABASE_URI")
+    given = {name for name, spec in services.items() if name != "preflight"
+             and any(credential.search(setting) for setting in spec.get("environment") or {})}
+    assert {"postgres", "superset-db", "minio", "polaris-bootstrap", "superset-init"} <= given
+
+    def waits(name):
+        before = services[name].get("depends_on", {})
+        return before.get("preflight", {}).get("condition") == "service_completed_successfully" or any(
+            waits(other) for other in before)
+
+    early = sorted(name for name in given if not waits(name))
+    expect(not early, f"services that get a credential and do not wait for the start-up check: {early}")
+    expect(not services["preflight"].get("depends_on"), "the start-up check waits for another service")
+
+
+def test_refusal_says_how_to_change_the_secret_of_an_existing_catalog():
+    refused = preflight(LAKEHOUSE_BIND_ADDR="0.0.0.0", **DEVELOPMENT_SECRETS).stderr
+    expect("keeps the root secret" in refused and ".env.example" in refused,
+           f"the check asks for a new root secret that an existing catalog does not take over: {refused!r}")
+    settings = (LAKEHOUSE / ".env.example").read_text()
+    expect("/api/management/v1/principals/root/reset" in settings.split("\nPOLARIS_ROOT_CLIENT_SECRET=")[0],
+           ".env.example does not say how to change the root secret of an existing catalog")
+    changed = {**DEVELOPMENT_SECRETS, "POLARIS_ROOT_CLIENT_SECRET": "changed"}
+    expect("catalog" not in preflight(LAKEHOUSE_BIND_ADDR="0.0.0.0", **changed).stderr,
+           "the advice about the root secret is given although that one is not the problem")
+
+
+REENCRYPTION = LAKEHOUSE / "superset/reencrypt_secrets.py"
+
+
+# Superset encrypts the passwords of its database connections with SUPERSET_SECRET_KEY, and
+# does not start with another key than the one they were stored with
+def test_superset_setup_renews_the_stored_secrets_first(tmp_path):
+    status, calls = superset_setup(tmp_path)
+    expect(status == 0 and calls == [["python", f"{tmp_path}/app/reencrypt_secrets.py"], ["docker-init.sh"]],
+           f"the set-up runs before the stored secrets fit the key: {calls}")
+    status, calls = superset_setup(tmp_path, "python")
+    expect(status != 0 and ["docker-init.sh"] not in calls, f"went on with secrets that no key fits: {calls}")
+
+    for key in ("", "the former key"):
+        spec = compose(SUPERSET_PREVIOUS_SECRET_KEY=key)["superset-init"]
+        expect(spec["environment"].get("SUPERSET_PREVIOUS_SECRET_KEY") == key, "the former key is not passed on")
+        mounted = {volume["target"]: Path(volume["source"]) for volume in spec["volumes"]}
+        expect(mounted.get("/app/reencrypt_secrets.py") == REENCRYPTION, f"mounted: {mounted}")
+
+    # an installation without a key of its own uses the development key, which has to be known
+    development = DEVELOPMENT_SECRETS["SUPERSET_SECRET_KEY"]
+    expect(runpy.run_path(str(REENCRYPTION))["DEVELOPMENT_KEY"] == development
+           and f'"{development}"' in (LAKEHOUSE / "superset/superset_config.py").read_text(),
+           "the script does not know the development key of this stack")
+
+
+def test_stored_secret_is_read_with_the_key_that_it_was_encrypted_with():
+    decrypt = runpy.run_path(str(REENCRYPTION))["decrypt"]
+
+    class Column:
+        """Superset's column type as far as the script uses it: a value that was encrypted with
+        another key is an error or, for a few values, text that means nothing."""
+        key = "Superset's own"
+        by_chance = {("new", b"old:{}***")}
+
+        def copy(self):
+            return Column()
+
+        def process_bind_param(self, text, dialect):
+            return f"{self.key}:{text}***".encode()
+
+        def process_result_value(self, value, dialect):
+            key, text = value.decode().split(":")
+            if key == self.key:
+                return text.rstrip("*")
+            if (self.key, value) in self.by_chance:
+                return "\x07g"
+            raise ValueError("Invalid decryption key")
+
+    keys = ["new", "older", "old"]
+    for value, expected in ((b"new:secret***", ("new", "secret")),
+                            (b"old:secret***", ("old", "secret")),
+                            (b"old:{}***", ("old", "{}")),              # readable with "new" as well
+                            (b"old:secret*****", ("old", "secret")),    # the padding took a `*` of its own along
+                            (b"lost:secret***", None)):
+        found = decrypt(Column(), keys, value)
+        expect(found == expected, f"{value}: read as {found}, expected {expected}")
+
+
+def test_new_superset_key_keeps_every_stored_secret(tmp_path, capsys):
+    sa = pytest.importorskip("sqlalchemy")
+    encrypted = pytest.importorskip("sqlalchemy_utils").EncryptedType
+    pytest.importorskip("cryptography")
+    script = SimpleNamespace(**runpy.run_path(str(REENCRYPTION)))
+    tables = {"dbs": ("password", "encrypted_extra"), "ssh_tunnels": ("private_key",),
+              "database_user_oauth2_tokens": ("access_token",)}
+    models = sa.MetaData()
+    for name, columns in tables.items():
+        sa.Table(name, models, sa.Column("id", sa.Integer, primary_key=True), sa.Column("label", sa.String(20)),
+                 *(sa.Column(column, encrypted(sa.String(1024), "Superset's own")) for column in columns))
+    columns = script.encrypted_columns(models)
+    assert {name: tuple(found) for name, found in columns.items()} == tables
+    renew = lambda current, *former: script.reencrypt(engine, columns, current, former)  # noqa: E731
+
+    engine = sa.create_engine(f"sqlite:///{tmp_path}/superset.db")
+    expect(renew("new", "old") == 0, "a database without tables is not left alone")
+
+    texts = {("dbs", 1): {"password": "p&ss", "encrypted_extra": '{"token": "é"}'},
+             ("dbs", 2): {"password": None, "encrypted_extra": "{}"},
+             ("ssh_tunnels", 1): {"private_key": "-----BEGIN KEY-----\n" + "k" * 900},
+             ("database_user_oauth2_tokens", 1): {"access_token": "t0ken"}}
+    models.create_all(engine)
+
+    def store(key):
+        with engine.begin() as connection:
+            for (name, row), values in texts.items():
+                cipher = encrypted(sa.String(1024), key)
+                values = {column: cipher.process_bind_param(text, None) for column, text in values.items()}
+                connection.execute(sa.text(f"delete from {name} where id = {row}"))
+                connection.execute(sa.text(
+                    f"insert into {name} (id, label, {', '.join(values)}) "
+                    f"values ({row}, 'kept', {', '.join(':' + column for column in values)})"), values)
+
+    def rows():
+        with engine.connect() as connection:
+            return {(name, row["id"]): dict(row) for name in tables
+                    for row in connection.execute(sa.text(f"select * from {name}")).mappings()}
+
+    def read(key):
+        cipher = encrypted(sa.String(1024), key)
+        return {where: {column: cipher.process_result_value(row[column], None) for column in tables[where[0]]}
+                for where, row in rows().items()}
+
+    store("old")
+    expect(renew("new", "unrelated", "old") == 5, "not every stored secret was encrypted again")
+    expect(read("new") == texts and {row["label"] for row in rows().values()} == {"kept"},
+           f"the stored secrets were lost: {read('new')}")
+    before = rows()
+    expect(renew("new", "unrelated", "old") == 0 and rows() == before, "a second start changes the secrets again")
+
+    with pytest.raises(SystemExit, match="SUPERSET_PREVIOUS_SECRET_KEY") as refused:
+        renew("newer", "old")
+    expect("dbs.password (id 1)" in str(refused.value) and rows() == before,
+           f"no known key fits, and the secrets were changed: {refused.value}")
+
+    # Superset starts although it cannot read the login token of a user
+    with engine.begin() as connection:
+        connection.execute(sa.text("delete from dbs"))
+        connection.execute(sa.text("delete from ssh_tunnels"))
+    capsys.readouterr()
+    expect(renew("newer", "old") == 0 and "access_token" in capsys.readouterr().err,
+           "a login token that cannot be read keeps Superset from starting, or goes unmentioned")
+
+    # `superset db upgrade` adds the columns of a new release later than this
+    engine = sa.create_engine(f"sqlite:///{tmp_path}/older.db")
+    with engine.begin() as connection:
+        connection.execute(sa.text("create table dbs (id integer primary key, password blob)"))
+        connection.execute(sa.text("insert into dbs values (1, :password)"),
+                           {"password": encrypted(sa.String(1024), "old").process_bind_param("p&ss", None)})
+    expect(renew("new", "old") == 1, "the table of an older Superset release is not handled")
+
+
+def test_failed_start_shows_the_output_of_the_service_that_failed(tmp_path):
+    executable(tmp_path / "bin/docker", '''for service in "$@"; do :; done
+case "$*" in
+    *" up "*) [ -z "$FAILED" ] ;;
+    *" ps --all "*) echo "$service" ;;
+    inspect*) if [ "$service" = "$FAILED" ]; then echo 1; else echo 0; fi ;;
+    *" logs "*) echo "output of $service"; echo "Setting up admin user ( admin / hunter2 )" ;;
+esac''')
+    shutil.copy(LAKEHOUSE / "start.sh", tmp_path / "start.sh")
+
+    def start(failed):
+        run = subprocess.run(["bash", "start.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=20,
+                             env={"PATH": f"{tmp_path}/bin{os.pathsep}{os.defpath}", "FAILED": failed})
+        return run.returncode, set(re.findall("output of (.+)", run.stderr)), run.stdout + run.stderr
+
+    for service in ("polaris-bootstrap", "setup_bucket", "polaris-setup", "superset-init"):
+        status, shown, output = start(service)
+        expect(status != 0 and service in shown, f"{service} failed, and only the output of {shown} is shown")
+        expect(shown <= {"preflight", service}, f"{service} failed, and the output of {shown} is shown")
+        expect(service != "superset-init" or "hunter2" not in output.split(f"output of {service}")[1],
+               "the admin password, which Superset's set-up script prints, is shown")
+    expect(start("preflight")[:2] == (1, {"preflight"}), "a refused start shows more than the reason")
+    expect(start("")[:2] == (0, set()), "a start that succeeds shows the output of a service")
+
+
+def documented_settings():
+    return set(re.findall(r"^(?:# )?([A-Z][A-Z0-9_]*)=", (LAKEHOUSE / ".env.example").read_text(), re.M))
+
+
+# Addresses and login of the object store and the catalog for programs outside the stack.
+# Its own containers use the services of the stack, whatever .env says.
+FOR_OUTSIDE = {"AWS_S3_ENDPOINT", "POLARIS_URI", "POLARIS_OAUTH2_SERVER_URI", "POLARIS_CREDENTIAL"}
+
+
+def test_every_documented_setting_reaches_a_service():
+    names = documented_settings()
+    addresses = sorted(name for name in names if name.endswith("_BIND_ADDR"))
+    settings = {name: f"x{name.lower()}x" for name in names}
+    settings["USER_DATA_PATH"] = f"{LAKEHOUSE}/xuser_datax"      # a bare name would be a Docker volume
+    settings.update((name, f"127.0.0.{number}") for number, name in enumerate(addresses, 11))
+    services = json.dumps(compose(**settings))
+    lost = {name for name, value in settings.items() if value not in services}
+    expect(lost == FOR_OUTSIDE, f"documented in .env.example, without any effect: {sorted(lost - FOR_OUTSIDE)}; "
+                                f"documented as not used by the stack, but used: {sorted(FOR_OUTSIDE - lost)}")
+
+
+def settings_read_by_the_pipeline():
+    programs = ("kaist_ingestion/config.py", "nvidia_ingestion/config.py", "nvidia_ingestion/edge_case_scorer.py",
+                "nvidia_ingestion/trino_views.py")
+    names = {name for program in programs for name in re.findall(
+        r'(?:_env|environ\.get|getenv)\(\s*"([A-Z0-9_]+)"', (LAKEHOUSE / program).read_text())}
+    assert {"NVIDIA_NS_GOLD", "NVIDIA_FUSE_ROOT", "TRINO_CATALOG_NAME", "S3_BUCKET"} <= names
+    return names
+
+
+def test_spark_container_gets_every_setting_that_the_pipeline_reads(monkeypatch):
+    read = settings_read_by_the_pipeline()
+    expect(read <= documented_settings(), f"not documented: {sorted(read - documented_settings())}")
+    for name in read:
+        monkeypatch.delenv(name, raising=False)
+    environment = compose()["spark-iceberg"]["environment"]
+    missing = read - set(environment) - {"POLARIS_OAUTH2_SERVER_URI"}      # follows from POLARIS_URI
+    expect(not missing, f"the pipeline reads these, and the container never gets them: {sorted(missing)}")
+    expect(environment["NVIDIA_FUSE_ROOT"] is None and environment["NVIDIA_GOLD_ALLOW_BRONZE"] is None,
+           "a setting that is missing in .env replaces the default of the program")
+
+    # `NAME=` in .env arrives as an empty text, which has to mean the same as no value
+    probe = "from nvidia_ingestion import config; print(config.DEFAULT_FUSE_ROOT, config.NvidiaPipelineConfig())"
+    unset, empty = (subprocess.check_output([sys.executable, "-c", probe], cwd=LAKEHOUSE, env={**os.environ, **more})
+                    for more in ({}, dict.fromkeys(read, "")))
+    expect(unset == empty, f"an empty setting is taken for a value: {empty} instead of {unset}")
+
+
+def test_chart_passes_on_every_setting_that_the_pipeline_reads(tmp_path):
+    yaml = pytest.importorskip("yaml")
+    values = yaml.safe_load((LAKEHOUSE / "deploy/helm/lakehouse/values.yaml").read_text())["config"]
+    optional = [f"--set-string=config.{name}=x" for name, value in values.items() if value == ""]
+
+    def settings(*options):
+        chart = rendered(tmp_path, *options)
+        return {**chart["fixture-config"]["data"], **chart["fixture-secrets"]["stringData"]}
+
+    missing = settings_read_by_the_pipeline() - set(settings(*optional))
+    missing.discard("KAIST_SOURCE_PATH")        # the chart does not ship the KAIST pipeline
+    expect(not missing, f"the pipeline reads these, and no value of the chart sets them: {sorted(missing)}")
+    expect("POLARIS_OAUTH2_SERVER_URI" not in settings(),
+           "passed on without a value, and the pipeline takes the empty text for the address of the login")
+
+
+@pytest.mark.parametrize("sent", ["plain", "a&b+c%41 d=e"])
+def test_catalog_setup_logs_in_with_the_secret_as_it_is(tmp_path, sent):
+    if not (shutil.which("curl") and shutil.which("jq")):
+        pytest.skip("requires curl and jq")
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+    from urllib.parse import parse_qs
+
+    stored = {"client_id": ["root+1"], "client_secret": [sent]}
+    created = []
+
+    class Polaris(BaseHTTPRequestHandler):
+        def answer(self, status, body):
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            self.answer(200, {"catalogs": []})
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            if not self.path.endswith("/oauth/tokens"):
+                created.append(json.loads(body)["catalog"]["name"])
+                self.answer(201, {})
+            elif stored.items() <= parse_qs(body).items():
+                self.answer(200, {"access_token": "fixture"})
+            else:
+                self.answer(401, {"error": "unauthorized_client"})
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Polaris)
+    Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        spec = compose(POLARIS_ROOT_CLIENT_ID="root+1", POLARIS_ROOT_CLIENT_SECRET=sent)["polaris-setup"]
+        executable(tmp_path / "apk", "exit 0")
+        command = [part.replace("$$", "$").replace("http://polaris:8181", f"http://127.0.0.1:{server.server_port}")
+                   for part in spec["entrypoint"] + spec["command"]]
+
+        def setup():
+            return subprocess.run(command, capture_output=True, text=True, timeout=30, env={
+                **spec["environment"], "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"})
+
+        run = setup()
+        expect(run.returncode == 0 and created == ["lakehouse_catalog"],
+               f"the catalog refuses a login with the right secret: {run.stderr}")
+        stored["client_secret"] = ["another one"]
+        run = setup()
+        expect(run.returncode != 0 and "POLARIS_ROOT_CLIENT_SECRET" in run.stderr and ".env.example" in run.stderr,
+               f"a refused login is not explained: {run.stderr}")
+        assert len(created) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("where", ["compose", "chart", "image"])
+def test_plain_python_finds_pyspark_in_the_spark_container(request, where):
+    """PYTHONPATH replaces the value of the image tabulario/spark-iceberg, which has pyspark on it."""
+    of_the_image = "/opt/spark/python:/opt/spark/python/lib/py4j-0.10.9.7-src.zip"      # Spark 3.5.5
+    dockerfile = (LAKEHOUSE / "deploy/docker/Dockerfile.spark").read_text()
+    image = re.search(r"^FROM (\S+)", dockerfile, re.M).group(1)
+    if where == "compose":
+        spark = compose()["spark-iceberg"]
+        image, path = spark["image"], spark["environment"]["PYTHONPATH"]
+    elif where == "chart":
+        spark = container(request.getfixturevalue("chart"), "spark")
+        path = {entry["name"]: entry.get("value") for entry in spark["env"]}["PYTHONPATH"]
+    else:
+        path = re.search(r"^ENV PYTHONPATH=(\S+)", dockerfile, re.M).group(1)
+        path = re.sub(r"\$\{?PYTHONPATH\}?", of_the_image, path)
+    assert ":3.5.5_" in image, "the path of py4j belongs to Spark 3.5.5: look it up in the new image"
+    expect({"/opt/spark", *of_the_image.split(":")} <= set(path.split(":")),
+           f"plain `python` cannot import pyspark or the ingestion packages: PYTHONPATH={path}")
+
+
+def test_upgrade_does_not_need_room_for_a_second_spark_pod(chart):
+    """By default Kubernetes starts the new pod next to the old one. `Recreate` is no way out:
+    Helm 4 could not upgrade a release that it has installed without it."""
+    strategy = chart["fixture-spark"]["spec"].get("strategy", {})
+    expect(strategy == {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1}},
+           f"update strategy of the Spark pod: {strategy}")
+
+
+def test_upgrade_replaces_the_pods_that_read_what_has_changed(tmp_path):
+    """A pod reads its ConfigMaps and Secrets when it starts, and Helm only looks at the pod's description."""
+    source = tmp_path / "chart"
+    shutil.copytree(LAKEHOUSE / "deploy/helm/lakehouse", source)           # follows the links in files/
+
+    def pods(*options):
+        return {name: json.dumps(m["spec"]["template"]) for name, m in rendered(tmp_path, *options, source=source).items()
+                if m["kind"] in ("Deployment", "StatefulSet")}
+
+    before = pods()
+    expect(pods() == before, "two renderings differ: every upgrade would replace pods for nothing")
+
+    def replaced(after):
+        return {name for name in before if after[name] != before[name]}
+
+    for option, read in (("config.nvidiaGoldMode=view", "fixture-config"),
+                         ("secrets.minioRootPassword=changed", "fixture-secrets")):
+        readers = {name for name, pod in before.items() if f'"{read}"' in pod}
+        after = replaced(pods("--set", option))
+        assert readers
+        expect(after == readers, f"{option}: read by {sorted(readers)}, and an upgrade replaces {sorted(after)}")
+    code = source / "files/nvidia_ingestion/pipeline.py"
+    code.write_text(code.read_text() + "# changed\n")
+    after = replaced(pods())
+    expect(after == {"fixture-spark"}, f"a change of the pipeline's code replaces {sorted(after)}")
+
+
+@pytest.mark.parametrize("script, login", [("setup_nvidia_dashboard.py", "init_session"),
+                                           ("build_nvidia_import.py", "main")])
+def test_dashboard_scripts_log_in_with_the_configured_password(tmp_path, monkeypatch, script, login):
+    pytest.importorskip("yaml")
+    account = {"username": "admin", "password": "changed"}
+
+    class Superset:         # in place of requests.Session
+        def __init__(self):
+            self.headers = {}
+
+        def answer(self, status, **body):
+            return SimpleNamespace(status_code=status, json=lambda: body, raise_for_status=lambda: None)
+
+        def post(self, url, json=None, **_):
+            if url.endswith("/login") and not account.items() <= json.items():
+                return self.answer(401, message="Not authorized")
+            return self.answer(200, access_token="fixture")
+
+        def get(self, url, **_):
+            return self.answer(200, result="fixture")
+
+    monkeypatch.setitem(sys.modules, "requests", SimpleNamespace(Session=Superset))
+    (tmp_path / "superset").mkdir()         # build_nvidia_import leaves a copy of its bundle there
+    monkeypatch.chdir(tmp_path)
+
+    def refusal(password):
+        monkeypatch.setenv("SUPERSET_ADMIN_PASSWORD", password)
+        try:
+            runpy.run_path(str(LAKEHOUSE / "superset" / script))[login]()
+        except (SystemExit, KeyError) as stopped:
+            return str(stopped)
+
+    expect(refusal("changed") is None, "the password in SUPERSET_ADMIN_PASSWORD is not used")
+    expect("SUPERSET_ADMIN_PASSWORD" in (refusal("mistyped") or ""),
+           "a refused login does not say where the password comes from")
+    account["password"] = "admin"
+    expect(refusal("") is None, "without a setting, the development password is not used")

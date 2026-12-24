@@ -99,6 +99,7 @@ class ReactiveIDM(Policy):
     MIN_GAP_M = 5.0
     MAX_DECEL = 3.0          # m/s^2, comfortable
     CORRIDOR_HALF_W = 1.8    # m, lateral half-width of the "my lane" test
+    MAX_BOX_AGE_US = 200_000  # an older box says where the actor was, not where it is
 
     def plan(self, obs):
         e = obs.ego_state
@@ -116,10 +117,12 @@ class ReactiveIDM(Policy):
         gap = float("inf")
         for track in obs.agent_history.values():
             b = track[-1]
+            if obs.t0_us - b.t_us > self.MAX_BOX_AGE_US:
+                continue
             dx = c * (b.x - e.x) - s * (b.y - e.y)
             dy = s * (b.x - e.x) + c * (b.y - e.y)
             if dx > 0 and abs(dy) < self.CORRIDOR_HALF_W + b.width / 2:
-                gap = min(gap, dx - b.length / 2 - obs.ego_length / 2)
+                gap = min(gap, dx - b.length / 2 - obs.ego_center - obs.ego_length / 2)
 
         target = speed
         if gap < float("inf"):

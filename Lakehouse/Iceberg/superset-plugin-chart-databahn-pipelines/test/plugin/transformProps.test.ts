@@ -1,7 +1,9 @@
+import { ChartProps } from '@superset-ui/core';
 import transformProps from '../../src/plugin/transformProps';
 
-// Minimal mock of ChartProps
-const makeMockChartProps = (overrides: Record<string, any> = {}) => ({
+// Superset's own class: it renames the keys of formData to camelCase before
+// transformProps sees them, and keeps the names of the controls in rawFormData.
+const makeMockChartProps = (overrides: Record<string, any> = {}) => new ChartProps({
   width: 800,
   height: 600,
   formData: {
@@ -9,7 +11,7 @@ const makeMockChartProps = (overrides: Record<string, any> = {}) => ({
     ...overrides.formData,
   },
   queriesData: overrides.queriesData ?? [{ data: [] }],
-});
+} as any);
 
 describe('transformProps', () => {
   it('returns simulated data when query result is empty', () => {
@@ -24,10 +26,16 @@ describe('transformProps', () => {
     expect(result.height).toBe(600);
   });
 
+  it('passes the display mode on to the component', () => {
+    const result = transformProps(makeMockChartProps({ formData: { display_mode: 'timeline' } }));
+    expect(result.formData.display_mode).toBe('timeline');
+  });
+
   it('applies pipeline_filter', () => {
     const result = transformProps(makeMockChartProps({
-      formData: { display_mode: 'timeline', pipeline_filter: 'lidar' },
+      formData: { display_mode: 'timeline', pipeline_filter: 'lidar', lookback_hours: 168 },
     }) as any);
+    expect(result.runs.length).toBeGreaterThan(0);
     for (const r of result.runs) {
       expect(r.pipeline_name.toLowerCase()).toContain('lidar');
     }
@@ -35,8 +43,9 @@ describe('transformProps', () => {
 
   it('applies status_filter', () => {
     const result = transformProps(makeMockChartProps({
-      formData: { display_mode: 'timeline', status_filter: 'failure' },
+      formData: { display_mode: 'timeline', status_filter: 'failure', lookback_hours: 168 },
     }) as any);
+    expect(result.runs.length).toBeGreaterThan(0);
     for (const r of result.runs) {
       expect(r.status).toBe('failure');
     }
@@ -71,6 +80,6 @@ describe('transformProps', () => {
     const result = transformProps(makeMockChartProps({
       formData: { display_mode: 'timeline', row_limit: 5 },
     }) as any);
-    expect(result.runs.length).toBeLessThanOrEqual(5);
+    expect(result.runs).toHaveLength(5);
   });
 });

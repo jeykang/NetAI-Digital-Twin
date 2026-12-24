@@ -90,15 +90,35 @@ You can verify the installed software versions using the following commands:
 3. **Verify initial provisioning**
 
     ```bash
-    docker compose ps --all preflight polaris-bootstrap setup_bucket polaris-setup
+    docker compose ps --all preflight polaris-bootstrap setup_bucket polaris-setup superset-init
     ```
 
-    The four one-shot services should exit successfully. `preflight` fails, and no
-    service that publishes a port starts, when the ports are published beyond this
-    machine while the default passwords are still in use (`docker compose logs
-    preflight` names them). The bucket and named
+    The five one-shot services should exit successfully. `preflight` fails, and no
+    service that publishes a port or stores a password starts, when the ports are
+    published beyond this machine while the default passwords are still in use
+    (`docker compose logs preflight` names them). The bucket and named
     Polaris catalog are created during setup. Open the MinIO console at
     `http://localhost:9001` to inspect the configured bucket.
+
+    To change a password or key later, set it in `.env` and run `./start.sh` again. For
+    some there is more to do or to know:
+
+    - Put a value that contains `$`, or `#` after a space, in single quotes. Without them
+      Compose drops that part. Write a single quote inside them as `\'`.
+    - `SUPERSET_ADMIN_PASSWORD` is applied at every start, except for the default
+      `admin`. Change it in `.env`: a password that is changed inside Superset lasts
+      only until the next start. Earlier versions of this stack applied it only at the
+      very first start. So after an update from one of them, put the password that you log
+      in with into `.env` before you start: an older one there would replace it.
+    - After a change of `SUPERSET_SECRET_KEY`, `superset-init` encrypts the passwords of
+      the saved database connections again. It knows the key of `example.env`; any other
+      former key has to be in `SUPERSET_PREVIOUS_SECRET_KEY` for that start.
+    - `POLARIS_ROOT_CLIENT_SECRET`, `POLARIS_PG_PASSWORD` and `SUPERSET_DB_PASSWORD` are
+      stored in the databases at the first start, and have to be changed there first:
+      the first one as `.env.example` describes, the other two in `psql` with
+      `ALTER ROLE <user> PASSWORD '<new password>'`. Do not use `$` in
+      `POLARIS_PG_PASSWORD`, nor `@` or `%` in `SUPERSET_DB_PASSWORD`: Polaris and
+      Superset would read them as something else.
 
     `polaris-bootstrap` also succeeds when `polaris_pg_data/` already holds the
     catalog. It fails, and Polaris does not start, when that catalog was created by
@@ -159,3 +179,20 @@ You can verify the installed software versions using the following commands:
     - Other views created from Spark (the legacy `transform_silver.py`, `build_gold.py`
       and `full_ingest.py`, the benchmark scripts) carry a Spark text only. From Trino,
       query the tables behind them.
+    - A view finds its columns by position. One that an earlier release wrote with
+      `SELECT *` shows values under the wrong names once the table below it was loaded
+      with other columns; Trino refuses it then. A Silver view over registered files
+      takes `clip_id` from their names, and shows other ids once `nvidia_runner bronze`
+      has copied the data into files of its own. The loads and the Silver builds name
+      such views in a `[WARN]` line, and the Gold builders stop at them. Build Silver
+      again, then Gold.
+    - Trino refuses two names that differ only in case (`Duplicate table names are not
+      supported`). `register_bronze`, `nvidia_runner` and `full_ingest.py` put raw tables
+      such as `lidar` and `egomotion` into `nvidia_bronze`, next to the `Lidar` and
+      `EgoMotion` of the pipeline, which keeps its own raw tables in `nvidia_bronze_raw`.
+      Their Silver views have the raw names too, and Gold scoring copies these. If you use
+      only the pipeline now, drop the raw ones in Spark, the views in `nvidia_gold` first,
+      then those in `nvidia_silver`, then the tables in `nvidia_bronze`: every load prints
+      the statements. Do not add `PURGE` and do not drop them from Trino, for the tables
+      refer to the dataset's own files. While `nvidia_runner` is in use, keep them: its
+      Gold tables are built from these Silver views.

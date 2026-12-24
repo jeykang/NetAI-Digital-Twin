@@ -54,9 +54,9 @@ from evaluator import decision_times, HORIZON_S, HISTORY_S, DECISION_FRACS  # no
 
 ROOT_REPO = os.path.dirname(HERE)
 if ROOT_REPO not in sys.path:
-    sys.path.append(ROOT_REPO)      # for nvidia_ingestion.daylight (plain Python, no Spark)
-from nvidia_ingestion.daylight import condition_label  # noqa: E402
-META = "/mnt/netai-e2e/nvidia-physicalai-av-subset/metadata/data_collection.parquet"
+    sys.path.append(ROOT_REPO)      # for nvidia_ingestion (the parts used here need no Spark)
+from nvidia_ingestion.build_episode_tables import clip_conditions, label_files  # noqa: E402
+META, SKY = label_files()
 MANIFEST = os.path.join(ROOT_REPO, "cosmos_augmentation", "batch_manifest.json")
 SIM_SCENES = os.path.join(HERE, "alpasim", "repo", "data", "scenes", "sim_scenes.csv")
 AUG_FRAMES = 121            # Cosmos-Transfer1 window length (stage_batch.py)
@@ -64,18 +64,6 @@ WIN_US = 100_000            # actor presence tolerance at t0, same as the runner
 NUREC_OUT = os.path.join(HERE, "nurec", "out")
 HUGSIM_SCENES = os.path.join(HERE, "hugsim", "data", "scenes", "pai")
 NCORE_STAGED = os.path.join(HERE, "ncore", "staged")
-
-SKY = os.path.join(os.path.dirname(os.path.dirname(META)), ".sky", "sky_brightness.parquet")
-
-
-# Recording condition, from the same darkness estimate edge_case_scorer's perceptual
-# axis uses (nvidia_ingestion/daylight.py): the sky measured on the clip's footage
-# where sky_brightness_runner.py has written one, else the sun's elevation for the
-# clip's country, month and hour. hour_of_day alone is not enough: the same hour is
-# night in December and day in June, and month 1 with hour 0 is a placeholder.
-def condition_of(hour, month=None, country=None, sky=None) -> str:
-    return condition_label(hour, month, country, sky)
-
 
 SERVING_MODE = {"decision_window": "openloop-mfpdms", "aug_window": "augmented-openloop",
                 "nurec_scene": "closedloop-nurec", "twin_nurec": "closedloop-nurec-ours",
@@ -258,12 +246,8 @@ def main():
     rows = []
     if not a.no_decision:
         ad = NvidiaAdapter(a.root)
-        # list_clips() serves a cached list of the on-disk dataset regardless of root,
-        # so a slice root must come with its own clip list
         if a.clips_file:
             clips = [l.strip() for l in open(a.clips_file) if l.strip()]
-        elif os.path.abspath(a.root) != os.path.abspath(NVIDIA_ROOT):
-            sys.exit(f"--clips-file is required when --root is not the dataset root ({NVIDIA_ROOT})")
         else:
             clips = list(ad.list_clips())
         if a.limit:
@@ -279,19 +263,17 @@ def main():
     if not rows:
         sys.exit("nothing to write")
 
-    # recording condition: measured sky brightness where available, else the sun's
-    # position from the dataset's own metadata (country, month, hour_of_day)
+    # Recording condition, from the same darkness estimate edge_case_scorer's perceptual
+    # axis uses (nvidia_ingestion/daylight.py): the sky measured on the clip's footage
+    # where sky_brightness_runner.py has written one, else the sun's elevation for the
+    # clip's country, month and hour. hour_of_day alone is not enough: the same hour is
+    # night in December and day in June, and month 1 with hour 0 is a placeholder.
+    # The table builder works it out once more for all files (build_episode_tables.py).
     cond = {}
-    if os.path.exists(META):
-        need = {r["clip_id"] for r in rows}
-        sky = {}
-        if os.path.exists(SKY):
-            s = pq.read_table(SKY, columns=["clip_id", "sky_value"]).to_pydict()
-            sky = dict(zip(s["clip_id"], s["sky_value"]))
-        t = pq.read_table(META, columns=["clip_id", "hour_of_day", "month", "country"]).to_pydict()
-        cond = {c: condition_of(h, m, co, sky.get(c))
-                for c, h, m, co in zip(t["clip_id"], t["hour_of_day"], t["month"], t["country"])
-                if c in need}
+    try:
+        cond = clip_conditions({r["clip_id"] for r in rows}, META, SKY)
+    except OSError as e:
+        print(f"[episodes] WARNING: the dataset cannot be read ({e}): the condition of every row is 'unknown'")
     for r in rows:
         r["condition"] = cond.get(r["clip_id"], "unknown")
         r["scenario_id"] = scenario_id(r["condition"], r["augmentation"], r["serving_mode"])

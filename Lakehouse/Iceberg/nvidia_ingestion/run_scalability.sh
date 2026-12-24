@@ -6,6 +6,7 @@ MAX_LEVEL="${1:-6}"
 DRIVER_MEM="${2:-4g}"
 START_LEVEL="${3:-0}"
 RESULTS_FILE="/tmp/nvidia_scalability_results.json"
+STATUS=0        # 1 when a level failed, which ends the sweep, or a table of one did
 
 if [ "$START_LEVEL" -eq 0 ]; then
     echo "[]" > "$RESULTS_FILE"
@@ -36,12 +37,11 @@ python3 -m nvidia_ingestion.scalability_benchmark \\
     --level-output $LEVEL_FILE
 " 2>&1 | grep -E '^  (Bronze|Silver|Gold|>>>|!!!)|ERROR'
 
-    EXIT_CODE=$?
+    EXIT_CODE=${PIPESTATUS[0]}      # of docker exec, not of grep
 
-    # Copy level results from container
-    docker cp spark-iceberg:$LEVEL_FILE /tmp/_scale_level_${i}.json 2>/dev/null
-
-    if [ -f "/tmp/_scale_level_${i}.json" ]; then
+    # Copy the results of the level from the container. After a level that failed, the file there
+    # can be the one of an earlier sweep.
+    if [ "$EXIT_CODE" -eq 0 ] && docker cp "spark-iceberg:$LEVEL_FILE" "$LEVEL_FILE"; then
         # Merge into combined results
         python3 -c "
 import json
@@ -63,15 +63,23 @@ if errors:
     for e in errors:
         print(f\"!!! ERROR in {e['phase']}: {e['error'][:100]}\")
     exit(1)
+short = [r for r in level if r.get('tables_fail') and r['phase'] != 'total']
+for r in short:
+    print(f\"!!! L$i {r['phase']}: {r['tables_fail']} of {r['tables_ok'] + r['tables_fail']} tables failed\")
+exit(2 if short else 0)
 "
         MERGE_EXIT=$?
         rm -f "/tmp/_scale_level_${i}.json"
-        if [ $MERGE_EXIT -ne 0 ]; then
+        if [ $MERGE_EXIT -eq 2 ]; then
+            STATUS=1                    # the level ran, its numbers lack these tables
+        elif [ $MERGE_EXIT -ne 0 ]; then
             echo "!!! Level $i had errors - stopping sweep"
+            STATUS=1
             break
         fi
     else
         echo "!!! Level $i crashed (exit=$EXIT_CODE) - stopping sweep"
+        STATUS=1
         break
     fi
 done
@@ -93,3 +101,4 @@ for r in data:
     print(f\"{r['level']:>3} {r['max_chunks']:>4} {r['max_clips']:>4} {r['phase']:>8} {r['wall_s']:>8.1f} {r['cpu_user_s']:>7.1f} {r['cpu_sys_s']:>7.1f} {r['peak_rss_mb']:>8.1f} {r['rows_out']:>12}{err}\")
 print('=' * 80)
 "
+exit $STATUS

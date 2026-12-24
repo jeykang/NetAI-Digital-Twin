@@ -12,52 +12,13 @@ For a clip sample, runs:
 Reports aggregate stats + a verdict per axis. Read-only on data.
 """
 import glob, math, os, sys, statistics as st
-import cv2, numpy as np, torch
+import numpy as np, torch
 import pyarrow.parquet as pq
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_one_clip import CKPT, CAM_L, CAM_F, CAM_R, SPLIT_H, MAXH, HISTMAX, BEV, LMINX, LMAXX, LMINY, LMAXY
+from test_one_clip import CKPT, at_time, ego_track, features, scene_time, to_vehicle
 
 ROOT = "/mnt/netai-e2e/nvidia-physicalai-av-subset"
-
-
-def _frame(mp4, idx):
-    cap = cv2.VideoCapture(mp4); n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    cap.set(cv2.CAP_PROP_POS_FRAMES, int(n*idx)); ok, f = cap.read(); cap.release()
-    if not ok: raise RuntimeError("read")
-    return cv2.cvtColor(f, cv2.COLOR_BGR2RGB)
-
-
-def camera_feat(clip, idx):
-    def g(s):
-        m = glob.glob(f"{ROOT}/camera/{s}/*/{clip}.{s}.mp4")
-        if not m: raise SystemExit("nocam")
-        return _frame(m[0], idx)
-    l, f, r = g(CAM_L), g(CAM_F), g(CAM_R)
-    l = l[28:-28, 416:-416]; f = f[28:-28]; r = r[28:-28, 416:-416]
-    s = cv2.resize(np.concatenate([l, f, r], axis=1), (1024, 256))
-    return torch.from_numpy(s.transpose(2, 0, 1)).float()/255.0
-
-
-def lidar_feat_and_occ(clip, idx):
-    import DracoPy
-    m = glob.glob(f"{ROOT}/lidar/lidar_top_360fov/*/{clip}.lidar_top_360fov.parquet")
-    if not m: raise SystemExit("nolidar")
-    blobs = pq.read_table(m[0], columns=["draco_encoded_pointcloud"]).column(0).to_pylist()
-    pts = np.asarray(DracoPy.decode(blobs[int(len(blobs)*idx)]).points, np.float32)
-    x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
-    a = (z > SPLIT_H) & (z < MAXH)
-    hist, _, _ = np.histogram2d(x[a], y[a], bins=BEV, range=[[LMINX, LMAXX], [LMINY, LMAXY]])
-    occ = float((hist > 0).mean())
-    hist = np.clip(hist, 0, HISTMAX)/HISTMAX
-    return torch.from_numpy(hist[None].astype(np.float32)), occ
-
-
-def status_feat(clip, idx):
-    m = glob.glob(f"{ROOT}/labels/egomotion/*/{clip}.egomotion.parquet")
-    d = pq.read_table(m[0], columns=["timestamp", "x", "y", "vx", "vy", "ax", "ay"]).to_pydict()
-    o = sorted(range(len(d["timestamp"])), key=lambda k: d["timestamp"][k]); k = o[int(len(o)*idx)]
-    return torch.tensor([0., 1., 0., 0., d["vx"][k], d["vy"][k], d["ax"][k], d["ay"][k]], dtype=torch.float32)
 
 
 def ego_dynamics(clip):
@@ -69,26 +30,18 @@ def ego_dynamics(clip):
     return 0.6*min(1.0, A/3.0) + 0.4*min(1.0, C/0.1)
 
 
-def gt_l2(clip, plan):
-    """mean L2 (m) between the 8-pose plan (ego frame) and GT ego future."""
-    m = glob.glob(f"{ROOT}/labels/egomotion/*/{clip}.egomotion.parquet")
-    d = pq.read_table(m[0], columns=["timestamp", "x", "y"]).to_pydict()
-    o = sorted(range(len(d["timestamp"])), key=lambda k: d["timestamp"][k])
-    ts = [d["timestamp"][k] for k in o]; xs = [d["x"][k] for k in o]; ys = [d["y"][k] for k in o]
-    i = len(ts)//2
-    # heading from ~2s of travel
-    j2 = i
-    while j2 < len(ts)-1 and ts[j2] < ts[i]+2_000_000: j2 += 1
-    head = math.atan2(ys[j2]-ys[i], xs[j2]-xs[i])
-    ch, sh = math.cos(-head), math.sin(-head)
+def gt_l2(clip, plan, idx=0.5):
+    """mean L2 (m) between the 8-pose plan (ego frame) and what the human drove from the
+    moment the plan was made."""
+    track = ego_track(ROOT, clip)
+    t0 = scene_time(ROOT, clip, idx)
+    start = at_time(track, t0)
     errs = []
     for k in range(plan.shape[0]):
-        tgt = ts[i] + (k+1)*500_000
-        if tgt > ts[-1]: break
-        jj = i
-        while jj < len(ts)-1 and ts[jj] < tgt: jj += 1
-        dx, dy = xs[jj]-xs[i], ys[jj]-ys[i]
-        ex = ch*dx - sh*dy; ey = sh*dx + ch*dy          # GT in ego frame
+        tgt = t0 + (k+1)*500_000
+        if tgt > track[-1]["timestamp"]: break
+        r = at_time(track, tgt)
+        ex, ey = to_vehicle(start, r["x"]-start["x"], r["y"]-start["y"])
         errs.append(math.hypot(plan[k, 0]-ex, plan[k, 1]-ey))
     return st.mean(errs) if errs else float("nan")
 
@@ -126,6 +79,10 @@ def main():
         if type(mod).__name__ == "DiffMotionPlanningRefinementModule":
             mod.register_forward_hook(lambda m, i, o: cap.update(reg=o[0].detach(), cls=o[1].detach()))
 
+    def inputs(clip, idx):
+        f = features(ROOT, clip, idx)
+        return f["camera_feature"], f["lidar_feature"], f["status_feature"]
+
     def run(cam, lid, sta):
         feats = {"camera_feature": cam[None].cuda(), "lidar_feature": lid[None].cuda(),
                  "status_feature": sta[None].cuda()}
@@ -145,17 +102,18 @@ def main():
     R = {k: [] for k in ["spread", "bl", "bc", "f03", "f07", "rerun", "gtl2", "ego", "occ", "perc"]}
     for n, c in enumerate(clips):
         try:
-            cam5 = camera_feat(c, 0.5); lid5, occ = lidar_feat_and_occ(c, 0.5); sta5 = status_feat(c, 0.5)
+            cam5, lid5, sta5 = inputs(c, 0.5)
         except SystemExit:
             continue
+        occ = float((lid5 > 0).float().mean())                       # share of cells with a point
         sp, plan = run(cam5, lid5, sta5)
         R["spread"].append(sp); R["occ"].append(occ); R["ego"].append(ego_dynamics(c))
         R["gtl2"].append(gt_l2(c, plan)); R["perc"].append(perc.get(c, float("nan")))
         R["bl"].append(run(cam5, torch.zeros_like(lid5), sta5)[0])     # blank lidar
         R["bc"].append(run(torch.zeros_like(cam5), lid5, sta5)[0])     # blank camera
         try:
-            R["f03"].append(run(camera_feat(c, 0.3), lidar_feat_and_occ(c, 0.3)[0], status_feat(c, 0.3))[0])
-            R["f07"].append(run(camera_feat(c, 0.7), lidar_feat_and_occ(c, 0.7)[0], status_feat(c, 0.7))[0])
+            f03, f07 = run(*inputs(c, 0.3))[0], run(*inputs(c, 0.7))[0]
+            R["f03"].append(f03); R["f07"].append(f07)
         except SystemExit:
             R["f03"].append(float("nan")); R["f07"].append(float("nan"))
         R["rerun"].append(run(cam5, lid5, sta5)[0] if n < 12 else float("nan"))

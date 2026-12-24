@@ -165,6 +165,108 @@ def test_unreadable_score_shard_stops_scoring(spark_tables):
     expect(scores.count() == 1, "scoring failed although only optional inputs were absent")
 
 
+def _score_files(cfg, folder, files):
+    """Write `files` = {file name: {column: values}} into the signal folder `folder`."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    path = Path(cfg.nvidia.source_path) / folder
+    path.mkdir(exist_ok=True)
+    for name, columns in files.items():
+        pq.write_table(columns if isinstance(columns, pa.Table) else pa.table(columns), path / name)
+
+
+def test_score_file_without_rows_counts_as_absent(spark_tables, capsys):
+    """A runner that had nothing to score used to leave a file without a single column."""
+    pa = pytest.importorskip("pyarrow")
+    from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, MetadataBackend
+
+    spark, cfg = spark_tables
+    _scoring_inputs(spark, cfg, [("clip-a", 12, 6, "Germany")], conflict=False)
+    _score_files(cfg, ".conflict", {"conflict_shard_00_of_01.parquet": pa.Table.from_pylist([])})
+    _score_files(cfg, ".planning", {"planning_shard_00_of_01.parquet": {
+        "clip_id": pa.array([], pa.string()), "planning_score": pa.array([], pa.float64())}})
+    _score_files(cfg, ".perception", {"bevfusion_shard_00_of_01.parquet": {
+        "clip_id": ["clip-a"], "perception_score": [0.4], "mean_max_conf": [0.7]}})
+    row = EdgeCaseScorer(spark, cfg, MetadataBackend()).score_all_clips().first()
+    expect(row.sensor_covered and row.perception_score == 0.4, f"scored without the other signal: {row}")
+    out = capsys.readouterr().out
+    for name in ("conflict_shard_00_of_01.parquet", "planning_shard_00_of_01.parquet"):
+        expect(any("[WARN]" in line and name in line and "counts as absent" in line for line in out.splitlines()),
+               f"nothing says that {name} is empty:\n{out}")
+    expect("No conflict scores found" in out and "No planning scores found" in out, out)
+
+
+def test_the_log_names_the_score_file_that_counts(spark_tables, capsys):
+    """The last file by name wins. planning/diffusiondrive/finalize.sh relies on it: its
+    *_of_02 files come after the *_of_01 file of planning/runner.py, which goes on
+    counting for the clips that they lack. Where nobody meant it, the log shows it."""
+    from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, MetadataBackend
+
+    spark, cfg = spark_tables
+    clips = [f"clip-{i}" for i in range(4)]
+    _scoring_inputs(spark, cfg, [(c, 12, 6, "Germany") for c in clips])
+    _score_files(cfg, ".planning", {
+        "aborted_run.parquet": {"clip_id": clips[:2], "planning_score": [0.1, 0.1]},
+        "planning_shard_00_of_01.parquet": {"clip_id": clips, "planning_score": [0.2] * 4},
+        "planning_shard_00_of_02.parquet": {"clip_id": clips[:1], "planning_score": [0.3]},
+        "planning_shard_01_of_02.parquet": {"clip_id": clips[2:3], "planning_score": [0.4]},
+    })
+    # shards that share no clip: nothing to choose between, and nothing to say
+    _score_files(cfg, ".sky", {f"sky_{i}.parquet": {"clip_id": [c], "sky_value": [150.0]}
+                               for i, c in enumerate(clips)})
+    scored = _details(EdgeCaseScorer(spark, cfg, MetadataBackend()).score_all_clips())
+    values = [scored[c][1]["sub_scores"]["planning"] for c in clips]
+    expect(values == [0.3, 0.2, 0.4, 0.2], f"planning scores: {values}")
+    out = [line.strip() for line in capsys.readouterr().out.splitlines()]
+    lines = [line for line in out if "several files score the same clips" in line or "values used" in line]
+    expect(lines == [
+        "[INFO] planning scores: several files score the same clips, and the last file by name counts",
+        "aborted_run.parquet: 0 of 2 values used (ignored)",
+        "planning_shard_00_of_01.parquet: 2 of 4 values used",
+        "planning_shard_00_of_02.parquet: 1 of 1 values used",
+        "planning_shard_01_of_02.parquet: 1 of 1 values used",
+    ], f"the log says {lines}")
+
+
+def test_gold_says_when_camera_scores_come_from_swapped_colours(spark_tables, capsys):
+    """Scores of earlier versions stay in use until the runner has replaced them."""
+    pa = pytest.importorskip("pyarrow")
+    from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, MetadataBackend
+
+    spark, cfg = spark_tables
+    clips = ["clip-a", "clip-b"]
+    _scoring_inputs(spark, cfg, [(c, 12, 6, "Germany") for c in clips])
+    scores = {"clip_id": clips, "low_conf": [0.2, 0.9]}
+    kinds = {
+        "2 of 2": scores,                       # a file without the column
+        "1 of 2": {**scores, "bgr_input": pa.array([True, None])},
+        None: {**scores, "bgr_input": pa.array([True, True])},
+    }
+    difficulties = []
+    for swapped, columns in kinds.items():
+        _score_files(cfg, ".camera_perception", {"camera_gated.parquet": columns})
+        spark.catalog.clearCache()
+        scored = EdgeCaseScorer(spark, cfg, MetadataBackend()).score_all_clips().collect()
+        difficulties.append({r.clip_id: r.difficulty_camera for r in scored})
+        said = [line for line in capsys.readouterr().out.splitlines() if "red and blue swapped" in line]
+        if swapped is None:
+            expect(said == [], f"scores from the right colours are reported: {said}")
+        else:
+            expect(len(said) == 1 and f"camera low-confidence scores: {swapped} " in said[0]
+                   and "planning/camera_perception_runner.py" in said[0]
+                   and "planning/write_camera_gated.py" in said[0], f"{swapped}: {said}")
+    expect(difficulties[0] == difficulties[1] == difficulties[2], f"the scores changed: {difficulties}")
+    # the retired scorer writes to .perception, next to BEVFusion, which is no camera detector
+    _score_files(cfg, ".perception", {
+        "bevfusion_shard_00_of_01.parquet": {"clip_id": ["clip-a"], "perception_score": [0.4]},
+        "perception_shard_00_of_01.parquet": {"clip_id": ["clip-b"], "perception_score": [0.4],
+                                              "yolo_model": ["yolov8n.pt"]}})
+    EdgeCaseScorer(spark, cfg, MetadataBackend()).score_all_clips()
+    said = [line for line in capsys.readouterr().out.splitlines() if "red and blue swapped" in line]
+    expect(len(said) == 1 and "perception scores: 1 of 2 " in said[0]
+           and "nvidia_ingestion/camera_perception_scorer.py" in said[0], f"legacy scores: {said}")
+
+
 def test_gold_scoring_reads_bronze_only_when_asked(spark_tables):
     from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, MetadataBackend
 
@@ -195,6 +297,25 @@ def test_other_catalog_errors_do_not_fall_back_to_bronze(spark_tables, monkeypat
     monkeypatch.setattr(spark, "table", flaky)
     with pytest.raises(AnalysisException, match="timed out"):
         EdgeCaseScorer(spark, cfg, MetadataBackend()).score_all_clips()
+
+
+def test_a_silver_view_that_misses_its_table_is_no_reason_to_read_bronze(view_catalog):
+    """Spark names a view whose table is gone with the error of a view that never was."""
+    from pyspark.errors import AnalysisException
+    from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, MetadataBackend
+
+    spark, cfg = view_catalog
+    _scoring_inputs(spark, cfg, [("clip-a", 12, 6, "Germany"), ("broken", 12, 6, "Germany")], silver=False)
+    report = table_name(cfg, "silver", "quality_report")
+    spark.sql(f"CREATE TABLE {report} USING iceberg AS SELECT 'broken' clip_id, 'FAIL' status")
+    spark.sql(f"CREATE VIEW {table_name(cfg, 'silver', 'Clip')} AS SELECT * FROM {table_name(cfg, 'bronze', 'Clip')} "
+              f"WHERE clip_id NOT IN (SELECT clip_id FROM {report})")
+    cfg.nvidia.gold_allow_bronze = True
+    scorer = EdgeCaseScorer(spark, cfg, MetadataBackend())
+    expect([r.clip_id for r in scorer.score_all_clips().collect()] == ["clip-a"], "Silver was not read")
+    spark.sql(f"DROP TABLE {report}")
+    with pytest.raises(AnalysisException, match="quality_report"):
+        scorer.score_all_clips()
 
 
 # Review finding: per-clip backends scored the whole index as sensor-covered
@@ -381,6 +502,142 @@ def test_a_catalog_that_drops_no_view_is_named_with_its_setting(view_catalog, ca
     expect("stale and could not be dropped, RuntimeError: catalog request timed out" in message
            and message.endswith(". Run Gold scoring again.") and "Polaris" not in message,
            f"another failure is put down to the Polaris setting: {message}")
+
+
+def _score_frame(spark, covered=lambda i: True):
+    """Scores 0.0, 0.1 ... 0.9 for clip-0 ... clip-9."""
+    return spark.createDataFrame(
+        [(f"clip-{i}", i / 10, i / 10, i / 10, 0.0, None, "metadata", "{}", "t", covered(i)) for i in range(10)],
+        "clip_id string, difficulty_score double, difficulty_camera double, difficulty_lidar double, "
+        "scene_score double, perception_score double, backend string, detail string, scored_at string, "
+        "sensor_covered boolean",
+    )
+
+
+def _ten_clips(spark, cfg, layer, *names):
+    for name in names:
+        spark.createDataFrame([(f"clip-{i}",) for i in range(10)], "clip_id string").writeTo(
+            table_name(cfg, layer, name)).using("iceberg").create()
+
+
+def _gold(spark, cfg):
+    """{view name: its clips} of the Gold namespace, and the tables next to them."""
+    where = f"{cfg.spark_catalog_name}.{cfg.nvidia.namespace_gold}"
+    views = [r[1] for r in spark.sql(f"SHOW VIEWS IN {where}").collect() if not r[2]]
+    return ({name: sorted(r.clip_id for r in spark.table(f"{where}.{name}").collect()) for name in views},
+            [r[1] for r in spark.sql(f"SHOW TABLES IN {where}").collect()])
+
+
+def test_clips_without_sensor_data_stay_out_of_gold(view_catalog):
+    """Clips that are only in the catalogue have scores, and high ones at night, but
+    nothing on disk. They neither set the threshold nor get into a Gold view."""
+    from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, MetadataBackend
+
+    spark, cfg = view_catalog
+    _ten_clips(spark, cfg, "silver", "Clip")
+    scores = _score_frame(spark, covered=lambda i: i < 8)
+    results = EdgeCaseScorer(spark, cfg, MetadataBackend()).build_gold_subset(scores, top_pct=20.0)
+    views, _ = _gold(spark, cfg)
+    expect(views == {"Clip": ["clip-6", "clip-7"]} and results == {"Clip": 2},
+           f"Gold holds {views}, reported as {results}")
+
+
+def test_gold_views_are_built_over_bronze_only_when_asked(view_catalog):
+    from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, MetadataBackend
+
+    spark, cfg = view_catalog
+    _ten_clips(spark, cfg, "bronze", "Clip", "Camera")
+    scorer = EdgeCaseScorer(spark, cfg, MetadataBackend())
+    with pytest.raises(RuntimeError, match="run the Silver stage first"):
+        scorer.build_gold_subset(_score_frame(spark), top_pct=20.0)
+    views, _ = _gold(spark, cfg)
+    expect(views == {}, f"built without Silver: {views}")
+    cfg.nvidia.gold_allow_bronze = True
+    results = scorer.build_gold_subset(_score_frame(spark), top_pct=20.0)
+    hardest = ["clip-7", "clip-8", "clip-9"]
+    expect(results == {"Camera": 3, "Clip": 3}
+           and _gold(spark, cfg) == ({"Camera": hardest, "Clip": hardest}, ["clip_scores"]),
+           f"over Bronze: {results}, {_gold(spark, cfg)}")
+
+
+def test_silver_with_nothing_but_its_report_counts_as_empty(view_catalog, capsys):
+    """A quality check that crashes leaves Silver with its report and without views."""
+    from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, MetadataBackend
+
+    spark, cfg = view_catalog
+    _ten_clips(spark, cfg, "bronze", "Clip", "Camera")
+    cfg.nvidia.gold_allow_bronze = True
+    scorer = EdgeCaseScorer(spark, cfg, MetadataBackend())
+    scorer.build_gold_subset(_score_frame(spark), top_pct=20.0)
+
+    report = table_name(cfg, "silver", "quality_report")
+    spark.sql(f"CREATE TABLE {report} USING iceberg AS SELECT 'clip-1' clip_id, 'FAIL' status")
+    spark.sql(f"CREATE VIEW {table_name(cfg, 'silver', '_failed_clips')} AS SELECT clip_id FROM {report}")
+    capsys.readouterr()
+    results = scorer.build_gold_subset(_score_frame(spark), top_pct=50.0)
+    out = capsys.readouterr().out
+    before = _gold(spark, cfg)
+    expect(set(before[0]) == {"Camera", "Clip"} and results == {"Camera": 6, "Clip": 6},
+           f"views in Gold: {sorted(before[0])}, reported as {results}")
+    expect("UNFILTERED" in out and "[DROP]" not in out, f"the log says\n{out}")
+
+    scores = table_name(cfg, "gold", "clip_scores")
+    written = spark.sql(f"SELECT count(*) n FROM {scores}.snapshots").first().n
+    cfg.nvidia.gold_allow_bronze = False
+    with pytest.raises(RuntimeError, match="run the Silver stage first"):
+        scorer.build_gold_subset(_score_frame(spark), top_pct=20.0)
+    expect(_gold(spark, cfg) == before
+           and spark.sql(f"SELECT count(*) n FROM {scores}.snapshots").first().n == written,
+           "a run that stopped has changed Gold")
+
+
+def test_a_run_that_can_build_no_view_drops_none(view_catalog, monkeypatch):
+    from nvidia_ingestion.edge_case_scorer import EdgeCaseScorer, GoldViewError, MetadataBackend
+    from nvidia_ingestion.trino_views import ViewWriter
+
+    spark, cfg = view_catalog
+    _ten_clips(spark, cfg, "silver", "Clip", "Camera")
+    scorer = EdgeCaseScorer(spark, cfg, MetadataBackend())
+    scorer.build_gold_subset(_score_frame(spark), top_pct=20.0)
+    spark.sql(f"DROP TABLE {table_name(cfg, 'silver', 'Camera')}")
+
+    def refused(*_args):
+        raise RuntimeError("catalog is read-only")
+
+    monkeypatch.setattr(ViewWriter, "create_or_replace", refused)
+    with pytest.raises(GoldViewError, match="read-only"):
+        scorer.build_gold_subset(_score_frame(spark), top_pct=20.0)
+    where = f"{cfg.spark_catalog_name}.{cfg.nvidia.namespace_gold}"
+    left = sorted(r[1] for r in spark.sql(f"SHOW VIEWS IN {where}").collect() if not r[2])
+    expect(left == ["Camera", "Clip"], f"views in Gold: {left}")
+
+
+def test_gold_without_a_signal_stops_and_names_the_folders(view_catalog, monkeypatch, capsys):
+    """Without traffic conflict and perception scores no clip is a candidate, and Gold would be
+    empty: the usual reason is a dataset folder that is not mounted."""
+    from nvidia_ingestion import edge_case_scorer
+
+    spark, cfg = view_catalog
+    monkeypatch.setattr(edge_case_scorer, "build_spark_session", lambda *_a, **_k: spark)
+    monkeypatch.setattr(edge_case_scorer, "create_namespaces", lambda *_a: None)
+    monkeypatch.setattr(spark, "stop", lambda: None)
+    clips = [(f"clip-{i}", 12, 6, "Germany") for i in range(4)]
+    _scoring_inputs(spark, cfg, clips)
+    _scores, results = edge_case_scorer.run_gold_scoring(cfg, top_pct=50.0)
+    before = _gold(spark, cfg)
+    expect(results["Clip"] == len(before[0]["Clip"]) > 0, f"Gold with scores: {results}, {before}")
+
+    signals = Path(cfg.nvidia.source_path) / ".conflict"
+    signals.rename(signals.with_name("elsewhere"))
+    capsys.readouterr()
+    with pytest.raises(RuntimeError) as stopped:
+        edge_case_scorer.run_gold_scoring(cfg, top_pct=50.0)
+    message = str(stopped.value)
+    expect(f"{signals} (0 parquet files)" in message
+           and f"{signals.with_name('.perception')} (0 parquet files)" in message
+           and "none of the 4 scored clips" in message, f"the error says: {message}")
+    expect("COMPLETE" not in capsys.readouterr().out, "reported as a complete run")
+    expect(_gold(spark, cfg) == before, f"Gold changed: {_gold(spark, cfg)} instead of {before}")
 
 
 # Audit regression M08

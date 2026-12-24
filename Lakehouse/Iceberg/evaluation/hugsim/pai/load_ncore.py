@@ -71,6 +71,13 @@ CAM_MAP = {  # nuScenes order (HUGSIM's AVAILABLE_CAMERAS)
 WLH_TO_LWH = np.array([[0, 1.0, 0, 0], [-1.0, 0, 0, 0], [0, 0, 1.0, 0], [0, 0, 0, 1.0]])
 
 
+def frame_ends(sensor):
+    """End of the exposure (camera) or of the sweep (LiDAR) of every frame, in microseconds. NCore
+    stores uint64, in which an earlier time minus a later one wraps around to a huge number: signed
+    here, so that the nearest frame can also be the earlier one."""
+    return np.asarray(sensor.frames_timestamps_us)[:, 1].astype(np.int64)
+
+
 def get_vertices(dim):
     """HUGSIM's get_vertices: dim = (w, l, h) along the box frame's x, y, z; centred."""
     v = np.zeros((8, 3))
@@ -231,7 +238,7 @@ def main():
     sseg = AuxSseg(a.aux_sseg) if a.aux_sseg else None
     if sseg is not None:
         for nus, s in sensors.items():
-            ts = np.asarray(s.frames_timestamps_us)[:, 1]
+            ts = frame_ends(s)
             lab = rect[nus].labels(sseg.get(CAM_MAP[nus], ts[len(ts) // 2]))
             ego = lab == 19
             run = lambda flags: int(np.argmax(~flags)) if (~flags).any() else len(flags)  # leading run of True
@@ -246,13 +253,13 @@ def main():
 
     # --- samples: every --stride-th front-camera frame; other cameras take their closest frame
     front = sensors["CAM_FRONT"]
-    f_ts = np.asarray(front.frames_timestamps_us)[:, 1]  # end of exposure
+    f_ts = frame_ends(front)
     sample_idx = list(range(0, len(f_ts), a.stride))
     sample_idx = sample_idx[a.start:(None if a.end < 0 else a.end)]
     sample_ts = f_ts[sample_idx]
     cam_frames = {}
     for nus, s in sensors.items():
-        ts = np.asarray(s.frames_timestamps_us)[:, 1]
+        ts = frame_ends(s)
         cam_frames[nus] = [int(np.argmin(np.abs(ts - t))) for t in sample_ts]
     T_front0 = np.asarray(front.get_frames_T_sensor_target("world", np.array([sample_idx[0]])))[0]
     inv_pose = np.linalg.inv(T_front0)
@@ -260,7 +267,7 @@ def main():
     # --- front_info.json + ground_lidar.ply (first LiDAR frame, rig frame)
     T_cam_rig = {nus: np.asarray(s.T_sensor_rig, dtype=np.float64) for nus, s in sensors.items()}
     lid = L.get_lidar_sensor(L.lidar_ids[0])
-    li0 = int(np.argmin(np.abs(np.asarray(lid.frames_timestamps_us)[:, 1] - sample_ts[0])))
+    li0 = int(np.argmin(np.abs(frame_ends(lid) - sample_ts[0])))
     pc = lid.get_frame_point_cloud(li0, motion_compensation=True, with_start_points=False)
     T_lid_rig = np.asarray(lid.T_sensor_rig, dtype=np.float64)
     pts = np.asarray(pc.xyz_m_end, dtype=np.float64) @ T_lid_rig[:3, :3].T + T_lid_rig[:3, 3]
@@ -329,7 +336,7 @@ def main():
             name = f"{k:05d}.jpg"
             cv2.imwrite(os.path.join(a.out, "images", nus, name), cv2.cvtColor(out, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 95])
             if sseg is not None:
-                ts_end = int(np.asarray(s.frames_timestamps_us)[fi, 1])
+                ts_end = int(frame_ends(s)[fi])
                 np.save(os.path.join(a.out, "semantics", nus, f"{k:05d}.npy"), rect[nus].labels(sseg.get(CAM_MAP[nus], ts_end)))
             c2w = inv_pose @ np.asarray(s.get_frames_T_sensor_target("world", np.array([fi])))[0]
             meta["frames"].append({"rgb_path": os.path.join("./images", nus, name), "camtoworld": c2w.tolist(),

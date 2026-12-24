@@ -14,6 +14,9 @@ Cosmos chapters fall back to stills.
   python demo_wall/build_portable.py --clips 800      # exactly ~800 clips
   python demo_wall/build_portable.py --out /tmp/wall  # somewhere else
 
+A build replaces everything in its output folder. With --out, that folder must be new,
+empty, or hold an earlier build and nothing else.
+
 --size / --clips drive how MANY distinct real clips the portable build holds: a
 longer non-repeating loop for a wall that runs for days/weeks. To reach the
 target the builder tops up the clip library by invoking extract_assets.py (needs
@@ -32,7 +35,10 @@ from pathlib import Path
 
 SRC = Path(__file__).resolve().parent          # .../demo_wall
 REPO = SRC.parent                              # .../Iceberg
-OUT = REPO / "demo_wall_portable"
+DEFAULT_OUT = REPO / "demo_wall_portable"
+OUT = DEFAULT_OUT
+README = "README_PORTABLE.txt"                  # in every build, so it also identifies one
+BUILD_ENTRIES = {"css", "js", "assets", "index.html", "run_linux.sh", "run_windows.bat", README}
 CLIPS = SRC / "assets" / "clips"
 MEDIA = SRC / "assets" / "media"
 STATIC_OVERHEAD_MB = 0.6                        # html/css/js + 3 baked frames
@@ -86,12 +92,37 @@ def extract_more(target, extract_args, python):
         return False
 
 
+def check_out():
+    """Stop if OUT holds anything but an earlier build: a build deletes what is in it."""
+    if not OUT.exists():
+        return
+    if not OUT.is_dir():
+        raise SystemExit(f"{OUT} is a file, not a folder; choose another --out.")
+    entries = {p.name for p in OUT.iterdir()}
+    if not entries or OUT == DEFAULT_OUT.resolve():
+        return
+    foreign = sorted(entries - BUILD_ENTRIES)
+    if foreign or README not in entries:
+        found = f"it holds {', '.join(foreign[:5])}" if foreign else f"it has no {README}"
+        raise SystemExit(
+            f"{OUT} is not empty and is not just an earlier build of the portable wall ({found}).\n"
+            "The build would delete everything in it. Name a new or an empty folder with --out.")
+
+
 def build(clips_subset, manifest_meta):
     """Lazy-cloud portable build: tiny manifest.js + one small per-clip cloud
     script each (loaded on demand via <script> injection, file://-safe). Scales
     from dozens to thousands of clips without one giant inlined file."""
-    if OUT.exists():
-        shutil.rmtree(OUT)
+    check_out()
+    OUT.mkdir(parents=True, exist_ok=True)
+    # The README goes last and comes back first, so that the next run recognises the
+    # folder as a build even if this one is interrupted.
+    for old in sorted(OUT.iterdir(), key=lambda p: p.name == README):
+        if old.is_dir() and not old.is_symlink():
+            shutil.rmtree(old)
+        else:
+            old.unlink()
+    (OUT / README).touch()
     (OUT / "css").mkdir(parents=True)
     (OUT / "js").mkdir(parents=True)
     (OUT / "assets" / "clips").mkdir(parents=True)
@@ -148,7 +179,7 @@ def build(clips_subset, manifest_meta):
         "@echo off\r\n"
         "rem Full-screen kiosk on Windows (uses default Chrome install).\r\n"
         'start chrome --kiosk --noerrdialogs --disable-infobars --incognito "file://%~dp0index.html"\r\n')
-    (OUT / "README_PORTABLE.txt").write_text(
+    (OUT / README).write_text(
         "EAD-Data Lakehouse — portable wall display\n"
         "==========================================\n\n"
         "Self-contained. No server, no internet, no install needed.\n\n"
@@ -181,6 +212,7 @@ def main():
     args = ap.parse_args()
 
     OUT = args.out.resolve()
+    check_out()                                 # before an extraction that can take hours
     manifest = read_manifest()
     if manifest is None:
         raise SystemExit(

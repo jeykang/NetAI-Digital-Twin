@@ -38,11 +38,20 @@ dataset loader (ego history to 0.0019 m, decoded pixels to 0).
 
 | term | weight | meaning |
 |---|---|---|
-| NC | multiplier | no at-fault collision over the horizon |
+| NC | multiplier | no at-fault collision from the decision to the end of the horizon, tested every 0.1 s |
 | TTC | 5 | no collision under a 1 s constant-velocity projection |
 | EP | 5 | path length achieved vs the human's, same horizon |
 | HC | 2 | comfort relative to how this clip was actually driven |
-| EC | 2 | comfort against absolute (nuPlan-derived) bounds |
+| EC | 2 | comfort against absolute (nuPlan-derived) bounds, separate ones for speeding up and braking |
+
+An actor counts for neither NC nor TTC when it hits the ego from behind or touches it
+already at the decision. TTC also leaves out every actor that is behind the ego. Behind means
+that the middle of the actor is behind the rear bumper and no part of it more than 0.3 m past
+it. If the middle is within 30 degrees of straight behind (the angle is NAVSIM's), its front
+may be up to 3 m past it. Both rules end where the plan backs up: what it backs into counts. A
+vehicle beside the ego counts as well, whichever of the two changes lanes, because only a map
+could tell. A plan with a waypoint that is not a finite number is recorded as a failed decision
+and not scored.
 
 `MF-PDMS = NC * (5*TTC + 5*EP + 2*HC + 2*EC) / 14`
 
@@ -56,7 +65,14 @@ EPDMS number.
 
 Reference policies exist so a number is interpretable. All rows below are the **same
 60 clips at the same decision points** (`--require-sensors`, which every policy in a
-comparison must use once one of them consumes sensors):
+comparison must use once one of them consumes sensors).
+
+> **All numbers in this section come from version 1 of the evaluator and have to be measured
+> again.** Version 2 (2026-12-23, `evaluator.EVALUATOR_VERSION`) corrects the collision and
+> comfort rules, and the inputs of DiffusionDrive (ego motion, lidar) and `reactive_idm`. The
+> same policy can get another score, so the two versions must not be compared. Result files
+> say which version they are from in `evaluator_version`; files without that column are version
+> 1. `compare_runs.py` does not pair decisions of different versions.
 
 | policy | MF-PDMS | NC | TTC | EP | HC | EC | clips w/ collision |
 |---|---|---|---|---|---|---|---|
@@ -125,9 +141,13 @@ The oracle replays recorded human driving, so its collision rate is a pure false
 positive rate: **1.8% on random clips, 21.7% on the curated slice**. Humans do not
 crash a fifth of the time in dense traffic — on crowded scenes the OBB check
 over-triggers from track jitter and box-size noise, and `metrics.no_collision` uses a
-deliberately simplified at-fault rule (it only excludes strikes from behind, since
-right-of-way needs a map). Read absolute NC against that floor, and prefer
-policy-minus-oracle deltas on the same slice over absolute values.
+deliberately simplified at-fault rule (it only excludes strikes from behind and contact
+that exists at the decision, since right-of-way needs a map). Read absolute NC against that
+floor, and prefer policy-minus-oracle deltas on the same slice over absolute values.
+
+Two errors of version 1 raised that floor, by how much is not known yet: the ego's box was
+centred on the rear axle, about 1.4 m too far back, and an actor that ran into the ego from
+behind counted once it had driven far enough into the ego's box.
 
 ## Usage
 
@@ -153,9 +173,10 @@ python compare_runs.py run_a.parquet run_b.parquet
 python publish.py .results_constant_velocity.parquet --run-id nightly-2026-08-11
 ```
 
-Per-clip comparisons match the scored episode IDs and evaluation settings. For runs that
-scored different subsets of a clip, compare the two `--per-decision` files to use their
-shared decisions. Historical clip averages without episode IDs cannot establish a paired result.
+Per-clip comparisons match the scored episode IDs, the evaluation settings and the version of
+the evaluator (`evaluator_version`). For runs that scored different subsets of a clip, compare
+the two `--per-decision` files to use their shared decisions. Historical clip averages without
+episode IDs cannot establish a paired result.
 
 Cost: ~0.5 s/clip for track-only policies at `--workers 8` (loading is NFS-bound;
 scoring itself is 0.016 s/clip, so workers are near-linear). Alpamayo-1.5-10B is
@@ -165,11 +186,20 @@ model evaluation, or shard it.
 
 A long run keeps what it has scored: every `--checkpoint-s` seconds (default 60) the rows
 so far are saved to `<out>.partial` (and `<per-decision>.partial`), and once more if the
-run is interrupted. The partial files are ordinary Parquet, carry that suffix so a
-`*.parquet` glob does not pick them up, and are removed when the final files exist. A
-decision on which the policy or a metric raises is skipped rather than ending the run;
-the run metadata counts these in `decisions_failed` and keeps the first 50 in `failures`.
-There is no resume: a restarted run scores every clip again.
+run is interrupted. A periodic save that fails, on a full disk for example, is reported and
+tried again after the next interval; the run goes on. The partial files are ordinary
+Parquet, carry that suffix so a `*.parquet` glob does not pick them up, and are removed when
+the final files exist. A partial file from an earlier run that did not finish is overwritten
+by the first save of the next run with the same `--out`; a run too short to save leaves it
+and says so. A decision on which the policy or a metric raises is skipped rather than ending
+the run; the run metadata counts these in `decisions_failed` and keeps the first 50 in
+`failures`. There is no resume: a restarted run scores every clip again.
+
+The NVIDIA adapter leaves out clips that were withdrawn from the dataset. It reads them from
+`nvidia_ingestion/withdrawn.py` and `withdrawn_clips.csv` and stops when these are not next to
+`evaluation/`: mount or copy `Lakehouse/Iceberg` as a whole, or at least these two files. The
+list of clips on disk is cached in `evaluation/.clip_list.json`, separately for each dataset
+root; delete that file after the dataset has changed.
 
 ## Adding a dataset
 
@@ -179,8 +209,11 @@ The pipeline is multi-dataset by construction: metrics and evaluator see only
 register it in `adapters.ADAPTERS`. Required source data is only **actor tracks and
 ego poses**, which every AV dataset has.
 
-The one thing an adapter must get right is the frame convention: ego poses and
-actor boxes in a single per-clip world frame, metres, yaw CCW from +x. Datasets that
+The one thing an adapter must get right is the frame convention: ego poses, ego
+velocity and actor boxes in a single per-clip world frame, metres, yaw CCW from +x, and the
+ego's acceleration in the vehicle's own frame. If the poses are those of the rear axle, as in
+NVIDIA PhysicalAI, `Scenario.ego_center` has to say how far ahead of it the middle of the
+vehicle is. Datasets that
 store actors in a per-timestamp rig frame (NVIDIA PhysicalAI does) must lift each
 box using the ego pose at *that box's* reference timestamp — see
 `NvidiaAdapter._agents`.
@@ -210,8 +243,8 @@ decision window (`harness.decision_times`), Cosmos augmentation window
 (`cosmos_augmentation/batch_manifest.json`) and NuRec scene, each tagged with a
 `scenario_id` = recording condition × augmentation × serving mode. Writes
 `user_data/episodes_*.parquet`; `nvidia_ingestion/build_episode_tables.py` lands them
-as `nvidia_gold.episode` and `nvidia_gold.scenario`. Slice roots need
-`--clips-file`, because the adapter's clip list is a cache of the on-disk dataset.
+as `nvidia_gold.episode` and `nvidia_gold.scenario`. `--clips-file`
+limits it to the clips of a manifest.
 
 The curation-axis runners (`planning/conflict_runner.py`, `behavioral_runner.py`,
 `camera_perception_runner.py`) take `NFS_ROOT=<dir>` to score a slice such as

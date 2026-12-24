@@ -22,6 +22,8 @@ Supports two modes:
   - "view": Creates SQL views only (zero storage overhead)
 """
 
+import sys
+from functools import reduce
 from typing import Dict, List, Optional
 
 from pyspark.sql import DataFrame, SparkSession
@@ -37,7 +39,71 @@ from pyspark.sql.functions import (
 from kaist_ingestion.config import KAISTConfig, apply_ad_table_optimizations
 
 from .benchmark import BenchmarkTracker
+from .catalog_errors import is_absent
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
+from .trino_views import CatalogViews
+
+
+def quoted(column: str) -> str:
+    return "`" + column.replace("`", "``") + "`"
+
+
+def named_columns(spark: SparkSession, table: str, alias: str) -> str:
+    """The columns of *table* as `alias.column, ...`, for the SELECT of a stored view.
+
+    An Iceberg view runs its text again on every read and gives the results its own
+    column names by position. With SELECT * a layer below that was rebuilt in another
+    column order would put the values under the wrong names, without an error.
+    """
+    return ", ".join(f"{alias}.{quoted(c)}" for c in spark.table(table).columns)
+
+
+def stores_clip_id(spark: SparkSession, table: str) -> bool:
+    """Whether a raw Bronze table holds the clip of its rows in a column. If not, Silver takes it
+    from the names of the files. Raises RuntimeError for a column without a single clip."""
+    bronze = spark.table(table)
+    if "clip_id" not in bronze.columns:
+        return False
+    if bronze.where("clip_id IS NOT NULL").isEmpty() and not bronze.isEmpty():
+        # A copying load adds the column at its beginning and fills it with its last step.
+        raise RuntimeError(
+            f"{table} has a clip_id column without a single value, as a load leaves it that was "
+            f"killed. Load the table again (python -m nvidia_ingestion.nvidia_runner bronze) or "
+            f"register its files again (python -m nvidia_ingestion.register_bronze nfs, or fuse)")
+    return True
+
+
+def radar_union_sql(spark: SparkSession, tables: Dict[str, str]) -> str:
+    """UNION ALL over radar tables, given as {full table name: sensor name}.
+
+    UNION ALL pairs columns by position, and radar tables are not all laid out alike:
+    one loaded from the archives ends in clip_id, sensor_name, a registered one in
+    sensor_name, clip_id, and a sensor may lack a column that the others have. So every
+    SELECT names the same columns in the same order, with NULL for a column its sensor
+    lacks and a cast where another sensor has a wider type.
+    """
+    frames = {table: spark.table(table) for table in tables}
+    combined = reduce(
+        lambda a, b: a.unionByName(b, allowMissingColumns=True),
+        [frame if "sensor_name" in frame.columns
+         else frame.withColumn("sensor_name", lit(tables[table]))
+         for table, frame in frames.items()])
+
+    selects = []
+    for table, sensor in tables.items():
+        own = {f.name.lower(): f.dataType for f in frames[table].schema}
+        columns = []
+        for field in combined.schema:
+            name, dtype = quoted(field.name), field.dataType.simpleString()
+            if field.name.lower() not in own:
+                value = f"'{sensor}'" if field.name == "sensor_name" else f"CAST(NULL AS {dtype})"
+            elif own[field.name.lower()] != field.dataType:
+                value = f"CAST({name} AS {dtype})"
+            else:
+                value = name
+            columns.append(f"{value} AS {name}")
+        selects.append(f"SELECT {', '.join(columns)} FROM {table}")
+    return " UNION ALL ".join(selects)
 
 
 class NvidiaGoldBuilder:
@@ -59,10 +125,12 @@ class NvidiaGoldBuilder:
         self.spark = spark
         self.config = config
         self.cat = config.spark_catalog_name
+        self.bronze_ns = config.nvidia.namespace_bronze
         self.silver_ns = config.nvidia.namespace_silver
         self.gold_ns = config.nvidia.namespace_gold
         self.tracker = tracker
         self.view_mode = config.nvidia.gold_mode == "view"
+        self._views = CatalogViews(spark)
         self._opt_cfg = KAISTConfig(
             write_distribution_mode=config.nvidia.write_distribution_mode,
             snapshot_min_to_keep=config.nvidia.snapshot_min_to_keep,
@@ -70,7 +138,9 @@ class NvidiaGoldBuilder:
         )
 
     def _silver(self, t: str) -> str:
-        return f"{self.cat}.{self.silver_ns}.{t}"
+        """The full name of a Silver object. A Silver view that shows values under the wrong
+        names is refused: Gold would store them that way."""
+        return self._views.rightly_named(f"{self.cat}.{self.silver_ns}.{t}")
 
     def _gold(self, t: str) -> str:
         return f"{self.cat}.{self.gold_ns}.{t}"
@@ -83,8 +153,9 @@ class NvidiaGoldBuilder:
 
         With NVIDIA_SILVER_MODE=view (the default) the Silver sensor objects are
         Iceberg views, and SHOW TABLES on an Iceberg catalog lists tables only, so
-        the two listings are combined. A listing the catalog cannot give (no such
-        namespace, no view support) counts as empty and is reported.
+        the two listings are combined. A listing that cannot exist (no such namespace,
+        no view support) counts as empty and is reported. Any other failure is raised:
+        Gold tables built from half a listing would lack sensors without saying so.
         """
         namespace = f"{self.cat}.{self.silver_ns}"
         names = set()
@@ -92,6 +163,8 @@ class NvidiaGoldBuilder:
             try:
                 rows = self.spark.sql(f"{statement} IN {namespace}").collect()
             except Exception as exc:
+                if not (is_absent(exc, namespace) or "does not support views" in str(exc)):
+                    raise
                 print(f"  [WARN] {statement} IN {namespace}: {type(exc).__name__}: "
                       f"{str(exc).splitlines()[0][:160]}")
                 continue
@@ -132,6 +205,24 @@ class NvidiaGoldBuilder:
         self.spark.sql(f"CREATE OR REPLACE VIEW {full} AS {sql}")
         return self.spark.table(full).count()
 
+    def _skip(self, sensor: str, wanted: str = "") -> int:
+        """Leave a Gold table out because the dataset has no data of this sensor. Raises
+        RuntimeError when Bronze has some, and only the view in Silver is missing."""
+        namespace = f"{self.cat}.{self.bronze_ns}"
+        held = sorted(r[1] for r in self.spark.sql(f"SHOW TABLES IN {namespace}").collect()
+                      if r[1].startswith(sensor))
+        if held:
+            advice = ("build Silver first (python -m nvidia_ingestion.nvidia_runner silver)"
+                      if not wanted or wanted in held else
+                      "take the mode that fits (--lidar-mode or NVIDIA_LIDAR_MODE): blob reads lidar, "
+                      "and decoded reads lidar_decoded, which only nvidia_runner bronze and all can fill")
+            raise RuntimeError(f"Silver has no {wanted or sensor}, but {namespace} has "
+                               f"{', '.join(held)}: {advice}")
+        print(f"  [SKIP] neither Silver nor Bronze has {sensor} data")
+        if self.tracker:
+            self.tracker.end(rows_out=0)
+        return 0
+
     # -- gold table builders -------------------------------------------------
 
     def build_lidar_with_ego(self) -> int:
@@ -143,10 +234,13 @@ class NvidiaGoldBuilder:
         lidar_tbl = ("lidar_decoded"
                       if self.config.nvidia.lidar_mode == "decoded"
                       else "lidar")
+        if lidar_tbl not in self._silver_objects():
+            return self._skip("lidar", lidar_tbl)
 
         if self.view_mode:
+            columns = named_columns(self.spark, self._silver(lidar_tbl), "l")
             sql = (
-                f"SELECT l.*, e.ego_sample_count, e.ego_trajectory "
+                f"SELECT {columns}, e.ego_sample_count, e.ego_trajectory "
                 f"FROM {self._silver(lidar_tbl)} l "
                 f"LEFT JOIN ("
                 f"  SELECT clip_id, "
@@ -184,7 +278,7 @@ class NvidiaGoldBuilder:
         for table in ("data_collection", "sensor_presence", "vehicle_dimensions"):
             other = self._read_silver(table)
             # The index owns shared attributes such as split and chunk.
-            columns = [name for name in other.columns if name not in df.columns]
+            columns = [quoted(name) for name in other.columns if name not in df.columns]
             df = df.join(other.select("clip_id", *columns), on="clip_id", how="left")
 
         rows_out = self._write_gold(df, "sensor_fusion_clip", partition_by=["split"])
@@ -202,32 +296,11 @@ class NvidiaGoldBuilder:
         # Discover radar tables and views in silver
         radar_tables = [t for t in self._silver_objects() if t.startswith("radar_")]
         if not radar_tables:
-            print("  [SKIP] no radar tables or views found in silver")
-            if self.tracker:
-                self.tracker.end(rows_out=0)
-            return 0
+            return self._skip("radar")
 
         if self.view_mode:
-            # Build a SQL UNION ALL view
-            # Silver radar views already include sensor_name, so don't add it again
-            unions = []
-            for rt in radar_tables:
-                # Check if silver view already has sensor_name
-                try:
-                    cols = [f.name for f in self.spark.table(self._silver(rt)).schema]
-                    has_sensor = "sensor_name" in cols
-                except Exception:
-                    has_sensor = False
-                if has_sensor:
-                    unions.append(f"SELECT * FROM {self._silver(rt)}")
-                else:
-                    sensor_name = rt.replace("radar_", "", 1)
-                    unions.append(
-                        f"SELECT *, '{sensor_name}' AS sensor_name "
-                        f"FROM {self._silver(rt)}"
-                    )
-            union_sql = " UNION ALL ".join(unions)
-
+            union_sql = radar_union_sql(self.spark, {
+                self._silver(rt): rt.replace("radar_", "", 1) for rt in radar_tables})
             sql = (
                 f"SELECT r.*, e.ego_sample_count "
                 f"FROM ({union_sql}) r "
@@ -315,3 +388,5 @@ if __name__ == "__main__":
     for table, count in results.items():
         status = "+" if count >= 0 else "-"
         print(f"  {status} {table}: {count} rows")
+    if min(results.values()) < 0:
+        sys.exit(1)

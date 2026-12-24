@@ -30,13 +30,14 @@ Usage:
 """
 
 import json
+import os
 import sys
 import time
 import requests
 
 SUPERSET_URL = "http://localhost:8088"
 USERNAME = "admin"
-PASSWORD = "admin"
+PASSWORD = os.environ.get("SUPERSET_ADMIN_PASSWORD") or "admin"
 DATABASE_ID = 1  # Pre-existing Trino connection
 
 
@@ -54,6 +55,9 @@ def init_session():
         "username": USERNAME, "password": PASSWORD,
         "provider": "db", "refresh": True,
     })
+    if r.status_code == 401:
+        sys.exit(f"Superset refused the password of the user {USERNAME}. It is taken from the environment\n"
+                 "variable SUPERSET_ADMIN_PASSWORD (default: admin). Set it to the value in your .env file.")
     r.raise_for_status()
     access_token = r.json()["access_token"]
 

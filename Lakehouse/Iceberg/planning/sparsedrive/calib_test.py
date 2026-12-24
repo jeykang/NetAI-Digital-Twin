@@ -15,7 +15,7 @@ from mmcv import Config
 from mmcv.runner import load_checkpoint
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_one_clip import (CFG, CKPT, H, W, CAM_ORDER, load_frame,
+from test_one_clip import (CFG, CKPT, H, W, CAM_ORDER, load_frame, frame_time,
                            build_ego_status, placeholder_projection)
 
 
@@ -60,12 +60,12 @@ def real_projection(clip_id, root):
 
 
 def run(model, clip_id, root, proj):
-    imgs = []
+    imgs, videos = [], []
     for _n, sensor, _y in CAM_ORDER:
         m = glob.glob(f"{root}/camera/{sensor}/*/{clip_id}.{sensor}.mp4")
-        imgs.append(load_frame(m[0]))
+        videos.append(m[0]); imgs.append(load_frame(m[0]))
     egop = glob.glob(f"{root}/labels/egomotion/*/{clip_id}.egomotion.parquet")
-    ego_status, cmd, t = build_ego_status(egop[0])
+    ego_status, cmd, t = build_ego_status(egop[0], frame_time(videos[0]))   # the front camera
     dev = "cuda:0"
     img = torch.from_numpy(np.stack(imgs)[None]).float().to(dev)
     data = dict(

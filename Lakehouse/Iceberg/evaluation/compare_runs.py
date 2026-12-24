@@ -9,6 +9,7 @@ paired test on identical decisions within each clip, with a CI.
 
 For partial overlap, pass the two files produced with run_eval.py --per-decision.
 Clip aggregates can be compared when they record exactly the same scored episodes.
+Both runs must come from the same version of the evaluation (evaluator.EVALUATOR_VERSION).
 """
 import random
 import statistics as st
@@ -28,10 +29,15 @@ def load(p):
     return by_clip, (rows[0]["policy"] if rows else p)
 
 
+def version(row):
+    """The evaluator.EVALUATOR_VERSION that scored a row; files from before it existed are 1."""
+    return int(row.get("evaluator_version") or 1)
+
+
 def paired_scores(a, b):
     """Take per-clip means over the same decisions in both files."""
     def settings(row):
-        return (row.get("dataset"), row.get("horizon_s"), row.get("dt_s"))
+        return (row.get("dataset"), row.get("horizon_s"), row.get("dt_s"), version(row))
 
     if "episode_id" in a[0] and "episode_id" in b[0]:
         left = {(row["episode_id"], settings(row)): row for row in a}
@@ -61,7 +67,13 @@ def main():
     pairs = [pair for c in shared if (pair := paired_scores(A[c], B[c])) is not None]
     print(f"===== PAIRED: {na} vs {nb}  ({len(pairs)}/{len(shared)} shared clips matched) =====")
     if not pairs:
-        print("No verifiable paired decisions. Use per-decision files from both runs for partial windows.")
+        va, vb = ({version(row) for rows in run.values() for row in rows} for run in (A, B))
+        if not va & vb:
+            print(f"The runs were scored by different versions of the evaluation ({sorted(va)} and "
+                  f"{sorted(vb)}), so their scores say nothing about the policies. Run the older one "
+                  "again with run_eval.py.")
+        else:
+            print("No verifiable paired decisions. Use per-decision files from both runs for partial windows.")
         return
     for k in KEYS:
         da = [a[k] for a, _ in pairs]

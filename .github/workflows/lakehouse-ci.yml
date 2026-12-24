@@ -20,8 +20,9 @@ jobs:
         with: { python-version: "3.12" }
       # Helm and PyYAML are for the chart tests in tests/audit/test_deployment.py: they
       # render the chart and check what it ships, and they are skipped without either.
+      # So is the test of superset/reencrypt_secrets.py without the packages in the last line.
       - uses: azure/setup-helm@v4
-      - run: pip install ruff pytest pyyaml
+      - run: pip install ruff pytest pyyaml sqlalchemy sqlalchemy-utils cryptography
       - name: ruff (errors-only, per ruff.toml)
         run: ruff check .
       - name: pytest (config resolution — no Spark / no live services)

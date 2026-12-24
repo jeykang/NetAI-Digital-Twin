@@ -12,7 +12,7 @@ import numpy as np, torch, statistics as st
 import pyarrow.parquet as pq
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_one_clip import (CKPT, camera_feature, lidar_feature, status_feature)
+from test_one_clip import CKPT, features
 
 
 def ego_dynamics(root, clip):
@@ -61,11 +61,7 @@ def main():
     spreads, ents, endpts, egos = [], [], [], []
     for c in clips:
         try:
-            feats = {
-                "camera_feature": camera_feature(root, c)[None].cuda(),
-                "lidar_feature": lidar_feature(root, c)[None].cuda(),
-                "status_feature": status_feature(root, c)[None].cuda(),
-            }
+            feats = {k: v[None].cuda() for k, v in features(root, c).items()}
             with torch.no_grad():
                 out = agent.forward(feats)
         except SystemExit:

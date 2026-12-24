@@ -466,14 +466,16 @@ reconstruction:
 3. *Neither constant velocity held its speed.* HUGSIM's client re-read the simulator's speed each
    step and drifted up with the controller (5.0 → 7.4 m/s on a07e81de); AlpaSim's braked at
    handover, because AlpaSim reports zero speed during the recorded warm-up and our policy bridge
-   passed it on (`ALPASIM.md`, Batch 2 correction; bridge fixed). The HUGSIM client now holds the
+   passed it on (`ALPASIM.md`, corrections under Batch 2). The HUGSIM client now holds the
    recorded speed at handover (`--hold-speed`).
 One difference is definitional and stays: AlpaSim's off-road check uses map lanes and road edges,
 HUGSIM's the reconstructed road surface, so a drift that crosses a lane edge on a wide road fails
 in AlpaSim only (constant velocity on 0ec48454). The comparison is reported under both protocols:
 the original runs (`compare_simulators.py --protocol original`) and the corrected ones
 (`--protocol warmup`: HUGSIM episodes in `runs/pai_cvwu_ltf/` and `runs/pai_vavam_front100wu_s*_ltf/`,
-AlpaSim constant velocity in `alpasim/runs/<short>_nvidia_cv2/`; run by `../rerun_after_fixes.sh`).
+AlpaSim constant velocity in `alpasim/runs/<short>_nvidia_cv3/`; run by `rerun_after_fixes.sh`. The
+runs `<short>_nvidia_cv2` came from a bridge that still handed over zero speed, `ALPASIM.md`, and
+do not count).
 The verdict and location rules above are unchanged.
 
 Two follow-ups from the first warm-up episodes (2026-10-07): the first version of the warm-up aimed

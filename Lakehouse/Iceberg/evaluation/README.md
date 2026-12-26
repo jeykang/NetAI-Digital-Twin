@@ -264,6 +264,7 @@ because its clips are not in the on-disk subset.
 | `run_eval.py` | CLI |
 | `publish.py` | optional Iceberg write (`eval.policy_runs`) |
 | `BENCHMARKS.md` | recorded scores, cost and resources per run; model-availability notes |
+| `PROVING_GROUND.md` | gap analysis and implementation plan: from these parts to one evaluation system on Gold |
 | `materialize.py` | serve a Gold selection in a serving mode (openloop / nurec / ncore) |
 | `skip.py` | validation-budget screen: features / fit / select |
 | `episodes.py` | scenario × episode rows for Iceberg (`nvidia_ingestion/build_episode_tables.py`) |

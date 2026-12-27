@@ -342,6 +342,18 @@ class DatasetAdapter(Protocol):
     Whatever else the dataset has goes into the optional fields of Scenario and ClipInfo, and
     its sheet in registry/datasets/ says so: policies are matched against that (registry.py).
     What is missing stays None. An adapter does not make it up.
+
+    What is computed about all clips of a dataset, Gold's signals for one (planning/signals.py), asks for no more
+    than that. These help it, if there are any:
+
+      root            the folder of the dataset, also the one for the files with its signals. An adapter that reads
+                      files takes it as its argument `root`
+      front_camera    the name of the camera that looks ahead, the widest one of several
+      vulnerable      the classes of vulnerable road users among those of the dataset, if they are not VRU_CLASSES
+      rare            the classes that are seldom seen (planning/behavioral_runner.py)
+      blocked()       clips that must not be read although their files are there
+      boxes(fields)   where many clips lie in one file: the boxes of one clip after the other, see planning/signals.py
+      front_videos()  {clip id: path}, where the front camera has a video file for each clip
     """
 
     name: str

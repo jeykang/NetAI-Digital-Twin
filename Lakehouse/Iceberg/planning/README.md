@@ -12,9 +12,11 @@ The folder holds two things:
 
 ## Difficulty signals
 
-They run on the host, from `Lakehouse/Iceberg`, in this order. `NFS_ROOT` names the
-dataset root. Without it they use `netai-e2e/nvidia-physicalai-av-subset` in that folder;
-the first three prefer `/mnt/netai-e2e/nvidia-physicalai-av-subset` where it exists.
+They run on the host, from `Lakehouse/Iceberg`, in this order. They know no dataset: its adapter
+(`evaluation/adapters.py`) hands them the boxes and the pictures. Without options they score NVIDIA's
+dataset. `--root` or `NFS_ROOT` names its folder. Without either it is the one the adapter knows: `AV_ROOT`,
+else `/mnt/netai-e2e/nvidia-physicalai-av-subset` where that exists, else
+`netai-e2e/nvidia-physicalai-av-subset` in `Lakehouse/Iceberg`.
 
 ```bash
 python3 planning/conflict_runner.py             # .conflict/           traffic conflict, the behavioral axis of Gold
@@ -22,6 +24,19 @@ python3 planning/behavioral_runner.py           # .behavioral/         tells emp
 python3 planning/camera_perception_runner.py    # .camera_perception/camera_perception.parquet  (GPU)
 python3 planning/write_camera_gated.py          # .camera_perception/camera_gated.parquet       camera axis of Gold
 ```
+
+One more belongs to them, `python -m nvidia_ingestion.sky_brightness_runner`: it writes `.sky/`, how dark it is in
+the pictures. Without it, Gold takes the darkness from the clip's date, hour and country.
+
+For another dataset, name it. The folder is the one its signal files go to, and Gold reads them from there:
+
+```bash
+python3 planning/conflict_runner.py --dataset synthetic --root /tmp/synthetic
+```
+
+An adapter that serves the evaluation serves these programs too; two of them also need the name of its front camera
+(`front_camera`). `scenario.DatasetAdapter` lists what else an adapter can offer so that a run over many clips is
+faster. `write_camera_gated.py` reads only the signal files, so it takes the folder from `NFS_ROOT`.
 
 Then run Gold scoring again (`nvidia_ingestion/run_gold_score.py`, in the Spark
 container). All scores are ranks or are ranked over all clips, so a signal that changes
@@ -40,7 +55,10 @@ python3 planning/analyze_camera_perception.py
 
 What to know about them:
 
-- **The label archives must stay zips.** The first two programs read
+- **The traffic conflict also names a moment.** `peak_us` is when the load on the road ahead is highest, on the clock
+  of the clip. A test of a driving policy starts shortly before it (`evaluation/README.md`, "Suites"). Files from
+  before this column stay valid; run `conflict_runner.py` again to get the moments. The scores do not change by that.
+- **NVIDIA's label archives must stay zips.** The first two programs read
   `labels/obstacle.offline/obstacle.offline.chunk_*.zip`. They do not find extracted labels.
 - **A run never makes a file smaller by accident.** Without input, or if nothing can be
   scored, the stored file stays as it is. If some clips cannot be scored, they keep their

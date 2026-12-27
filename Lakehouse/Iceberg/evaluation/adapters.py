@@ -49,6 +49,14 @@ class LabelsMissing(LookupError):
     """A clip has no usable labels of the other road users. An empty road is not that."""
 
 
+def _in_archive(archive: zipfile.ZipFile, member: str) -> pq.ParquetFile:
+    """A Parquet file in a ZIP archive. From a BytesIO, Arrow sometimes aborts the process when it ends
+    (nvidia_ingestion/parquet_in_zip.py)."""
+    own = pa.BufferOutputStream()
+    own.write(archive.read(member))
+    return pq.ParquetFile(pa.BufferReader(own.getvalue()))
+
+
 class NvidiaAdapter:
     """NVIDIA PhysicalAI AV.
 
@@ -198,12 +206,8 @@ class NvidiaAdapter:
             raise LabelsMissing(f"there is no {archive}")
         try:
             with zipfile.ZipFile(archive) as zf:
-                data = zf.read(name) if name in zf.namelist() else None
-            if data is not None:
-                # From a BytesIO, Arrow sometimes aborts the process when it ends (nvidia_ingestion/parquet_in_zip.py).
-                own = pa.BufferOutputStream()
-                own.write(data)
-                return pq.read_table(pa.BufferReader(own.getvalue())).to_pydict()
+                if name in zf.namelist():
+                    return _in_archive(zf, name).read().to_pydict()
         except Exception as error:
             raise LabelsMissing(f"{name} in {archive} cannot be read: "
                                 f"{type(error).__name__}: {error}") from error
@@ -237,6 +241,50 @@ class NvidiaAdapter:
             tracks[k].sort(key=lambda b: b.t_us)
         return tracks
 
+    # ── for what is computed about all clips (planning/signals.py) ────────────
+    front_camera = "camera_front_wide_120fov"
+    vulnerable = frozenset({"person", "rider", "stroller", "animal"})       # of this dataset's class names
+    _BOX_COLUMNS = {"t": "timestamp_us", "track": "track_id", "x": "center_x", "y": "center_y", "cls": "label_class"}
+
+    def boxes(self, fields: Sequence[str]):
+        """The boxes of one clip after the other, with each label archive opened once. They are stored as seen from
+        the vehicle, so that a clip needs no ego motion for this."""
+        folder = f"{self.root}/labels/obstacle.offline"
+        archives = sorted(glob.glob(f"{folder}/obstacle.offline.chunk_*.zip"))
+        if not archives:
+            raise FileNotFoundError(f"no label archives obstacle.offline.chunk_*.zip in {folder} (the labels are read "
+                                    "out of the zip files, extracted ones are not found)")
+
+        def read(archive, member):
+            try:
+                file = _in_archive(archive, member)
+                there = set(file.schema_arrow.names)
+                names = {field: self._BOX_COLUMNS[field] for field in fields if self._BOX_COLUMNS[field] in there}
+                table = file.read(columns=list(names.values()))
+                return {field: table.column(name).to_pylist() for field, name in names.items()}
+            except Exception as error:
+                return error
+
+        for path in archives:
+            try:
+                archive = zipfile.ZipFile(path)
+            except Exception as error:
+                yield os.path.basename(path), error
+                continue
+            with archive:
+                for member in archive.namelist():
+                    if member.endswith(".parquet"):
+                        clip_id = os.path.basename(member).split(".", 1)[0]
+                        yield clip_id, None if clip_id in self._blocked else read(archive, member)
+
+    def front_videos(self) -> Dict[str, str]:
+        """{clip: its video of the front camera}, in the order of the files."""
+        folder = f"{self.root}/camera/{self.front_camera}"
+        found = sorted(glob.glob(f"{folder}/*/*.{self.front_camera}.mp4"))
+        if not found:
+            raise FileNotFoundError(f"no videos under {folder}/<chunk>/ (is the dataset mounted?)")
+        return {os.path.basename(path).split(".", 1)[0]: path for path in found}
+
     # ── entry point ──────────────────────────────────────────────────────────
     def load(self, clip_id: str) -> Optional[Scenario]:
         if clip_id in self.blocked():
@@ -261,7 +309,7 @@ class NvidiaAdapter:
                "camera_rear_left_70fov", "camera_rear_right_70fov",
                "camera_rear_tele_30fov")
 
-    def sensor_span(self, clip_id: str, camera: str = "camera_front_wide_120fov"):
+    def sensor_span(self, clip_id: str, camera: str = front_camera):
         """(first, last) camera timestamp for a clip, from the .timestamps sidecar."""
         ch = self._chunk(clip_id)
         if ch is None:

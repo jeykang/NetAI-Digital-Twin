@@ -1,173 +1,131 @@
 #!/usr/bin/env python3
-"""Agent-conflict difficulty sub-score (production) — GPU-free, obstacle.offline.
+"""Traffic conflict, one of Gold's signals: how much traffic is close ahead of the vehicle, and when most. GPU-free.
 
-Validated facet (VALIDITY_REPORT-style battery: scene-driven; OOD AUC ~0.65,
-the best of the conflict variants = simple forward-zone proximity). Computes,
-per clip, the forward-zone (x in [0,40] m, |y| < 8 m, rig frame) inverse-distance
-agent load, averaged over 3 decision times (obstacle.offline is per-track time
-series → reconstruct each time by each track's nearest detection within 0.1 s),
-then rank-normalizes to [0,1].
+For every clip it adds up 1 / (1 + distance) over everybody in the zone ahead (less than 40 m ahead of the vehicle and
+less than 8 m to either side) at three moments of the clip, and takes the mean. Boxes come one track at a time and not
+in frames, so at each moment every track counts with its box that is closest in time, if that is within 0.1 s. The
+score is the rank of that load among all clips, from 0 to 1. Of the variants that were compared, this simple one
+agreed best with the clips that NVIDIA lists as out of distribution (AUC about 0.65).
 
-Writes <NFS>/.conflict/conflict_shard_00_of_01.parquet
-  (clip_id, conflict_score in [0,1], conflict_load), read by
-  edge_case_scorer._load_conflict_scores. Detachable (same contract as
-  perception/planning): removal = delete this + the loader hook + the weight.
+Writes <root>/.conflict/conflict_shard_00_of_01.parquet:
+  clip_id, conflict_load, conflict_score   read by nvidia_ingestion/edge_case_scorer.py
+  scored_at
+  peak_us, peak_load   the moment with the highest load, on the clock of the clip, looked at every 0.1 s, and the load
+                       then. A test of a policy starts shortly before it. The zone is wider than the lane, so on a road
+                       with two directions it can be the moment at which somebody comes the other way. No moment if
+                       nobody was ever ahead, or if the row is from before this column
 
-A clip whose label file cannot be read, or is not there, keeps the load of an earlier
-run (its scored_at tells which). The scores are ranks and are computed again over all
-rows. With unreadable label files the run ends with exit code 1 and names them; without
-any label archive, or if nothing can be scored, the file stays as it is.
+A clip whose labels cannot be read, or are not there, keeps the row of an earlier run (its scored_at tells which). The
+scores are ranks and are computed again over all rows. With unreadable labels the run ends with exit code 1 and names
+them; without any labels, or if nothing can be scored, the file stays as it is.
+
+It runs on every dataset with an adapter (signals.py).
 """
-import glob, math, os, statistics as st, sys, time, zipfile
-import pyarrow as pa, pyarrow.parquet as pq
+import math, os, statistics as st, sys, time
+import pyarrow as pa
 
-# Clips withdrawn upstream, or on disk without an index entry, are not read
-# (nvidia_ingestion/withdrawn.py: plain Python, no Spark).
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO not in sys.path:
     sys.path.append(_REPO)
-from nvidia_ingestion.parquet_in_zip import read_from_zip  # noqa: E402
-from nvidia_ingestion.withdrawn import withdrawn_clip_ids  # noqa: E402
+from planning import signals  # noqa: E402
 
-_C = "/mnt/netai-e2e/nvidia-physicalai-av-subset"
-# NFS_ROOT overrides the dataset root (same knob as write_camera_gated.py), so the
-# axis can be scored over a local slice such as evaluation/.av_slice_nurec.
-ROOT = os.environ.get("NFS_ROOT") or (_C if os.path.isdir(_C) else os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "..", "netai-e2e", "nvidia-physicalai-av-subset"))
-OO = f"{ROOT}/labels/obstacle.offline"
-OUT = f"{ROOT}/.conflict"
 FRACS = [0.3, 0.5, 0.7]
 WIN = 100_000  # 0.1 s
+STEP = 100_000  # between two moments at which the highest load is looked for
+FILE = ".conflict/conflict_shard_00_of_01.parquet"
+SCHEMA = pa.schema([("clip_id", pa.string()), ("conflict_load", pa.float64()), ("conflict_score", pa.float64()),
+                    ("scored_at", pa.string()), ("peak_us", pa.int64()), ("peak_load", pa.float64())])
+
+
+def share(x, y):
+    """What somebody at this place adds to the load."""
+    return 1.0 / (1.0 + math.hypot(x, y)) if 0 < x < 40 and abs(y) < 8 else 0.0
 
 
 def clip_load(d):
-    """simple forward-zone inverse-distance agent load, averaged over decision times."""
-    n = len(d["timestamp_us"])
-    if n == 0:
+    """The load, averaged over three moments of the clip."""
+    ts = d["t"]
+    if not ts:
         return 0.0
     tracks = {}
-    for i in range(n):
-        tracks.setdefault(d["track_id"][i], []).append(i)
-    ts = d["timestamp_us"]; tmin, tmax = min(ts), max(ts)
+    for i, track in enumerate(d["track"]):
+        tracks.setdefault(track, []).append(i)
+    tmin, tmax = min(ts), max(ts)
     loads = []
     for fr in FRACS:
         T = tmin + fr * (tmax - tmin)
         load = 0.0
         for ids in tracks.values():
             j = min(ids, key=lambda i: abs(ts[i] - T))
-            if abs(ts[j] - T) > WIN:
-                continue
-            x, y = d["center_x"][j], d["center_y"][j]
-            if 0 < x < 40 and abs(y) < 8:
-                load += 1.0 / (1.0 + math.hypot(x, y))
+            if abs(ts[j] - T) <= WIN:
+                load += share(d["x"][j], d["y"][j])
         loads.append(load)
     return st.mean(loads)
 
 
-def _rank_norm(xs):
-    """Rank-normalize to [0,1]; equal values share the mean of their ranks, so the
-    result does not depend on the order the clips were read in."""
-    n = len(xs); r = [0.0] * n
-    if n < 2:
-        return r
-    order = sorted(range(n), key=lambda i: xs[i])
-    i = 0
-    while i < n:
-        j = i
-        while j + 1 < n and xs[order[j + 1]] == xs[order[i]]:
-            j += 1
-        for k in range(i, j + 1):
-            r[order[k]] = (i + j) / 2.0 / (n - 1)
-        i = j + 1
-    return r
-
-
-def read_stored(path):
-    """clip_id -> row of an earlier run; empty without a file, or for one without rows."""
-    if not os.path.exists(path):
-        return {}
-    try:
-        return {r["clip_id"]: {k: r[k] for k in ("clip_id", "conflict_load", "scored_at")}
-                for r in pq.read_table(path).to_pylist()}
-    except Exception as e:
-        sys.exit(f"[conflict] cannot read the earlier scores in {path} ({type(e).__name__}: {e}). "
-                 "Nothing was scored; move the file away to start without them.")
-
-
-def main():
-    zips = sorted(glob.glob(f"{OO}/obstacle.offline.chunk_*.zip"))
-    print(f"[conflict] {len(zips)} chunks", flush=True)
-    if not zips:
-        sys.exit(f"[conflict] no label archives obstacle.offline.chunk_*.zip in {OO}: nothing was scored "
-                 "or written. The labels are read out of the zip files, extracted ones are not found.")
-    path = f"{OUT}/conflict_shard_00_of_01.parquet"
-    stored = read_stored(path)
-    blocked = withdrawn_clip_ids(ROOT)
-    skipped = 0
-    rows = []
-    failed = []
-    t0 = time.time()
-    for k, zp in enumerate(zips):
-        try:
-            zf = zipfile.ZipFile(zp)
-        except Exception as e:
-            failed.append(os.path.basename(zp))
-            print(f"  [WARN] {os.path.basename(zp)}: {e}", flush=True); continue
-        for nm in zf.namelist():
-            if not nm.endswith(".parquet"):
+def busiest(d):
+    """(when, load) of the moment with the highest load, of several such moments the first. (None, 0.0) if nobody was
+    ever in the zone ahead."""
+    tracks = {}
+    for i, track in enumerate(d["track"]):
+        tracks.setdefault(track, {}).setdefault(int(d["t"][i]), i)
+    if not tracks:
+        return None, 0.0
+    start = min(map(min, tracks.values()))
+    loads = [0.0] * ((max(map(max, tracks.values())) - start) // STEP + 1)
+    for box_at in tracks.values():
+        times = sorted(box_at)
+        for k, t in enumerate(times):
+            added = share(d["x"][box_at[t]], d["y"][box_at[t]])
+            if not added:
                 continue
-            clip = os.path.basename(nm).split(".", 1)[0]
-            if clip in blocked:
-                skipped += 1
-                continue
-            try:
-                d = read_from_zip(zf, nm, ["timestamp_us", "track_id", "center_x", "center_y"]).to_pydict()
-                rows.append({"clip_id": clip, "conflict_load": clip_load(d)})
-            except Exception as e:
-                failed.append(clip)
-                print(f"  [WARN] {clip}: {e}", flush=True)
-        if (k + 1) % 25 == 0:
-            print(f"[conflict] {k+1}/{len(zips)} chunks, {len(rows)} clips ({(k+1)/(time.time()-t0):.1f} ch/s)", flush=True)
+            # From when to when this is the box of the track that is closest in time: up to half way to the ones
+            # before and after it. In the middle between two, the earlier one counts.
+            first, last = t - WIN, t + WIN
+            if k > 0:
+                first = max(first, (times[k - 1] + t) // 2 + 1)
+            if k + 1 < len(times):
+                last = min(last, (t + times[k + 1]) // 2)
+            for n in range(max(0, -((start - first) // STEP)), min(len(loads) - 1, (last - start) // STEP) + 1):
+                loads[n] += added
+    highest = max(loads)
+    if not highest:
+        return None, 0.0
+    n = next(n for n, load in enumerate(loads) if load > highest - 1e-9)      # sums differ in their last digits
+    return start + n * STEP, loads[n]
 
-    if skipped:
-        print(f"[conflict] skipped {skipped} clip(s) withdrawn upstream or not in the local "
-              "clip index", flush=True)
 
+def rule(d):
+    when, highest = busiest(d)
+    return {"conflict_load": clip_load(d), "peak_us": when, "peak_load": highest}
+
+
+def main(argv=()):
+    options = signals.arguments(__doc__).parse_args(argv)
+    adapter = signals.open_dataset(options.dataset, options.root)
+    path = os.path.join(adapter.root, FILE)
+    stored = signals.read_stored(path, "conflict", ("clip_id", "conflict_load", "scored_at"))
+    rows, failed = signals.score(adapter, ("t", "track", "x", "y"), rule, "conflict")
     if not rows:
-        sys.exit(f"[conflict] no clip could be scored from the {len(zips)} archives in {OO}; "
-                 f"{path} was not written.")
+        sys.exit(f"[conflict] no clip could be scored ({len(failed)} could not be read); {path} was not written.")
     # a clip that was not scored now keeps its earlier load, unless it was withdrawn
-    not_kept = {r["clip_id"] for r in rows} | blocked
-    kept = [r for c, r in stored.items() if c not in not_kept]
-    rows += kept
+    kept = signals.kept(stored, rows, adapter)
+    rows += [{key: row.get(key) for key in ("clip_id", "conflict_load", "scored_at", "peak_us", "peak_load")} for row in kept]
 
-    # rank-normalize load -> conflict_score in [0,1]; clips with the same load
-    # (all the zero-load ones, for a start) share one score
+    # clips with the same load (all those with nobody ahead, for a start) share one score
     scored_at = time.strftime("%Y-%m-%dT%H:%M:%S")
-    for row, score in zip(rows, _rank_norm([r["conflict_load"] for r in rows])):
-        row["conflict_score"] = score
+    for row, rank in zip(rows, signals.rank_norm([r["conflict_load"] for r in rows])):
+        row["conflict_score"] = rank
         row.setdefault("scored_at", scored_at)
-
-    os.makedirs(OUT, exist_ok=True)
-    tmp = path + ".tmp"      # not *.parquet: readers take every parquet file of the folder
-    try:
-        pq.write_table(pa.Table.from_pylist(rows), tmp)
-        os.replace(tmp, path)
-    except BaseException:    # a full disk, for one: the old file stays as it is
-        if os.path.exists(tmp):
-            os.remove(tmp)
-        raise
+    signals.write_rows(path, rows, SCHEMA)
     ld = [r["conflict_load"] for r in rows]
     print(f"[conflict] wrote {len(rows)} clips; load mean={st.mean(ld):.3f} "
           f"max={max(ld):.2f} zero-frac={sum(1 for x in ld if x==0)/len(ld):.2f}", flush=True)
     if kept:
-        print(f"[conflict] {len(kept)} of them had no readable label file this time and keep the load "
-              "of an earlier run", flush=True)
-    if failed:
-        sys.exit(f"[conflict] {len(failed)} label archive(s) or file(s) could not be read (reasons above): "
-                 + ", ".join(failed[:20]) + (", ..." if len(failed) > 20 else ""))
-    print(">>> CONFLICT RUNNER DONE", flush=True)
+        print(f"[conflict] {len(kept)} of them had no readable labels this time and keep the load of an earlier run",
+              flush=True)
+    signals.end(failed, "conflict")
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

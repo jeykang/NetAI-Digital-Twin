@@ -202,6 +202,10 @@ def _turn(angle: float) -> float:
 
 class SyntheticAdapter:
     name = "synthetic"
+    front_camera = FRONT.name
+
+    def __init__(self, root: Optional[str] = None):
+        self.root = root        # for what is computed about the clips. They themselves are not read from anywhere
 
     def list_clips(self) -> Sequence[str]:
         return [f"{kind}-{i:02d}" for kind in KINDS for i in range(1, CLIPS_PER_KIND + 1)]

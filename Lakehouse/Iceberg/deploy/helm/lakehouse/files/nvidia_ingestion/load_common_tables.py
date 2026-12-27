@@ -1,0 +1,1 @@
+../../../../../nvidia_ingestion/load_common_tables.py

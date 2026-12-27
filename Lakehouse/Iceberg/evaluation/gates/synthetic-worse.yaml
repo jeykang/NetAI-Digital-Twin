@@ -1,0 +1,8 @@
+# The same the other way round: a policy that is worse has to fail. No screen, so that it gets as far as the verdict.
+name: synthetic-worse
+question: Is a policy that yields to nobody kept out?
+suite: synthetic-closed
+baseline: route_idm
+candidate: constant_velocity
+measure: failed
+margin: {failed: 0.10}

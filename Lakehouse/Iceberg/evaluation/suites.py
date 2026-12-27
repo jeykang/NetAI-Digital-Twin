@@ -119,7 +119,7 @@ def build(adapter, name: str, level: str, clips: Sequence[str], *, title: str = 
             suite["left_out"].append({"clip_id": clip_id, "reason": cases[0], "detail": cases[1]})
             continue
         info = adapter.clip_info(clip_id)
-        suite["clips"][clip_id] = {"drive": info.drive_id or clip_id, "group": sc.meta.get("kind"), "content": content(sc)}
+        suite["clips"][clip_id] = {"drive": info.drive_id or clip_id, "situation": sc.meta.get("kind"), "content": content(sc)}
         suite["cases"] += cases
     if not suite["cases"]:
         raise SuiteError(f"none of {len(clips)} clips has a case: {suite['left_out'][:3]}")
@@ -159,15 +159,21 @@ def save(suite: dict, folder: str = FOLDER) -> str:
     return path
 
 
+def changed(suite: dict, sc: Scenario) -> Optional[str]:
+    """What to say if the clip is no longer the one that the suite was made of."""
+    found, frozen = content(sc), suite["clips"][sc.clip_id]["content"]
+    return None if found == frozen else (
+        f"{suite['name']}: {sc.clip_id} is not what it was when the suite was made ({found[:12]}, not {frozen[:12]}). "
+        "Scores from before and after cannot be compared")
+
+
 def verified(suite: dict, adapter, clip_id: str) -> Scenario:
-    """The clip, if it is still the one that the suite was made of."""
+    """The clip, or SuiteError if it is gone or has changed."""
     sc, reason, detail = evaluator.load_clip(adapter, clip_id)
-    if sc is None:
-        raise SuiteError(f"{suite['name']}: {clip_id}: {evaluator.REASONS[reason]}" + (f": {detail}" if detail else ""))
-    found, frozen = content(sc), suite["clips"][clip_id]["content"]
-    if found != frozen:
-        raise SuiteError(f"{suite['name']}: {clip_id} is not what it was when the suite was made ({found[:12]}, not "
-                         f"{frozen[:12]}). Scores from before and after cannot be compared")
+    problem = changed(suite, sc) if sc is not None else (
+        f"{suite['name']}: {clip_id}: {evaluator.REASONS[reason]}" + (f": {detail}" if detail else ""))
+    if problem:
+        raise SuiteError(problem)
     return sc
 
 
@@ -176,7 +182,7 @@ def cases_of(suite: dict) -> List[dict]:
     length = {k: suite[k] for k in ("horizon_s", "drive_s", "history_s") if k in suite}
     return [{"suite": suite["name"], "suite_sha256": suite["sha256"], "dataset": suite["dataset"],
              "level": suite["level"], **case, "drive_id": suite["clips"][case["clip_id"]]["drive"],
-             "group": suite["clips"][case["clip_id"]]["group"], **length} for case in suite["cases"]]
+             "situation": suite["clips"][case["clip_id"]]["situation"], **length} for case in suite["cases"]]
 
 
 def _count(suite: dict) -> str:

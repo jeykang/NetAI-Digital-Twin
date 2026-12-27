@@ -1,0 +1,9 @@
+# Runs in CI with every change (.github/workflows/lakehouse-ci.yml): a policy that is better has to pass.
+name: synthetic
+question: Does a policy that yields and follows its route get past one that does neither?
+suite: synthetic-closed
+screen: synthetic-open
+baseline: constant_velocity
+candidate: route_idm
+measure: auto
+margin: {failed: 0.10, score: 0.05}

@@ -291,6 +291,64 @@ python suites.py build my-suite --dataset synthetic --level closed_loop_tracks -
 | `synthetic-closed` | closed loop on tracks | the same 60 clips, one drive each |
 | `synthetic-images` | closed loop with images | 6 of them, for policies that drive by drawn images |
 
+## Runs and verdicts
+
+`run_suite.py` runs policies on a suite, `gate.py` decides whether a new policy may take the place of an old one. The
+gate runs whatever has not run yet, so this one line goes from nothing to a verdict:
+
+```bash
+python gate.py synthetic
+```
+
+```text
+synthetic: is route_idm at least as good as constant_velocity?
+  recorded driver   fails in 0 of 60 cases
+  baseline          constant_velocity on synthetic-closed; measured is the share of failed cases
+  open loop         route_idm 0.913, constant_velocity 0.768: no reason to stop
+  closed loop       60 drives, 60 cases: route_idm 0.0%, constant_velocity 80.0%
+  difference        -80.0 points (above zero is worse), 95% interval -91.1 to -66.9, margin +10.0
+
+PASS: route_idm against constant_velocity: it is better, by at least 66.9 points
+```
+
+**Runs.** `python run_suite.py --suite synthetic-open --policy constant_velocity,route_idm` alone gives the scores side by
+side. Each run has a folder in `../user_data/runs/`, whose name contains a hash of everything that can change a score. The same
+command therefore continues a run that was stopped and only reports one that is complete, and a change in the code, the
+weights or the suite starts another run. What the policy does wrong counts as a failure. What the evaluation could not do
+does not count, and leaves the run incomplete until it has been repeated.
+
+**Gates.** A gate is a file in `gates/` with suite, baseline, candidate, measure and margin. It is registered with the first
+start and cannot be changed afterwards. To ask another question, give it another name.
+
+```yaml
+name: my-gate
+suite: synthetic-closed             # closed loop: open loop never lets a policy through
+screen: synthetic-open              # optional: stop here if it is worse than constant velocity
+baseline: constant_velocity
+candidate: route_idm
+measure: auto                       # failed cases if the baseline fails often enough, scores otherwise
+margin: {failed: 0.10, score: 0.05} # how much worse it may be before it matters
+seeds: 1
+```
+
+The verdict is `pass`, `fail` or `inconclusive`. The last is the usual one with too few drives, and no pass:
+
+| drives | smallest difference found in 4 of 5 tries | an equally good policy passes a 10-point margin in |
+|---|---|---|
+| 60 | 20 points | 22% of tries |
+| 100 | 16 points | 36% |
+| 150 | 13 points | 52% |
+| 230 | 11 points | 72% |
+| 400 | 8 points | 93% |
+| 940 | 5 points | 98% |
+
+(Computed exactly, for two policies that differ on 30% of the drives. If they differ on 10%, 100 drives do for 72% and 150
+for 92%.) A policy that is worse by the margin passes in at most 2.5% of all tries. `gate.interval` says how that is
+achieved, and `tests/audit/test_gate.py` computes it. Clips from one drive count as one, however many there are.
+
+Not there yet: a lock on the GPU, and fetching scenes in batches that fit the disk. Both come with the renderer
+([PROVING_GROUND.md](PROVING_GROUND.md)).
+
 ## Serving, budgeting and the episode space (added 2026-09-21)
 
 Three tools sit beside the evaluator; none imports it or AlpaSim, they consume outputs.
@@ -334,6 +392,8 @@ because its clips are not in the on-disk subset.
 | `stand_in.py` | drawn images for it, as an adapter's images and as AlpaSim's renderer, and a policy that drives by them alone |
 | `registry.py`, `registry/` | a sheet for every policy and dataset, and the table of what runs where |
 | `suites.py`, `suites/` | fixed lists of cases, so that all policies are measured at the same moments |
+| `run_suite.py` | runs policies on a suite, continues what was stopped, keeps the full record |
+| `gate.py`, `gates/` | compares a candidate with a baseline on terms that were registered before, and gives the verdict |
 | `policy_server.py`, `policy_client.py` | a policy in a process and Python of its own, behind AlpaSim's driver protocol |
 | `protocol.py`, `proto/`, `frames.py` | that protocol: AlpaSim's message files, and vehicle frames in both conventions |
 | `closed_loop.py` | the closed-loop evaluator: outcome and score of every drive |
@@ -343,7 +403,7 @@ because its clips are not in the on-disk subset.
 | `evaluator.py` (`harness.py` is a re-export shim) | decision times, no-future `Observation` construction, scoring; per-decision rows with `run_eval.py --per-decision` |
 | `policies.py` | `Policy` contract + oracle, naive baselines and two rule-based planners |
 | `policy_alpamayo.py` | Alpamayo-1.5-10B (real VLA driving model) through the same contract |
-| `run_eval.py` | CLI |
+| `run_eval.py` | CLI for any policy and any list of clips, open loop only |
 | `provenance.py` | commit, hashes of code and weights, and the machine, as each run records them |
 | `publish.py` | optional Iceberg write (`eval.policy_runs`) |
 | `BENCHMARKS.md` | recorded scores, cost and resources per run; model-availability notes |

@@ -176,7 +176,7 @@ def test_a_suite_can_be_read_elsewhere(adapter, tmp_path, monkeypatch):
     suites.main(["export", "two", "--out", str(tmp_path / "out")])
     rows = pq.read_table(tmp_path / "out" / "two.parquet").to_pylist()
     suite = suites.load("two")
-    expect([(r["episode_id"], r["takeover_us"], r["drive_s"], r["drive_id"], r["group"]) for r in rows] == [
+    expect([(r["episode_id"], r["takeover_us"], r["drive_s"], r["drive_id"], r["situation"]) for r in rows] == [
         ("lead-01:tracks:6000000", 6_000_000, 8.0, "lead-01", "lead"), ("bend-01:tracks:6000000", 6_000_000, 8.0, "bend-01", "bend")], f"{rows}")
     expect({r["suite_sha256"] for r in rows} == {suite["sha256"]}, f"{rows}")
     expect((tmp_path / "out" / "two.txt").read_text() == "lead-01\nbend-01\n", "the list of clips")

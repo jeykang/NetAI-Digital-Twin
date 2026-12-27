@@ -283,6 +283,9 @@ docker compose exec -w /opt/spark spark-iceberg python -m nvidia_ingestion.pipel
   countries that `nvidia_ingestion/daylight.py` has no reference point for: add one, or the sun stands there as at 45° N.
 - **Silver leaves out** clips without ego motion, or with a gap of more than a second in it. Which sensors a clip should
   have, only its publisher knows. A clip without pictures, in a dataset that has some, gets no more than a warning.
+- **The lidar difficulty knows only traffic and darkness.** The lidar detector (`bevfusion/runner.py`) still opens NVIDIA's
+  folders. By default, Gold is chosen by the camera difficulty, and the camera detector (`planning/camera_perception_runner.py`,
+  on a GPU) works with every adapter that names a `front_camera`.
 - **Lidar and radar sweeps are in no table.** An adapter hands out points, but does not say when the sweeps were.
 
 ## Closed loop

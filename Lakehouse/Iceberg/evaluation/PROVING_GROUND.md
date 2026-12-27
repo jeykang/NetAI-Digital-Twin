@@ -36,8 +36,9 @@ Five findings set the order of work:
 
 1. **The evaluator could change datasets, Gold and the learned policies could not.** The evaluator reads
    any dataset through one adapter (`scenario.py:196`). The programs that compute Gold's signals opened
-   NVIDIA's files directly (`planning/conflict_runner.py:97`); now they use the adapter as well ✓. The
-   learned policies still ask for NVIDIA's cameras by name (`policy_vavam.py:41`).
+   NVIDIA's files directly (`planning/conflict_runner.py:97`); now they use the adapter as well ✓, all but
+   the lidar detector (`bevfusion/runner.py:206`). The learned policies still ask for NVIDIA's cameras by
+   name (`policy_vavam.py:41`).
 2. **"As many policies as possible" and "only the Spark" pull apart.** Most public policies looked at
    are pinned to PyTorch 1.9 to 2.4; the Spark's GPU needs 2.7 or later. Giving every policy its own
    server settles the software conflict (a policy on Python 3.8 drives in a simulator on Python 3.12),
@@ -136,7 +137,7 @@ dataset, on a file share, or on thousands of clips.
 
 | part | today | carries over to a new dataset | missing |
 |---|---|---|---|
-| Gold ✓ | a camera and a lidar difficulty per clip (`nvidia_ingestion/edge_case_scorer.py`), from any dataset with an adapter; releases that stay as they were made (`nvidia_ingestion/release_gold.py`) | yes | |
+| Gold ✓ | a camera and a lidar difficulty per clip (`nvidia_ingestion/edge_case_scorer.py`), from any dataset with an adapter; releases that stay as they were made (`nvidia_ingestion/release_gold.py`) | yes | the lidar detector for another dataset; until then the lidar difficulty knows only traffic and darkness there |
 | Bronze, episodes | 16 common tables built from NVIDIA's files (`nvidia_ingestion/canonical_bronze.py`), seven of them from any dataset with an adapter (`nvidia_ingestion/common_tables.py`); episodes in 20 scenario classes (`EPISODES.md:41`) | table layout and code | episodes of another dataset |
 | suites ✓ | frozen lists of cases with a hash, from any dataset with an adapter or from a Gold release (`suites.py`) | yes | |
 | open-loop evaluator | six reference policies; VaVAM, DiffusionDrive and three Alpamayo versions | all but the camera names in the learned policies | the learned policies behind the policy server |
@@ -439,7 +440,7 @@ by tests in CI.
 | B3 ✓ | The scorer reads the common tables only (`nvidia_ingestion/edge_case_scorer.py:919`, `:992`); table names without a dataset in them | Gold is built from the synthetic dataset, locally | – |
 | B4 ✓ | Gold releases: tag and two tables; an existing name is refused; `suites.py` takes clips and moments from a release (`nvidia_ingestion/release_gold.py`) | after a new scoring run the old release still returns its clips | – |
 | B5 ✓ | `suites.py` builds, freezes and exports suites; decisions at the suite's times | two policies with different horizons share every decision point | – |
-| B6 | The new dataset: adapter, loader into the common Bronze tables, both detectors, first Gold release | the adapter passes its conformance test; every clip has a score or a reason | the dataset; a GPU for the detectors |
+| B6 | The new dataset: its adapter, the lidar detector connected to it (`bevfusion/runner.py`), a run of both detectors, first Gold release | the adapter passes its conformance test; every clip has a score or a reason | the dataset; a GPU for the detectors |
 
 ### C. Accept any policy
 

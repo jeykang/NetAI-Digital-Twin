@@ -27,3 +27,6 @@ __pycache__/
 .skip_features.parquet
 .skip_venv/
 .vavam/
+
+# made from the messages in proto/ by protocol.py
+proto/.generated/

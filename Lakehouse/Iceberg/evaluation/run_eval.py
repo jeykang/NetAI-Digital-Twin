@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import argparse
 import collections
-import importlib
 import json
 import os
 import statistics as st
@@ -48,13 +47,7 @@ from selection import select_clips as choose_clips  # noqa: E402
 
 
 def load_policy(spec: str, adapter):
-    if spec in P.BUILTIN:
-        return P.BUILTIN[spec]()
-    if ":" not in spec:
-        raise SystemExit(f"unknown policy '{spec}'; builtins: "
-                         f"{sorted(P.BUILTIN)}, or use module:Class")
-    mod, cls = spec.split(":", 1)
-    return getattr(importlib.import_module(mod), cls)()
+    return P.load(spec)
 
 
 def select_clips(a, adapter):

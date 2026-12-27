@@ -17,6 +17,7 @@ Time is integer microseconds on a single per-clip clock.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Protocol, Sequence, Tuple
@@ -199,8 +200,8 @@ class Observation:
     # dataset has no route.
     route: Optional[List[Tuple[float, float]]] = None
     cameras: Dict[str, Camera] = field(default_factory=dict)   # as in Scenario
-    # For a policy that samples: the same seed at the same decision gives the same plan. None
-    # leaves it to the policy.
+    # For a policy that samples (derive_seed): the same seed gives the same plan. Every decision
+    # has one of its own. None leaves it to the policy.
     seed: Optional[int] = None
 
     @property
@@ -229,6 +230,7 @@ class Observation:
         return "straight"
 
 
+HISTORY_S = 2.0                    # of ego motion in an Observation. NAVSIM conditions on 2 s
 COMMAND_AHEAD_M = 20.0
 COMMAND_ASIDE_M = 3.0
 # What a policy gets to see of the route, the same as in AlpaSim: so many points over so many metres.
@@ -263,6 +265,14 @@ def route_ahead(route: Sequence[Tuple[float, float]], x: float, y: float) -> Lis
     return points
 
 
+def derive_seed(*parts) -> int:
+    """A seed that follows from what it is for, on every machine the same one: derive_seed(seed of
+    the drive, time of the decision). It fits into 32 bits, because some libraries take no larger
+    one, and is never 0, which AlpaSim takes for "any"."""
+    digest = hashlib.sha256("|".join(map(str, parts)).encode()).digest()
+    return int.from_bytes(digest[:4], "big") or 1
+
+
 class SensorReader(Protocol):
     """History-bounded access to raw sensor data for a single decision point.
 
@@ -283,6 +293,10 @@ class SensorReader(Protocol):
 
     def frames(self, camera: str, t_us: Sequence[int]):
         """Nearest frame at or before each timestamp, as HxWx3 uint8 RGB arrays."""
+        ...
+
+    def frame_times(self, camera: str, t_us: Sequence[int]) -> Sequence[int]:
+        """When those frames were taken."""
         ...
 
     # Optional, for datasets with a lidar:

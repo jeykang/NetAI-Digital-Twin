@@ -291,7 +291,7 @@ def test_policy_error_skips_the_decision_not_the_run(evaluation, monkeypatch):
     row = evaluator.evaluate_scenario(policy, sc, dropped)
     expect(row is not None and row["n_decisions"] == 1, f"row: {row}")
     expect([d["t0_us"] for d in row["_decisions"]] == [third], "the good decision was not scored")
-    expect([(d["reason"], d["t0_us"]) for d in dropped] == [("plan_failed", first), ("score_failed", second)],
+    expect([(d["reason"], d["t0_us"]) for d in dropped] == [("plan_failed", first), ("bad_plan", second)],
            f"dropped: {dropped}")
     expect("outside recorded coverage" in dropped[0]["detail"], dropped[0]["detail"])
 

@@ -19,7 +19,8 @@ import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from metrics import Pose, mf_pdms, vehicle_headings
-from scenario import Observation, Scenario, route_ahead
+from policies import NoPlan
+from scenario import HISTORY_S, Observation, Scenario, derive_seed, route_ahead
 
 DECISION_FRACS = (0.3, 0.5, 0.7)   # same convention as the difficulty runners
 # Horizon is configurable because policies disagree: Alpamayo emits 6.4 s at 10 Hz
@@ -28,7 +29,6 @@ DECISION_FRACS = (0.3, 0.5, 0.7)   # same convention as the difficulty runners
 # whole ladder at the shorter horizon and report that as its own table.
 HORIZON_S = float(os.environ.get("EVAL_HORIZON_S", "4.0"))
 DT_S = float(os.environ.get("EVAL_DT_S", "0.5"))
-HISTORY_S = 2.0                    # NAVSIM conditions on 2 s of history
 # Raised whenever the same policy can get another score for the same decision, because
 # the metrics, the decision times or the policy inputs changed. Scores of different
 # versions must not be compared. Every result row carries it; rows without are version 1.
@@ -62,16 +62,18 @@ REASONS = {
     "clip_failed": "something outside the policy and the metrics raised an error",
     "no_history": "no ego motion before the decision",
     "not_covered": "ego motion or labels do not reach from the decision to the horizon",
+    "no_images": "the images that the policy needs do not exist for this decision",
     "plan_failed": "the policy raised an error",
     "no_plan": "the policy returned no plan",
     "short_plan": "the policy returned fewer waypoints than asked for",
-    "score_failed": "the metrics cannot score the plan",
+    "bad_plan": "the policy returned something else than numbers",
+    "score_failed": "the metrics raised an error",
 }
 # The ones that say that the policy or the evaluation is broken, and the ones that are the
 # policy's own doing: leaving these out of a comparison would reward a policy for failing where
 # it is hard.
-ERRORS = frozenset({"clip_failed", "plan_failed", "score_failed"})
-POLICY_FAULTS = frozenset({"plan_failed", "no_plan", "short_plan", "score_failed"})
+ERRORS = frozenset({"clip_failed", "plan_failed", "bad_plan", "score_failed"})
+POLICY_FAULTS = frozenset({"plan_failed", "no_plan", "short_plan", "bad_plan"})
 # How far a recording may end before the horizon: the same time metrics.agent_at bridges.
 COVERAGE_SLACK_US = 200_000
 
@@ -103,7 +105,8 @@ def _observation(sc: Scenario, t0_us: int, horizon_s: Optional[float] = None,
                        ego_length=sc.ego_length, ego_width=sc.ego_width,
                        ego_center=sc.ego_center,
                        horizon_s=HORIZON_S if horizon_s is None else horizon_s,
-                       dt_s=DT_S if dt_s is None else dt_s, seed=seed,
+                       dt_s=DT_S if dt_s is None else dt_s,
+                       seed=None if seed is None else derive_seed(seed, t0_us),
                        sensors=_images(sc, t0_us)[0], cameras=sc.cameras,
                        route=(route_ahead(sc.route, ego_hist[-1].x, ego_hist[-1].y)
                               if sc.route else None))
@@ -218,7 +221,8 @@ def score_decision(policy, sc: Scenario, t0_us: int, *, horizon_s: Optional[floa
 
     Returns a row whatever happens: `status` is "scored" or "dropped", and a dropped one has its
     `reason` (REASONS). The plan stays in the row as it was returned, so that it can be scored
-    again (score_plan) when the metrics have changed, without the policy.
+    again (score_plan) when the metrics have changed, without the policy. `seed` is the one of the
+    clip in this run; the policy gets one that also depends on the time of the decision.
     """
     row = {"clip_id": sc.clip_id, "t0_us": int(t0_us), "status": "dropped", "reason": None,
            "detail": None, "seed": seed, "plan": None, "plan_s": None,
@@ -235,22 +239,33 @@ def score_decision(policy, sc: Scenario, t0_us: int, *, horizon_s: Optional[floa
     for what, span in (("ego motion", sc.span_us()), ("actor labels", sc.agent_span_us())):
         if span is None or t0_us < span[0] - COVERAGE_SLACK_US or end_us > span[1] + COVERAGE_SLACK_US:
             return dropped("not_covered", f"{what} {span} do not cover [{int(t0_us)}, {end_us}]")
+    blind = getattr(policy, "needs_sensors", False) and obs.sensors is None
     started = time.time()
     try:
         plan = (policy.plan(obs, sc) if getattr(policy, "needs_scenario", False) else policy.plan(obs))
+    except NoPlan as exc:
+        if exc.reason is None:
+            raise
+        row["plan_s"] = time.time() - started
+        return dropped(exc.reason, str(exc) or None)
     except Exception as exc:
         row["plan_s"] = time.time() - started
-        return dropped("plan_failed", _describe(exc))
+        return dropped("no_images", _images(sc, t0_us)[1]) if blind else dropped("plan_failed", _describe(exc))
     row["plan_s"] = time.time() - started
     if plan is None:
-        blind = getattr(policy, "needs_sensors", False) and obs.sensors is None
-        return dropped("no_plan", _images(sc, t0_us)[1] if blind else None)
-    plan = list(plan)[:obs.n_steps]
+        return dropped("no_images", _images(sc, t0_us)[1]) if blind else dropped("no_plan")
+    try:
+        plan = [[float(x), float(y)] for x, y in list(plan)[:obs.n_steps]]
+    except (TypeError, ValueError) as exc:
+        return dropped("bad_plan", _describe(exc))
     if len(plan) < obs.n_steps:
         return dropped("short_plan", f"{len(plan)} of {obs.n_steps} waypoints")
+    bad = next((k for k, point in enumerate(plan) if not all(map(math.isfinite, point))), None)
+    if bad is not None:
+        return dropped("bad_plan", f"waypoint {bad + 1} is not finite: {plan[bad]}")
+    row["plan"] = plan
     try:
-        row["plan"] = [[float(x), float(y)] for x, y in plan]
-        scores = _score(obs, sc, row["plan"])
+        scores = _score(obs, sc, plan)
     except Exception as exc:
         return dropped("score_failed", _describe(exc))
     row.update({k: float(scores[k]) for k in SCORES}, status="scored",
@@ -319,6 +334,8 @@ def _score_one(cid: str):
     dropped: List[dict] = []
     try:
         row = evaluate_scenario(_W["policy"], sc, dropped)
+    except NoPlan:
+        raise                           # every other clip would end the same way
     except Exception as exc:
         dropped.append(dropped_case(cid, None, "clip_failed", _describe(exc)))
         row = None

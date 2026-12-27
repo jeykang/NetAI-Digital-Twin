@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cv2                                  # noqa: E402
 import numpy as np                          # noqa: E402
 
+from frames import rotation                 # noqa: E402
 from policies import Policy, follow_path    # noqa: E402
 from scenario import AgentBox, Camera       # noqa: E402
 
@@ -32,12 +33,6 @@ LINE_M = 0.2                    # width of an edge line
 NEAR_M, FAR_M = 0.5, 90.0       # what is drawn, in metres ahead of the camera
 HEIGHT_M = {"person": 1.75}     # of an actor; boxes have none
 CAR_HEIGHT_M = 1.5
-
-
-def rotation(x: float, y: float, z: float, w: float) -> np.ndarray:
-    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
-                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
 
 
 def draw(camera: Camera, position: Sequence[float], attitude: Sequence[float],

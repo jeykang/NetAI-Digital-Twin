@@ -32,7 +32,9 @@ def _cruise(obs):
 
 @pytest.fixture
 def one_clip_for_each_reason(evaluation):
-    """(adapter, policy, {clip: reason}): clips and decisions that end in every way there is."""
+    """(adapter, policy): the name of each clip is the reason that its decisions end with."""
+    import policies
+
     def load(clip):
         if clip == "load_failed":
             raise OSError("the share is gone")
@@ -44,13 +46,17 @@ def one_clip_for_each_reason(evaluation):
             return _scene(clip, agents={})
         if clip == "clip_failed":
             return _scene(clip, agents={"actor": ["not a box"]})
+        if clip == "score_failed":
+            return _scene(clip, ego_length=None)
         return _scene(clip, seconds=5 if clip == "too_short" else 20)
 
     def plan(obs):
         if obs.clip_id == "plan_failed":
             raise ValueError("no such camera")
+        if obs.clip_id == "no_images":
+            raise policies.NoPlan("nothing was recorded at that time", "no_images")
         return {"no_plan": None, "short_plan": _cruise(obs)[:3],
-                "score_failed": [(float("nan"), 0.0)] * obs.n_steps}.get(obs.clip_id, _cruise(obs))
+                "bad_plan": [(float("nan"), 0.0)] * obs.n_steps}.get(obs.clip_id, _cruise(obs))
 
     adapter = types.SimpleNamespace(name="synthetic", load=load, blocked=lambda: frozenset({"withdrawn"}))
     return adapter, types.SimpleNamespace(name="probe", plan=plan)
@@ -64,7 +70,7 @@ def test_every_case_that_was_asked_for_ends_as_a_score_or_a_reason(one_clip_for_
     monkeypatch.setattr(multiprocessing, "Pool", multiprocessing.get_context("fork").Pool)
     adapter, policy = one_clip_for_each_reason
     whole_clips = ["withdrawn", "load_failed", "no_data", "no_actor_labels", "no_actors", "too_short", "clip_failed"]
-    decisions = ["plan_failed", "no_plan", "short_plan", "score_failed"]
+    decisions = ["no_images", "plan_failed", "no_plan", "short_plan", "bad_plan", "score_failed"]
     clips, dropped = ["good-1", *whole_clips, *decisions, "good-2"], []
     rows = evaluator.evaluate(policy, adapter, clips, workers=workers, dropped=dropped)
     expect({r["clip_id"] for r in rows} == {"good-1", "good-2"}, f"scored: {rows}")
@@ -94,7 +100,8 @@ def test_no_reason_is_left_without_a_test(evaluation):
     import evaluator
 
     here = {"withdrawn", "load_failed", "no_data", "no_actor_labels", "no_actors", "too_short", "clip_failed",
-            "plan_failed", "no_plan", "short_plan", "score_failed", "no_history", "not_covered"}
+            "no_images", "plan_failed", "no_plan", "short_plan", "bad_plan", "score_failed", "no_history",
+            "not_covered"}
     expect(set(evaluator.REASONS) == here, f"new or gone: {set(evaluator.REASONS) ^ here}")
     expect(evaluator.ERRORS | evaluator.POLICY_FAULTS <= here, "a group names a reason that does not exist")
 

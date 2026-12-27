@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2025 NVIDIA Corporation
+
+// Shared AlpaSim messages include types that match NuRec's wire format.
+
+syntax = "proto3";
+
+package common;
+
+////////////////////////////////////////////////////////////////////////////////
+// Common types
+////////////////////////////////////////////////////////////////////////////////
+
+message Empty {}
+
+// A frame in the driver's rollout-local NRE IPC pool. The driver already
+// owns the imported handles. An observation carries no device pointer.
+message CameraBufferLease {
+    string ipc_session_id = 1;
+    uint32 buffer_id = 2;
+    uint64 render_id = 3; // Nonzero and unique within this rollout.
+}
+
+message Quat {
+    float w = 1;
+    float x = 2;
+    float y = 3;
+    float z = 4;
+}
+
+message Vec3 {
+    float x = 1;
+    float y = 2;
+    float z = 3;
+}
+
+message Pose {
+    // convention: translation (`vec`) is applied 1st, then rotation `quat`
+    Vec3 vec = 1;
+    Quat quat = 2;
+}
+
+message DynamicState {
+    Vec3 angular_velocity = 1;
+    Vec3 linear_velocity = 2;
+    Vec3 linear_acceleration = 3;
+    Vec3 angular_acceleration = 4; 
+}
+
+message AABB { // axis aligned bounding box
+    float size_x = 1;
+    float size_y = 2;
+    float size_z = 3;
+}
+
+message PoseAtTime {
+    Pose pose = 1;
+    fixed64 timestamp_us = 2;
+}
+
+message StateAtTime {
+    fixed64 timestamp_us = 1;
+    Pose pose = 2;
+    DynamicState state = 3;
+}
+
+message Trajectory {
+    repeated PoseAtTime poses = 1;
+}
+
+message VersionId {
+    message APIVersion {
+        uint32 major = 1;
+        uint32 minor = 2;
+        uint32 patch = 3;
+    }
+
+    string version_id = 1;
+    string git_hash = 2;
+
+    // grpc_api_version should be set to alpasim_grpc.API_VERSION_MESSAGE
+    APIVersion grpc_api_version = 3;
+
+    // any additional data such as hardware config?
+}
+
+// A command sample at an absolute simulation timestamp, independent of pose frames.
+message ActuationCommand {
+    fixed64 timestamp_us = 1;
+    // Desired longitudinal acceleration at the center of gravity, positive forward.
+    double acceleration_mps2 = 2;
+    // Front road-wheel angle, positive left; this is not a steering-wheel angle.
+    double front_steering_angle_rad = 3;
+}
+
+message ActuationCommands {
+    // At least two finite samples with strictly increasing timestamps. Commands
+    // are linearly interpolated in time, with no extrapolation or endpoint hold.
+    // Samples must cover the entire requested vehicle propagation interval.
+    repeated ActuationCommand commands = 1;
+}
+
+// Parameters of the controller's forward-only planar dynamic bicycle model.
+// Steering and acceleration commands pass through first-order actuator dynamics.
+message SingleTrackBicycleModelParams {
+    double mass_kg = 1;
+    double yaw_inertia_kg_m2 = 2;
+    double rig_to_cg_m = 3; // CG is this far ahead of the rig/rear-axle origin.
+    double wheelbase_m = 4;
+    // Per-tire stiffnesses; the bicycle model uses twice each value per axle.
+    double front_cornering_stiffness_n_per_rad = 5;
+    double rear_cornering_stiffness_n_per_rad = 6;
+    double steering_time_constant_s = 7;
+    double acceleration_time_constant_s = 8;
+}
+
+message VehicleModelParams {
+    oneof model {
+        SingleTrackBicycleModelParams single_track_bicycle = 1;
+    }
+}
+
+message SessionRequestStatus {} // empty; reserved name in case we want to extend it in the future
+
+message AvailableScenesReturn {
+    repeated string scene_ids = 1;
+}
+

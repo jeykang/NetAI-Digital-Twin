@@ -23,10 +23,20 @@ no calibration is untrustworthy — you cannot tell 0.62 from a bug. Expected sh
 """
 from __future__ import annotations
 
+import importlib
 import math
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from scenario import Observation
+
+
+class NoPlan(Exception):
+    """What plan() raises when it can say itself why there is no plan: `reason` is an entry of
+    evaluator.REASONS. None: the policy cannot be reached any more, and the run has to stop."""
+
+    def __init__(self, text: str, reason: Optional[str] = None):
+        super().__init__(text)
+        self.reason = reason
 
 
 class Policy:
@@ -298,3 +308,13 @@ class ReplayHuman(Policy):
 
 BUILTIN = {p.name: p for p in (Stationary, ConstantVelocity, ConstantTurnRate,
                                ReactiveIDM, RouteIDM, ReplayHuman)}
+
+
+def load(spec: str) -> Policy:
+    """The policy with this name in BUILTIN, or `module:Class` from anywhere on Python's path."""
+    if spec in BUILTIN:
+        return BUILTIN[spec]()
+    if ":" not in spec:
+        raise SystemExit(f"unknown policy '{spec}'; builtins: {sorted(BUILTIN)}, or use module:Class")
+    module, name = spec.split(":", 1)
+    return getattr(importlib.import_module(module), name)()

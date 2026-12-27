@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2025 NVIDIA Corporation
+
+syntax = "proto3";
+
+package egodriver;
+
+import "alpasim_grpc/v0/common.proto";
+import "alpasim_grpc/v0/sensorsim.proto";
+import "alpasim_grpc/v0/traffic.proto";
+
+service EgodriverService {
+    rpc start_session (DriveSessionRequest) returns (common.SessionRequestStatus);
+    rpc close_session (DriveSessionCloseRequest) returns (common.Empty);
+    rpc submit_image_observation (RolloutCameraImage) returns (common.Empty);
+    rpc submit_egomotion_observation (RolloutEgoTrajectory) returns (common.Empty);
+    rpc submit_route (RouteRequest) returns (common.Empty);
+    rpc submit_vectorized_observation (VectorizedObservation) returns (common.Empty);
+
+    rpc submit_navigation (NavigationInstruction) returns (common.Empty);
+    rpc submit_recording_ground_truth (GroundTruthRequest) returns (common.Empty);
+    // The driver owns the pool and grants buffer reuse after its GPU reads finish.
+    rpc prepare_camera_buffers (CameraBufferRequest) returns (CameraBufferGrant);
+    rpc drive (DriveRequest) returns (DriveResponse);
+    rpc get_version (common.Empty) returns (common.VersionId);
+}
+
+message Route {
+    // Timestamp at which the message is valid.
+    fixed64 timestamp_us = 2;
+    // Waypoints for a route expressed in the rig frame at this timestamp (see CONTRIBUTING.md, "Coordinate Systems").
+    repeated common.Vec3 waypoints = 1;
+}
+
+message GroundTruth {
+    // Timestamp at which the message is valid.
+    fixed64 timestamp_us = 2;
+    // Ground-truth trajectory from the recording (actual path followed by the real car).
+    // Each pose is expressed in the rig frame at the provided timestamp (see CONTRIBUTING.md, "Coordinate Systems").
+    common.Trajectory trajectory = 1;
+}
+
+message DriveSessionRequest {
+    message RolloutSpec {
+        message VehicleDefinition {
+            repeated nurec.grpc.protos.sensorsim.AvailableCamerasReturn.AvailableCamera available_cameras = 3;
+
+            // Full vehicle bounding-box dimensions in metres along the box's
+            // x, y, and z axes. This is the nominal AABB used by simulation and
+            // supplied to evaluation before metric-specific shrink/rounding.
+            common.AABB bounding_box = 4;
+
+            // Pose of the bounding-box center relative to the ego rig. This is
+            // an active rig->bounding-box transform and uses the same rig frame
+            // as each available camera's rig_to_camera transform.
+            common.Pose rig_to_bounding_box = 5;
+
+            // Optional physical calibration shared with the vehicle simulation.
+            common.VehicleModelParams vehicle_model_params = 6;
+        }
+
+        VehicleDefinition vehicle = 1;
+    }
+
+    string session_uuid = 1;
+    fixed64 random_seed = 2;
+
+    message DebugInfo {
+        string scene_id = 1;
+    }
+
+    // will not be present in benchmark runs to avoid any potential data leakage
+    optional DebugInfo debug_info = 4;
+
+    RolloutSpec rollout_spec = 5;
+    // Must match the versioned profile admitted for this driver endpoint.
+    string image_transport_profile = 6;
+}
+
+// The driver binds this exposure to a pool on the same renderer and device.
+message CameraBufferRequest {
+    string session_uuid = 1;
+    message View {
+        uint64 render_id = 1;
+        string camera_id = 2;
+        fixed64 frame_start_us = 3;
+        fixed64 frame_end_us = 4;
+        uint32 width = 5;
+        uint32 height = 6;
+    }
+    repeated View views = 2;
+    // The runtime's selected renderer address. The driver must verify that
+    // this is the renderer it opened the pool against.
+    string renderer_address = 3;
+}
+
+message CameraBufferGrant {
+    message Placement {
+        message Device {
+            string linux_boot_id = 1;
+            bytes cuda_device_uuid = 2;
+        }
+        string renderer_address = 1;
+        Device renderer = 2;
+        Device driver = 3;
+    }
+
+    // The pool uses NRE COMPLETION_ON_RETURN and planar RGB uint8.
+    string ipc_session_id = 1;
+    uint32 buffer_count = 2;
+    // At most one release per requested view, after its last GPU read.
+    repeated common.CameraBufferLease releases = 3;
+    // Measured placement for the exporter and the driver's CUDA importer.
+    Placement placement = 4;
+}
+
+message DriveSessionCloseRequest {
+    string session_uuid = 1;
+    // Quarantine the pool if a grant, render or delivery is unresolved. On a
+    // normal close the driver drains readers and unmaps before closing NRE.
+    bool quarantine_camera_pool = 2;
+}
+
+message RolloutCameraImage {
+    message CameraImage {
+        fixed64 frame_start_us = 2;
+        fixed64 frame_end_us = 3;
+        bytes image_bytes = 4;
+        string logical_id = 5;
+        // Mutually exclusive with image_bytes. The driver must explicitly admit
+        // this transport and its owner/lease before acknowledging ingestion.
+        common.CameraBufferLease image_reference = 6;
+    }
+
+    string session_uuid = 1;
+    CameraImage camera_image = 3;
+}
+
+message RolloutEgoTrajectory {
+    string session_uuid = 1;
+    /// Estimated ego rig pose as the active transform local->rig_est (see CONTRIBUTING.md, "Coordinate Systems").
+    /// Note: this can diverge from the true local->rig transform when error models are enabled.
+    common.Trajectory trajectory = 3;
+    /// Estimated dynamic states (velocities, accelerations) in rig frame.
+    /// Entries correspond 1:1 with trajectory.poses.
+    /// Note: these can diverge from the true dynamic states when error models are enabled.
+    repeated common.DynamicState dynamic_states = 5;
+}
+
+message RouteRequest {
+    string session_uuid = 1;
+    Route route = 3; // Waypoints are defined in the rig frame at the accompanying timestamp.
+}
+
+message VectorizedObservation {
+    message Polyline {
+        repeated common.Vec3 points = 1;
+    }
+
+    string session_uuid = 1;
+    // Timestamp of the current physical ego-rig frame used for this payload.
+    // Lane lines and road boundaries are static map geometry serialized in
+    // that frame. Each obstacle pose keeps its own historical timestamp, but
+    // all obstacle poses are expressed in this same current frame. The
+    // obstacles field reuses traffic.ObjectTrajectory for identity, AABB,
+    // static/dynamic state, label class, and the common.Trajectory container;
+    // unlike traffic-service payloads, those trajectory poses are not in the
+    // local frame. Obstacle samples after timestamp_us are excluded.
+    fixed64 timestamp_us = 2;
+    repeated Polyline lane_lines = 3;
+    repeated Polyline road_boundaries = 4;
+    repeated traffic.ObjectTrajectory obstacles = 5;
+}
+
+message GroundTruthRequest {
+    string session_uuid = 1;
+    GroundTruth ground_truth = 2;
+}
+
+// Turn-by-turn navigation the runtime sends to the driver every policy step.
+// The text comes either from the generated route's geometry or from the
+// recording session's routed maneuvers looked up at the simulated ego's
+// position, so distances follow the ego rather than the recording. An empty
+// instruction_text means no instruction applies at this step; drivers should
+// drop any earlier one.
+message NavigationInstruction {
+    // Diagnostics the simulator knows but a vehicle's navigation stack would not
+    // expose to the policy. Logged for evaluation (video overlay, route-following
+    // metrics); drivers must not condition on it.
+    message DebugInfo {
+        enum Status {
+            STATUS_UNSPECIFIED = 0;
+            UPCOMING = 1;        // the maneuver lies ahead within the instruction horizon
+            ACTIVE = 2;          // the ego is inside the maneuver
+            OUTSIDE_HORIZON = 3; // the next maneuver is beyond the horizon; continue straight
+            ROUTE_COMPLETE = 4;  // no maneuvers remain on the route
+        }
+        Status status = 1;
+        // Along-route distance from the ego to the maneuver; 0 when active, when none is
+        // reported, or for geometry-derived text.
+        float remaining_distance_m = 2;
+        // Lateral distance from the ego to the recorded route; 0 for geometry-derived text.
+        // Large values mean the ego has left the route the instructions describe.
+        float route_offset_m = 3;
+    }
+
+    string session_uuid = 1;
+    // Timestamp at which the instruction is valid.
+    fixed64 timestamp_us = 2;
+    // Instruction text in the wording navigation-conditioned models are trained on,
+    // e.g. "Turn left onto Main St in 85m" or "Continue straight". Empty when no
+    // instruction applies.
+    string instruction_text = 3;
+    // Field numbers 4-6 held status, remaining_distance_m and route_offset_m in the
+    // pre-release draft of this message.
+    reserved 4, 5, 6;
+    DebugInfo debug_info = 7;
+}
+
+message DriveRequest {
+    message RolloutDriveRequest {
+        fixed64 time_now_us = 1;
+        fixed64 time_query_us = 2;
+    }
+
+    string session_uuid = 1;
+
+    fixed64 time_now_us = 3;
+    fixed64 time_query_us = 4;
+    bytes renderer_data = 5; // optional, can be used to provide the driver arbitrary data produced by the renderer
+}
+
+message DriveResponse {
+    oneof command {
+        // Active transforms local->rig_est (see CONTRIBUTING.md, "Coordinate Systems").
+        // Keep field 2 so trajectory-only drivers remain wire-compatible.
+        common.Trajectory trajectory = 2;
+        // Use absolute simulation timestamps. Cover at least the driver call interval
+        // [time_now_us, time_query_us]. Allow for planner delay by extending the
+        // sequence through the last controller step before a newer response can be used.
+        common.ActuationCommands actuation_commands = 5;
+    }
+    message DebugInfo {
+        // for iteration speed, the implementer of egodriver can choose to log arbitrary binary messages
+        // for which they write their own (de)serialization. Once proven to be useful they may be
+        // stabilized in proto.
+        bytes unstructured_debug_info = 1;
+
+        repeated common.Trajectory sampled_trajectories = 2;
+    }
+
+    DebugInfo debug_info = 3;
+
+    // When true, the simulator will terminate the rollout session
+    // immediately upon receiving this response, without completing the
+    // remainder of the current step or scheduling the next policy query.
+    // Use this to signal early termination (e.g. RL episode done,
+    // straggler cleanup).
+    bool terminate_session = 4;
+}

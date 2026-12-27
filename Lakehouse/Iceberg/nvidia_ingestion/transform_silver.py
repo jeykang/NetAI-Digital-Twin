@@ -21,7 +21,6 @@ Two modes are supported, controlled by ``NvidiaConfig.silver_mode``:
 """
 
 import errno
-import io
 import logging
 import os
 import shutil
@@ -38,6 +37,7 @@ from pyspark.sql import SparkSession
 from .benchmark import BenchmarkTracker
 from .build_gold import named_columns, stores_clip_id
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
+from .parquet_in_zip import read_from_zip
 from .trino_views import warn_of_misnamed_views
 from .withdrawn import tracked_withdrawn, withdrawn_clip_ids
 
@@ -145,12 +145,11 @@ class InplaceSilverTransformer:
                     dest = staged / name
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     suffix = next((s for s in suffixes if name.name.endswith(s)), None)
-                    with source.open(member) as data:
-                        if suffix is None:
-                            with dest.open("wb") as output:
-                                shutil.copyfileobj(data, output)
-                            continue
-                        table = pq.read_table(io.BytesIO(data.read()))
+                    if suffix is None:
+                        with source.open(member) as data, dest.open("wb") as output:
+                            shutil.copyfileobj(data, output)
+                        continue
+                    table = read_from_zip(source, member)
                     if add_clip_id and "clip_id" not in table.column_names:
                         clip = _clip_id_from_filename(name.name)
                         table = table.append_column("clip_id", pa.array([clip] * table.num_rows, type=pa.string()))

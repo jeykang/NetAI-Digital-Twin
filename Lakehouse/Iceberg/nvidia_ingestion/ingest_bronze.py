@@ -20,7 +20,6 @@ Tables produced:
 """
 
 import glob
-import io
 import os
 import sys
 import tempfile
@@ -33,6 +32,7 @@ import pyarrow.parquet as pq
 
 from .benchmark import BenchmarkTracker
 from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
+from .parquet_in_zip import read_from_zip
 from .parquet_registration import read_parquet_files
 from .register_bronze import SET_SOURCE, check_catalog, metadata_path, require_rows
 from .table_updates import StagedLoad
@@ -65,8 +65,7 @@ def _read_parquets_from_zip(zip_path: str, suffix_filter: str = ".parquet",
     with zipfile.ZipFile(zip_path, "r") as z:
         for name in z.namelist():
             if name.endswith(suffix_filter):
-                buf = io.BytesIO(z.read(name))
-                tbl = pq.read_table(buf)
+                tbl = read_from_zip(z, name)
                 if add_clip_id and "clip_id" not in tbl.schema.names:
                     clip_id = _clip_id_from_filename(name)
                     col = pa.array([clip_id] * tbl.num_rows, type=pa.string())

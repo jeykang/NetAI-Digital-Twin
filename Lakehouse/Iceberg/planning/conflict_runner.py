@@ -18,7 +18,7 @@ run (its scored_at tells which). The scores are ranks and are computed again ove
 rows. With unreadable label files the run ends with exit code 1 and names them; without
 any label archive, or if nothing can be scored, the file stays as it is.
 """
-import glob, io, math, os, statistics as st, sys, time, zipfile
+import glob, math, os, statistics as st, sys, time, zipfile
 import pyarrow as pa, pyarrow.parquet as pq
 
 # Clips withdrawn upstream, or on disk without an index entry, are not read
@@ -26,6 +26,7 @@ import pyarrow as pa, pyarrow.parquet as pq
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO not in sys.path:
     sys.path.append(_REPO)
+from nvidia_ingestion.parquet_in_zip import read_from_zip  # noqa: E402
 from nvidia_ingestion.withdrawn import withdrawn_clip_ids  # noqa: E402
 
 _C = "/mnt/netai-e2e/nvidia-physicalai-av-subset"
@@ -120,8 +121,7 @@ def main():
                 skipped += 1
                 continue
             try:
-                d = pq.read_table(io.BytesIO(zf.read(nm)),
-                                  columns=["timestamp_us", "track_id", "center_x", "center_y"]).to_pydict()
+                d = read_from_zip(zf, nm, ["timestamp_us", "track_id", "center_x", "center_y"]).to_pydict()
                 rows.append({"clip_id": clip, "conflict_load": clip_load(d)})
             except Exception as e:
                 failed.append(clip)

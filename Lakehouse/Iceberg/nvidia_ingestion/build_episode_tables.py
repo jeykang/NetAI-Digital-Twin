@@ -51,8 +51,7 @@ def read_columns(path, columns):
     cannot be opened."""
     import pyarrow.parquet as pq
 
-    with open(path, "rb") as fh:
-        t = pq.read_table(fh, columns=columns).to_pydict()
+    t = pq.read_table(path, columns=columns).to_pydict()    # not from an open file: see parquet_in_zip.py
     return list(zip(*(t[c] for c in columns)))
 
 

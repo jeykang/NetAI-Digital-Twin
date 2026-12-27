@@ -14,7 +14,6 @@ from __future__ import annotations
 
 from bisect import bisect_right
 import glob
-import io
 import json
 import math
 import os
@@ -22,6 +21,7 @@ import sys
 import zipfile
 from typing import Dict, FrozenSet, List, Optional, Sequence
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from scenario import AgentBox, EgoState, Scenario
@@ -196,7 +196,10 @@ class NvidiaAdapter:
             with zipfile.ZipFile(archive) as zf:
                 data = zf.read(name) if name in zf.namelist() else None
             if data is not None:
-                return pq.read_table(io.BytesIO(data)).to_pydict()
+                # From a BytesIO, Arrow sometimes aborts the process when it ends (nvidia_ingestion/parquet_in_zip.py).
+                own = pa.BufferOutputStream()
+                own.write(data)
+                return pq.read_table(pa.BufferReader(own.getvalue())).to_pydict()
         except Exception as error:
             raise LabelsMissing(f"{name} in {archive} cannot be read: "
                                 f"{type(error).__name__}: {error}") from error

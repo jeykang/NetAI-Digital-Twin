@@ -31,7 +31,7 @@ label archive, or if nothing can be scored, the file stays as it is.
 Porting to another dataset = swap `read_boxes()` for that dataset's agent-label
 reader (return whatever fields it has); everything else adapts automatically.
 """
-import glob, io, math, os, statistics as st, sys, time, zipfile
+import glob, math, os, statistics as st, sys, time, zipfile
 import pyarrow as pa, pyarrow.parquet as pq
 
 # Clips withdrawn upstream, or on disk without an index entry, are not read
@@ -39,6 +39,7 @@ import pyarrow as pa, pyarrow.parquet as pq
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO not in sys.path:
     sys.path.append(_REPO)
+from nvidia_ingestion.parquet_in_zip import read_from_zip  # noqa: E402
 from nvidia_ingestion.withdrawn import withdrawn_clip_ids  # noqa: E402
 
 _C = "/mnt/netai-e2e/nvidia-physicalai-av-subset"
@@ -78,7 +79,7 @@ def read_boxes(clip):
     zf = zipfile.ZipFile(zp); nm = f"{clip}.obstacle.offline.parquet"
     if nm not in zf.namelist():
         return None
-    d = pq.read_table(io.BytesIO(zf.read(nm))).to_pydict()
+    d = read_from_zip(zf, nm).to_pydict()
     if not d.get("timestamp_us"):
         return None
     return {"x": d["center_x"], "y": d["center_y"], "cls": d.get("label_class"),
@@ -234,7 +235,7 @@ def main():
             if cid in blocked:
                 continue
             try:
-                b = _box_from_parquet(pq.read_table(io.BytesIO(zf.read(nm))).to_pydict())
+                b = _box_from_parquet(read_from_zip(zf, nm).to_pydict())
                 active = active or _active_axes(b)
                 rows.append({"clip_id": cid,
                              **(compute_axes(b, active) if b["x"] else dict.fromkeys(active, 0.0))})

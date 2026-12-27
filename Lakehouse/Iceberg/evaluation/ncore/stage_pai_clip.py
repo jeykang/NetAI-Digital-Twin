@@ -33,6 +33,7 @@ import time
 import zipfile
 
 import pandas as pd
+import pyarrow.parquet as pq
 
 HF_REPO = "nvidia/PhysicalAI-Autonomous-Vehicles"
 CALIB = ["camera_intrinsics", "sensor_extrinsics", "vehicle_dimensions"]
@@ -45,6 +46,11 @@ def chunk_of(root: str, clip: str) -> str:
     if not m:
         sys.exit(f"{clip}: no egomotion under {root}")
     return os.path.basename(os.path.dirname(m[0])).split("chunk_")[-1]
+
+
+def table(path: str) -> pd.DataFrame:
+    # Not pd.read_parquet(): it can abort the process when that ends (nvidia_ingestion/parquet_in_zip.py).
+    return pq.read_table(path).to_pandas()
 
 
 def filt(df: pd.DataFrame, clip: str) -> pd.DataFrame:
@@ -93,13 +99,13 @@ def main():
     for name in CALIB:
         p = f"{root}/calibration/{name}/{name}.chunk_{ch}.parquet"
         if os.path.exists(p):
-            filt(pd.read_parquet(p), clip).to_parquet(f"{d}/calibration/{name}.parquet")
+            filt(table(p), clip).to_parquet(f"{d}/calibration/{name}.parquet")
             report["present"].append(name)
         else:
             report["missing"].append(name)
     for name in META:
         p = f"{root}/metadata/{name}.parquet"
-        filt(pd.read_parquet(p), clip).to_parquet(f"{d}/metadata/{name}.parquet")
+        filt(table(p), clip).to_parquet(f"{d}/metadata/{name}.parquet")
         report["present"].append(name)
 
     # 3. offline features from HuggingFace
@@ -111,7 +117,7 @@ def main():
             rp = f"calibration/{name}.offline/{name}.offline.chunk_{ch}.parquet"
             try:
                 p = hf_hub_download(HF_REPO, rp, repo_type="dataset", token=tok, local_dir=cache)
-                filt(pd.read_parquet(p), clip).to_parquet(f"{d}/calibration/{name}.offline.parquet")
+                filt(table(p), clip).to_parquet(f"{d}/calibration/{name}.offline.parquet")
                 report["present"].append(f"{name}.offline")
             except Exception as e:
                 report["missing"].append(f"{name}.offline ({str(e)[:60]})")
@@ -168,7 +174,7 @@ def main():
     if empty_cams and a.allow_empty:
         fp = f"{d}/metadata/feature_presence.parquet"
         if os.path.exists(fp):
-            df = pd.read_parquet(fp)
+            df = table(fp)
             for cam in empty_cams:
                 if cam in df.columns:
                     df[cam] = False

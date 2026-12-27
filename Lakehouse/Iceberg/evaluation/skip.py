@@ -57,6 +57,7 @@ CL_COLS = ["progress", "progress_rel", "dist_traveled_m", "dist_to_gt_trajectory
 
 
 def _read(path: str) -> pd.DataFrame:
+    # Not pd.read_parquet(): it can abort the process when that ends (nvidia_ingestion/parquet_in_zip.py).
     return pq.read_table(path).to_pandas()
 
 
@@ -381,7 +382,7 @@ def prospective(frozen_path: str, closed: list[str], features_path: str, policy:
     rollout by the failure rate of the clip's other rollouts is biased low with 2-3 rollouts.)
     """
     from sklearn.metrics import roc_auc_score
-    fr = pd.read_parquet(frozen_path)
+    fr = _read(frozen_path)
     meta_path = (frozen_path[:-8] if frozen_path.endswith(".parquet") else frozen_path) + ".json"
     meta = json.load(open(meta_path)) if os.path.exists(meta_path) else {}
     cl = pd.concat([_read(c) for c in closed], ignore_index=True)
@@ -394,7 +395,7 @@ def prospective(frozen_path: str, closed: list[str], features_path: str, policy:
                                     single=("fail", "first")).reset_index()
     per["majority"] = (per["rate"] > 0.5).astype(int)
     df = fr[~fr["labelled"]].merge(per, on="clip_id", how="inner")
-    feats = pd.read_parquet(features_path)[["clip_id", f"ol_{policy}_mf_pdms"]] \
+    feats = _read(features_path)[["clip_id", f"ol_{policy}_mf_pdms"]] \
         if features_path and os.path.exists(features_path) else None
     if feats is not None:
         df = df.merge(feats, on="clip_id", how="left")
@@ -517,12 +518,12 @@ def main():
         has = {c[7:]: int(df[c].sum()) for c in df.columns if c.startswith("has_cl_")}
         print(f"wrote {a.out}: {len(df)} clips, {df.shape[1]} columns; closed-loop labelled: {has}")
     elif a.cmd == "fit":
-        fit(pd.read_parquet(a.features), a.policy, a.target, a.feature_set,
+        fit(_read(a.features), a.policy, a.target, a.feature_set,
             [float(b) for b in a.budgets.split(",")], a.out_prefix)
     elif a.cmd == "predict":
-        predict(pd.read_parquet(a.features), a.policy, a.target, a.feature_set, a.out, a.features, a.budget)
+        predict(_read(a.features), a.policy, a.target, a.feature_set, a.out, a.features, a.budget)
     else:
-        select(pd.read_parquet(a.features), a.policy, a.target, a.feature_set, a.budget,
+        select(_read(a.features), a.policy, a.target, a.feature_set, a.budget,
                a.exclude_labelled, a.out, a.scene_ids)
 
 

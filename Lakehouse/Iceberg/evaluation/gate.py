@@ -246,8 +246,8 @@ def decide(gate: dict, *, runs: str = run_suite.RUNS, baseline: Optional[dict] =
     suite, screen = suites.load(gate["suite"]), suites.load(gate["screen"]) if gate["screen"] else None
     where = {"baseline": baseline or {}, "candidate": candidate or {}, "screen_candidate": candidate or {}}
     out = {"gate": gate["name"], "sha256": registered["sha256"], "registered_at": registered["at"], "verdict": "stopped",
-           "why": None, "suite": gate["suite"], "suite_sha256": gate["suite_sha256"], "level": suite["level"],
-           "baseline_policy": gate["baseline"], "candidate_policy": gate["candidate"], "seeds": gate["seeds"],
+           "why": None, "suite": gate["suite"], "suite_sha256": gate["suite_sha256"], "release": suite.get("release"),
+           "level": suite["level"], "baseline_policy": gate["baseline"], "candidate_policy": gate["candidate"], "seeds": gate["seeds"],
            "runs": {}, "screen": None, "result": None, "situations": {},
            "remarks": [suite["note"]] if suite.get("note") else [], "earlier": [], "finished_at": None}
 
@@ -275,7 +275,8 @@ def decide(gate: dict, *, runs: str = run_suite.RUNS, baseline: Optional[dict] =
         if measure == "auto":
             often = compare(ruler["rows"], ruler["rows"], "failed", LARGEST_MARGIN, unfit)["baseline"]
             measure = "failed" if often is not None and often >= COUNT_FAILURES_FROM else "score"
-        say(f"  baseline          {gate['baseline']} on {suite['name']}; measured is the {MEASURES[measure]}")
+        gold = f" of the Gold release {suite['release']}" if suite.get("release") else ""
+        say(f"  baseline          {gate['baseline']} on {suite['name']}{gold}; measured is the {MEASURES[measure]}")
 
         if screen:
             sheet = registry.policy(gate["candidate"])

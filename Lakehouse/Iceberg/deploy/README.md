@@ -64,6 +64,10 @@ Gold. Without a score for any clip this stage stops and names the folders it sea
 kubectl exec -it $POD -n lakehouse -- python -m nvidia_ingestion.pipeline --gold
 ```
 
+The next run replaces this Gold. `python -m nvidia_ingestion.release_gold make NAME` keeps it under a name
+that evaluations can cite (`evaluation/README.md`, "Suites of Gold"); add `--out` with a folder that the pod
+can write to.
+
 ## Layout
 - `helm/lakehouse/` — the chart (`values.yaml` = definable variables; `values-prod.yaml` = overlay).
 - `docker/Dockerfile.spark` — the Spark image with ingestion code baked in (built by CI).

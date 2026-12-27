@@ -371,7 +371,8 @@ class DatasetAdapter(Protocol):
 
     def clip_info(self, clip_id: str) -> ClipInfo:
         """The drive a clip belongs to, its part of the dataset, place and time: ClipInfo() if the
-        dataset says none of it."""
+        dataset says none of it. It is asked about clips that are not in list_clips(), too, such as
+        those that a policy was trained on, and does not fail there."""
         ...
 
     def sensor_reader(self, clip_id: str, max_t_us: int) -> Optional["SensorReader"]:

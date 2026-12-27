@@ -47,6 +47,8 @@ Usage:
 
     # Pipeline testing
     python -m nvidia_ingestion.edge_case_scorer --backend dummy --top-pct 10
+
+Every run replaces Gold. release_gold.py keeps the Gold of one run under a name.
 """
 
 import abc
@@ -66,6 +68,7 @@ from pyspark.sql import functions as F
 from pyspark.sql.types import (
     BooleanType,
     DoubleType,
+    LongType,
     StringType,
     StructField,
     StructType,
@@ -99,7 +102,23 @@ SCORE_SCHEMA = StructType([
     # signal (conflict/perception) — i.e. is in the on-disk 10TB sample. The
     # difficulty tier is scoped to these; catalog-only clips score on weak
     # metadata alone (battery 2026-06-23) and are excluded from Gold.
+
+    # The axes that the two difficulties are made of: ranks between 0 and 1, if the clip is
+    # covered. NULL from a per-clip backend, which gives one score.
+    StructField("behavioral_axis", DoubleType(), True),
+    StructField("perceptual_camera_axis", DoubleType(), True),
+    StructField("perceptual_lidar_axis", DoubleType(), True),
+    # When the traffic ahead is heaviest, on the clock of the clip. NULL if nobody is ever
+    # ahead, or if the file with the conflict scores is older than this column.
+    StructField("peak_us", LongType(), True),
 ])
+
+# What a scoring run tells about itself in the summary of the snapshot with its scores, as
+# JSON. release_gold.py finds it there, also when later runs have replaced the table.
+ABOUT = "gold-selection"
+
+# The signals are read from these folders and files, below the dataset's folder
+SIGNALS = (".conflict", ".perception", ".camera_perception/camera_gated.parquet", ".planning", ".sky")
 
 
 # ---------------------------------------------------------------------------
@@ -654,6 +673,28 @@ def _shard_paths(directory: str) -> List[str]:
             for f in sorted(os.listdir(directory)) if f.endswith(".parquet")]
 
 
+def signal_files(source_path: str, signals=SIGNALS) -> Dict[str, str]:
+    """{path below the dataset's folder: SHA-256} of the files with the signals, as they are now."""
+    found = {}
+    for signal in signals:
+        path = os.path.join(source_path, signal)
+        for file in [path] if os.path.isfile(path) else [uri[len("file://"):] for uri in _shard_paths(path)]:
+            with open(file, "rb") as fh:
+                found[os.path.relpath(file, source_path)] = hashlib.sha256(fh.read()).hexdigest()
+    return found
+
+
+def scoring_code() -> Dict[str, str]:
+    """{file: its id in Git} of the code that scores. The Spark container has no Git history that could
+    be asked for the commit, but `git log --find-object=<id>` names it wherever there is one."""
+    ids = {}
+    for name in ("edge_case_scorer.py", "daylight.py"):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), "rb") as fh:
+            content = fh.read()
+        ids[name] = hashlib.sha1(b"blob %d\0" % len(content) + content).hexdigest()
+    return ids
+
+
 def _read_score_column(spark, paths: List[str], column: str, what: str,
                        optional_column: bool = False) -> Dict[str, float]:
     """{clip_id: value} of `column` over per-clip score files, NULLs left out.
@@ -794,6 +835,15 @@ def _load_conflict_scores(spark, source_path: str) -> Dict[str, float]:
         "conflict_score", "conflict scores")
 
 
+def _load_peaks(spark, source_path: str) -> Dict[str, int]:
+    """When the traffic ahead of a clip is heaviest, in microseconds on its clock. From the files with the
+    conflict scores; those from before 2026-12-27 have no such column (planning/conflict_runner.py writes it)."""
+    peaks = _read_score_column(
+        spark, _shard_paths(os.path.join(source_path, ".conflict")),
+        "peak_us", "moments with the heaviest traffic", optional_column=True)
+    return {clip_id: int(peak) for clip_id, peak in peaks.items()}
+
+
 def _load_sky_values(spark, source_path: str) -> Dict[str, float]:
     """Measured sky value per clip (`<source>/.sky/*.parquet`, written by
     sky_brightness_runner.py). Clips whose video could not be read have a NULL
@@ -833,6 +883,7 @@ class EdgeCaseScorer:
         self.config = config
         self.backend = backend
         self.nvidia = config.nvidia.dataset in NVIDIA
+        self.signals: Dict[str, str] = {}       # the files that the scores were made from (signal_files)
         self.cat = config.spark_catalog_name
         self.ns_b = config.nvidia.namespace_bronze
         self.ns_s = config.nvidia.namespace_silver
@@ -1020,6 +1071,11 @@ class EdgeCaseScorer:
         else:
             return self._score_per_clip(limit, ts)
 
+    def _check_signals(self, *signals) -> None:
+        """The scores say which files they were made from, so these must not change while they are read."""
+        if signal_files(self.config.nvidia.source_path, signals or SIGNALS) != self.signals:
+            raise ScoreInputError("a file with signals was replaced while it was read. Score again.")
+
     def _score_metadata_bulk(self, limit: int, ts: str) -> DataFrame:
         """Efficient bulk scoring using Spark SQL on metadata tables."""
         print("[GOLD SCORER] Bulk metadata scoring via Spark")
@@ -1027,6 +1083,7 @@ class EdgeCaseScorer:
 
         # Load chunk -> season mapping
         chunk_seasons = _load_chunk_seasons(source) if self.nvidia else {}
+        self.signals = signal_files(source)
 
         joined = self._clips()
         if limit > 0:
@@ -1061,6 +1118,7 @@ class EdgeCaseScorer:
             print(f"  Loaded conflict scores for {len(conflict_scores):,} clips")
         else:
             print("  No conflict scores found; scoring will skip that dimension")
+        peaks = _load_peaks(self.spark, source)
 
         low_conf_scores = _load_low_conf_scores(self.spark, source)
         if low_conf_scores:
@@ -1078,6 +1136,7 @@ class EdgeCaseScorer:
             print("  No sky brightness measurements found; darkness is estimated from "
                   "the sun's position (run nvidia_ingestion.sky_brightness_runner "
                   "to measure it from the footage)")
+        self._check_signals()
 
         # First pass: compute per-clip axes (behavioral=conflict, perceptual=raw).
         recs = []
@@ -1179,6 +1238,10 @@ class EdgeCaseScorer:
                 detail=detail,
                 scored_at=ts,
                 sensor_covered=r["covered"],
+                behavioral_axis=float(r["behavioral"]),
+                perceptual_camera_axis=float(r["perceptual_camera"]),
+                perceptual_lidar_axis=float(r["perceptual_lidar"]),
+                peak_us=peaks.get(r["clip_id"]),
             ))
 
         elapsed = time.time() - t0
@@ -1223,7 +1286,9 @@ class EdgeCaseScorer:
 
         # One pass each instead of a table scan or a recursive glob per clip.
         ego_scores = self._bulk_ego_scores()
+        self.signals = signal_files(source, (".sky",))
         sky_values = _load_sky_values(self.spark, source)
+        self._check_signals(".sky")
         lidar_files = _index_clip_files(
             os.path.join(source, "lidar", "lidar_top_360fov"), "parquet")
         ego_files = _index_clip_files(
@@ -1302,6 +1367,7 @@ class EdgeCaseScorer:
                 detail=detail,
                 scored_at=ts,
                 sensor_covered=True,   # the loop only covers clips with sensor rows
+                behavioral_axis=None, perceptual_camera_axis=None, perceptual_lidar_axis=None, peak_us=None,
             ))
 
             if (i + 1) % 100 == 0 or (i + 1) == len(clip_rows):
@@ -1445,11 +1511,15 @@ class EdgeCaseScorer:
                 raise RuntimeError(f"nothing to build Gold views from: {self.cat}.{self.ns_s} "
                                    f"and {self.cat}.{self.ns_b} are both empty")
 
-        # Write scores table (both difficulty columns persisted)
+        # Write scores table (both difficulty columns persisted), and with it what
+        # release_gold.py has to know about this selection
         scores_table = self._gold("clip_scores")
+        about = {"dataset": self.config.nvidia.dataset, "backend": self.backend.name(), "axis": gold_axis,
+                 "column": diff_col, "top_pct": float(top_pct), "threshold": threshold, "scored": total_scored,
+                 "covered": n_covered, "gold": n_gold, "signals": self.signals, "code": scoring_code()}
         scores_df.writeTo(scores_table).using("iceberg").tableProperty(
             "format-version", "2"
-        ).createOrReplace()
+        ).option(f"snapshot-property.{ABOUT}", json.dumps(about)).createOrReplace()
         print(f"  Wrote {self.spark.table(scores_table).count():,} scores to {scores_table}")
 
         # Each view carries its query for Spark and for Trino (trino_views.py): `d` is
@@ -1607,6 +1677,8 @@ def run_gold_scoring(
             print(f"  Score range:   [{stats['min']:.4f}, {stats['max']:.4f}]")
             print(f"  Score mean:    {stats['mean']:.4f} (std: {deviation})")
         print(f"  Top {top_pct}%:     {sum(1 for v in gold_results.values() if v >= 0)} Gold views")
+        print("  The next run replaces this Gold. To keep it under a name that results can cite: "
+              f"python -m nvidia_ingestion.release_gold make NAME{config.nvidia.dataset_option}")
 
         return scores_df, gold_results
 

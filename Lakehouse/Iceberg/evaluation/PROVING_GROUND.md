@@ -1,6 +1,7 @@
 # The proving ground on Gold: gap analysis and implementation plan
 
-2026-12-26. Updated on 2026-12-27, when the first of three [milestones](#milestones) was built.
+2026-12-26. Updated on 2026-12-27: the first of three [milestones](#milestones) is built, and Gold works with any
+dataset.
 
 The long-term goal is one system that evaluates driving policies (each in its turn the system
 under test, SUT) on Gold-tier data, open loop and closed loop, and feeds what they get wrong back
@@ -24,20 +25,19 @@ Terms follow [TERMINOLOGY.md](../TERMINOLOGY.md). Paths are relative to this fol
 **Most of the parts exist, and for policies that drive by tracks they now work together.** One
 command, `python gate.py synthetic`, runs a candidate and a baseline on frozen suites, open loop and
 closed loop, keeps what it takes to repeat the runs, and ends in a verdict. CI does that with every
-change, on x86 and on ARM, without a dataset or a GPU.
+change, on x86 and on ARM, without a dataset or a GPU. Gold can be built from any dataset with an
+adapter, and kept as a release that suites and results cite.
 
-**Still missing are Gold, cameras and the way back.** Gold has no version that a result could cite.
-Its signals, and the learned policies, fit only NVIDIA's files and cameras. The Spark has no renderer.
-Nothing flows back into curation. The plan therefore puts two contracts at the centre: one for
-datasets and one for driving policies.
+**Still missing are the next dataset, cameras and the way back.** The learned policies fit only NVIDIA's
+cameras. The Spark has no renderer. Nothing flows back into curation. The plan puts two contracts at the
+centre: one for datasets and one for driving policies.
 
 Five findings set the order of work:
 
-1. **The evaluator can change datasets, Gold cannot.** The evaluator reads any dataset through one
-   adapter (`scenario.py:196`). The programs that compute Gold's signals open NVIDIA's files directly
-   (`planning/conflict_runner.py:97`), and the learned policies ask for NVIDIA's cameras by name
-   (`policy_vavam.py:41`). Both have to go through the adapter before a new dataset can have a Gold
-   tier.
+1. **The evaluator could change datasets, Gold and the learned policies could not.** The evaluator reads
+   any dataset through one adapter (`scenario.py:196`). The programs that compute Gold's signals opened
+   NVIDIA's files directly (`planning/conflict_runner.py:97`); now they use the adapter as well ✓. The
+   learned policies still ask for NVIDIA's cameras by name (`policy_vavam.py:41`).
 2. **"As many policies as possible" and "only the Spark" pull apart.** Most public policies looked at
    are pinned to PyTorch 1.9 to 2.4; the Spark's GPU needs 2.7 or later. Giving every policy its own
    server settles the software conflict (a policy on Python 3.8 drives in a simulator on Python 3.12),
@@ -57,10 +57,10 @@ Five findings set the order of work:
 
 The order that follows: close the old dataset (0), make results comparable (A), accept any dataset
 (B) and any policy (C), run a suite with one command that ends in a verdict (D), drive in closed loop
-(E), send failures back (F). A is done, and so is the part of B to E that the first milestone needs.
-**What can be built next without a dataset or a GPU:** B2 to B4, C3, C5, D4 and F4. C4 and C6 need the
-Spark. The rest waits for the first of three [open questions](#open-questions): which dataset comes
-next.
+(E), send failures back (F). A is done, B up to the new dataset itself, and the part of C to E that the
+first milestone needs. **What can be built next without a dataset or a GPU:** C3, C5, D4 and F4. C4 and
+C6 need the Spark. The rest waits for the first of three [open questions](#open-questions): which dataset
+comes next.
 
 ## What "done" means
 
@@ -91,11 +91,10 @@ flowchart LR
   E --> C["Scorecard"]
   E --> F["Failures for the<br/>next release and<br/>for training"]
   classDef todo stroke-dasharray:6 4
-  class L,B,R,C,F todo
+  class B,R,C,F todo
 ```
 
-Dashed: still to be built. Gold's signals exist, but so far they go around the adapter. Only failures from
-discovery suites go back.
+Dashed: still to be built. Only failures from discovery suites go back.
 
 ## Before 9 January
 
@@ -106,39 +105,40 @@ section 8). Whether that covers what was derived from it is for NVIDIA to say.
 | | step | why |
 |---|---|---|
 | 0.1 | Ask NVIDIA: do scores, labels, twins, Cosmos variants and lists of clip identifiers count as the dataset? Do the NuRec scenes (NVIDIA's neural reconstructions), which have an agreement of their own ([card][nurec-data]), end on their own date? | the answers decide how much has to go |
-| 0.2 | List every copy: file share, MinIO with old snapshots and tags, slices, converted clips, twins and scenes, variants, download and container caches on every machine, sample frames in this repository | the licence asks for such a list anyway (section 4.8) |
+| 0.2 | List every copy: file share, MinIO with old snapshots and tags, Gold releases, slices, converted clips, twins and scenes, variants, download and container caches on every machine, sample frames in this repository | the licence asks for such a list anyway (section 4.8) |
 | 0.3 | If the data can still be reached: score the five reference policies that run on it with version 2 of the evaluator on the published slices. CPU only, ≈0.5 s per clip. All it needs is there | otherwise the version 1 tables have to be marked as final for this dataset |
 | 0.4 | If time allows: drive the 3,174 Gold clips and as many random ones in closed loop on tracks, with constant velocity and `reactive_idm`. All it needs is there, apart from the comparison of two suites (E2), which can follow later | shows on thousands of clips whether the traffic-conflict axis finds harder situations. The axis carries over to the next dataset |
 | 0.5 | Say in the documents what will not run any more: `rerun_after_fixes.sh`, the registered triage test (`SKIP.md:155`), the nine-clip HUGSIM comparison (`HUGSIM.md:391`) | nobody should wait for them |
 | 0.6 | Delete, and keep a log. Replace the sample frames | `DROP TABLE` alone leaves the files in place ([Iceberg][iceberg-ddl]), so check that the storage is empty |
 
-For 0.3 and 0.4, in this folder, with one clip id per line in the lists ([how to get
-`gold.txt`](README.md#suites)). Closed loop needs AlpaSim ([how to install it](README.md#closed-loop)).
+For 0.3 and 0.4, in this folder. `slice.txt` has one clip id per line. 0.4 starts from a Gold release
+([how to make one](README.md#suites-of-gold)), after `planning/conflict_runner.py` and the Gold stage have
+run once more. Closed loop needs AlpaSim ([how to install it](README.md#closed-loop)).
 
 ```bash
 python suites.py build slice-60 --dataset nvidia --level open_loop --clips slice.txt
 python run_suite.py --suite slice-60 --workers 8 \
   --policy replay_human,constant_velocity,constant_turn_rate,reactive_idm,stationary
 
-python suites.py build gold-tracks --dataset nvidia --level closed_loop_tracks --clips gold.txt
-python suites.py build control-tracks --dataset nvidia --level closed_loop_tracks --clips control.txt
+R=../user_data/releases/nvidia/2027-01.json
+python suites.py build gold-tracks --release $R --level closed_loop_tracks --clips gold
+python suites.py build control-tracks --release $R --level closed_loop_tracks --clips control --draw 3174
 python run_suite.py --suite gold-tracks --policy constant_velocity,reactive_idm
 python run_suite.py --suite control-tracks --policy constant_velocity,reactive_idm
 ```
 
-The random clips come from `SELECT clip_id FROM iceberg.nvidia_gold.clip_scores WHERE sensor_covered
-ORDER BY random() LIMIT 3174`. The 12,696 drives of 0.4 take ≈4 hours on four x86 cores with little
-traffic and ≈8 with 80 road users per clip, and leave up to 90 GB of logs, which may be deleted. Loading
-the clips comes on top. All of this was measured on synthetic clips in NVIDIA's file layout, on up to 240
-scenes; nobody has tried it on the dataset, on a file share, or on thousands of clips.
+The drives of 0.4, 12,696 at most, take ≈4 hours on four x86 cores with little traffic and ≈8 with 80 road
+users per clip, and leave up to 90 GB of logs, which may be deleted. Loading the clips comes on top. All of
+this was measured on synthetic clips in NVIDIA's file layout, on up to 240 scenes; nobody has tried it on the
+dataset, on a file share, or on thousands of clips.
 
 ## What exists, and what carries over
 
 | part | today | carries over to a new dataset | missing |
 |---|---|---|---|
-| Gold selection | a camera and a lidar difficulty per clip (`nvidia_ingestion/edge_case_scorer.py`) | the scoring rules; not the programs that open the files | a version; signals through the adapter |
-| Bronze, episodes | 16 common tables built from NVIDIA's files (`nvidia_ingestion/canonical_bronze.py`); episodes in 20 scenario classes (`EPISODES.md:41`) | table layout and code | a loader for the new dataset |
-| suites ✓ | frozen lists of cases with a hash, from any dataset with an adapter (`suites.py`) | yes | suites of a Gold release |
+| Gold ✓ | a camera and a lidar difficulty per clip (`nvidia_ingestion/edge_case_scorer.py`), from any dataset with an adapter; releases that stay as they were made (`nvidia_ingestion/release_gold.py`) | yes | |
+| Bronze, episodes | 16 common tables built from NVIDIA's files (`nvidia_ingestion/canonical_bronze.py`), seven of them from any dataset with an adapter (`nvidia_ingestion/common_tables.py`); episodes in 20 scenario classes (`EPISODES.md:41`) | table layout and code | episodes of another dataset |
+| suites ✓ | frozen lists of cases with a hash, from any dataset with an adapter or from a Gold release (`suites.py`) | yes | |
 | open-loop evaluator | six reference policies; VaVAM, DiffusionDrive and three Alpamayo versions | all but the camera names in the learned policies | the learned policies behind the policy server |
 | closed loop on tracks ✓ | AlpaSim 0.224.0 on any clip with an adapter, the policy in a process of its own (`closed_loop.py`) | yes | |
 | closed loop with images | AlpaSim 0.134.0 with our policy bridge on NVIDIA's scenes (`EPISODES.md:52`) | the bridge, after a port to 0.224.0 | scenes of the new dataset; a renderer for ARM |
@@ -148,16 +148,6 @@ scenes; nobody has tried it on the dataset, on a file share, or on thousands of 
 | the way back | nothing | | a failure signal, a search for similar clips, a training manifest |
 
 ## What stands in the way
-
-**Gold's signals go around the adapter.** Traffic conflict, the behavioural score, detector
-confidence and sky brightness each come from a program that looks for NVIDIA's label archives or its
-120° front camera (`planning/conflict_runner.py:97`, `planning/behavioral_runner.py:213`,
-`planning/camera_perception_runner.py:50`, `nvidia_ingestion/sky_brightness_runner.py:42`). The
-scorer also reads NVIDIA's own tables (`nvidia_ingestion/edge_case_scorer.py:919`, `:992`). The
-handover in between is neutral already: one Parquet file per signal, one value per clip (`:645`).
-
-**Gold has no version.** Each scoring run replaces `clip_scores`, and the Gold views carry the
-threshold as a number (`nvidia_ingestion/edge_case_scorer.py:1431`, `:1452`).
 
 **One policy, three programs.** VaVAM sees eight frames in the open-loop evaluator and one in both
 simulators, and AlpaSim's own driver does not seed it (`policy_vavam.py:42`,
@@ -172,8 +162,15 @@ trial for this note a test policy misread the frame of the tracks and ran into t
 followed. Bench2Drive had to correct a camera projection error in its UniAD and VAD ports
 ([news][b2d]). The more policies are connected, the more often this will happen.
 
-Four more obstacles are gone:
+Six more obstacles are gone:
 
+- *Gold's signals went around the adapter.* Four programs looked for NVIDIA's label archives or its 120° front
+  camera (`planning/conflict_runner.py:97`, `planning/behavioral_runner.py:213`,
+  `planning/camera_perception_runner.py:50`, `nvidia_ingestion/sky_brightness_runner.py:42`), and the scorer
+  read NVIDIA's own tables (`nvidia_ingestion/edge_case_scorer.py:919`, `:992`). Now the programs ask the
+  adapter and the scorer reads the common tables. NVIDIA's scores did not change.
+- *Gold had no version* (`nvidia_ingestion/edge_case_scorer.py:1431`, `:1452`): each scoring run replaced it.
+  Now a release keeps it.
 - *Each policy was scored at its own moments* (`evaluator.py:106`), so runs with other horizons could not
   be paired. A suite now fixes the moments for all.
 - *Dropped cases left no trace* (`evaluator.py:206`, `adapters.py:181`). Now every case that was asked for
@@ -248,24 +245,24 @@ every policy is then evaluated without a renderer.
 
 ### Datasets
 
-The adapter becomes the only way into a dataset, for Gold's signals too. Besides ego motion, tracks
+The adapter is the only way into a dataset, for Gold's signals too ✓. Besides ego motion, tracks
 and sensors it supplies camera calibration and mounting, route and driving command, the drive a clip
 belongs to, its training or test part, place and time, and road edges if there are any. What it cannot
 supply it says, in the same terms in which a policy says what it needs. A synthetic dataset is the
 second adapter from the start: it keeps the contract honest and runs in CI.
 
-### Gold releases and suites
+### Gold releases and suites ✓
 
-An Iceberg tag on `clip_scores` keeps a release readable after the table has been replaced and old
-snapshots have expired (tried with Iceberg 1.8.1 and a local catalogue, not yet with Polaris).
-`gold.release` holds dataset, tag, commit, axis, top share, threshold, population and hashes of the
-signal files; `gold.release_clip` holds the axis values of each clip and what brought it in. A release
-is never edited. Its threshold holds for one dataset only, because Gold is a top share of its own
-population.
+`release_gold.py` gives Gold a name. An Iceberg tag on `clip_scores` keeps the scores readable after the table
+has been replaced and old snapshots have expired. `release` holds snapshot, axis, top share, threshold,
+population and hashes of the signal files and of the scoring code; `release_clip` holds the axis values of
+each clip, what brought it in and the moment with the heaviest traffic. Both lie in the Gold layer of their
+dataset, because a threshold holds for one dataset only: Gold is a top share of its own population. A release
+is never edited.
 
 A suite is a frozen list of cases, each a clip and a moment, with a hash of the list and of every clip.
-The runner refuses a list or a clip that does not match (`suites.py` ✓). These are the suites that a Gold
-release needs:
+The runner refuses a list or a clip that does not match. `suites.py` makes the first four of these from a
+release ([how](README.md#suites-of-gold)):
 
 | suite | cases | used for |
 |---|---|---|
@@ -275,10 +272,10 @@ release needs:
 | `discovery` | the rest of Gold, chosen by triage | finding failures, never a verdict |
 | `conformance` | synthetic scenes and a few clips checked by hand | does the policy get the right inputs? |
 
-- Two policies are compared only on cases that neither was trained on.
-- The policy takes over shortly before the moment that made the clip Gold. So far it does so four seconds
-  into every clip, because the conflict runner computes the load at three moments but keeps only the
-  mean (`planning/conflict_runner.py:43`).
+- Two policies are compared only on cases that neither was trained on. That takes a list of those clips. For its
+  Alpamayo models NVIDIA publishes one: 28,317 of 306,150 clips are for testing ([dataset card][pai]).
+- The policy takes over three seconds before the traffic is heaviest, or earlier if the drive would not fit into
+  the clip. A clip in which that comes too early is left out, one without traffic begins after four seconds.
 - A scene in which the recorded drive itself fails when replayed is left out, with the reason ✓.
 
 ### Driving policies
@@ -346,7 +343,7 @@ own rows and no others.
 | `eval.run` | run | suite and policy with their hashes, what was adapted, commit, machine, versions of evaluator, simulator and renderer; how many cases were scored, withdrawn or failed by the policy |
 | `eval.decision` | open-loop decision | the plan itself, so that a new scorer can score old runs; status and reason |
 | `eval.rollout` | closed-loop rollout | run, seed, scene, takeover time, path, outcome, status and reason |
-| `eval.suite`, `eval.suite_case`, `eval.policy` | suite, case in it, policy sheet | what the runs refer to |
+| `eval.suite`, `eval.suite_case`, `eval.policy` | suite, case in it, policy sheet | what the runs refer to, the Gold release of a suite included |
 | `eval.gate` | version of a candidate that was judged | terms as registered before the run; estimate, interval and verdict |
 
 A measure that could not be taken is stored as "not measured", never as zero.
@@ -359,7 +356,7 @@ all that can change a score, so a change in code, weights or suite starts anothe
 
 ```bash
 python registry.py check --dataset nvidia                    # which policy runs, runs adapted, cannot run
-python suites.py build my-suite --dataset nvidia --level closed_loop_tracks --clips clips.txt
+python suites.py build my-suite --release $R --level closed_loop_tracks --clips gold --draw 230
 python run_suite.py --suite my-suite --policy constant_velocity,reactive_idm
 python gate.py my-gate                                       # gates/my-gate.yaml: suite, policies, margin
 ```
@@ -438,9 +435,9 @@ by tests in CI.
 | | work | done when | needs |
 |---|---|---|---|
 | B1 ✓ | Extended adapter contract (`scenario.py`, `adapters.py`) and a synthetic dataset behind it: straight roads, bends, braking and crossing traffic, simple images | the open-loop evaluator runs on it in CI | – |
-| B2 | Gold's signal programs read through the adapter and write the same files as before, traffic conflict also the moment of the highest load. Their rules can stay; the behavioural score is meant for any dataset already (`planning/behavioral_runner.py:8`) | old and new programs give the same values on synthetic files in NVIDIA's layout | – |
-| B3 | The scorer reads the common tables only (`nvidia_ingestion/edge_case_scorer.py:919`, `:992`); table names without a dataset in them | Gold is built from the synthetic dataset, locally | – |
-| B4 | Gold releases: tag and two tables; an existing name is refused; `suites.py` takes clips and moments from a release | after a new scoring run the old release still returns its clips | –; Polaris for the last test |
+| B2 ✓ | Gold's signal programs read through the adapter and write the same files as before, traffic conflict also the moment of the highest load. Their rules can stay; the behavioural score is meant for any dataset already (`planning/behavioral_runner.py:8`) | old and new programs give the same values on synthetic files in NVIDIA's layout | – |
+| B3 ✓ | The scorer reads the common tables only (`nvidia_ingestion/edge_case_scorer.py:919`, `:992`); table names without a dataset in them | Gold is built from the synthetic dataset, locally | – |
+| B4 ✓ | Gold releases: tag and two tables; an existing name is refused; `suites.py` takes clips and moments from a release (`nvidia_ingestion/release_gold.py`) | after a new scoring run the old release still returns its clips | – |
 | B5 ✓ | `suites.py` builds, freezes and exports suites; decisions at the suite's times | two policies with different horizons share every decision point | – |
 | B6 | The new dataset: adapter, loader into the common Bronze tables, both detectors, first Gold release | the adapter passes its conformance test; every clip has a score or a reason | the dataset; a GPU for the detectors |
 
@@ -490,7 +487,8 @@ by tests in CI.
    and on tracks, stores the full record and ends in a verdict. Took A, B1, B5, C1, C2, D1 to D3 and E1,
    but no dataset and no GPU.
 2. **On the new dataset.** Its first Gold release, and learned policies of three families scored open loop,
-   each past its conformance test. Policies on tracks get verdicts. Needs B2 to B4, B6, C3 to C6 and E2.
+   each past its conformance test. Policies on tracks get verdicts. Needs B6, C3 to C6 and E2; B2 to B4 are
+   done.
 3. **With images.** The first closed-loop verdict on a camera policy, and the answer to whether Gold is
    harder than random. Needs E3 to E5.
 
@@ -552,7 +550,10 @@ Upstream as of 2026-12-26. AlpaSim was read and run at `8f5b8941` (0.224.0).
 Everything marked ✓ is tested in CI. Other runs made for this note, on CPU and without the dataset; their
 code is not in the repository:
 
-- the test suite with exactly the packages CI installed at `f62094f`, and the Iceberg tag;
+- the test suite with exactly the packages CI installed at `f62094f`;
+- Gold on Polaris 1.5.0, the version in `docker-compose.yml`: a release still returned its clips after another
+  scoring run and expired snapshots, two suites of it were driven in AlpaSim, and the landed results led back to
+  it;
 - lidar on a second service next to AlpaSim's protocol;
 - a first trial of AlpaSim without NVIDIA's renderer: 24 scenes with a car ahead, on straight and curved
   road, 18 of them braking. AlpaSim's collision verdict and this repository's own (`metrics.py`) agreed in

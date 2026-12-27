@@ -32,6 +32,7 @@ in a paper, expand it once in a terminology box, not a footnote.
 | one scored time window of one clip | **episode** (≈ ISO "concrete scenario" / test case) | — | Iceberg `nvidia_gold.episode` |
 | the format a validator consumes, into which Gold is materialised | **serving mode** — NVIDIA mode (NuRec/NCore), open-loop mode, … ; the act is **serving** (진열) | compatibility mode, validator mode | 호환 모드로 진열 (professor, 2026-09-16) |
 | the curation tiers | **Bronze / Silver / Gold**, "medallion" (금은동) | — | unchanged |
+| Gold as one scoring run left it, kept under a name (`nvidia_ingestion/release_gold.py`) | **Gold release** | snapshot (Iceberg's word; every write makes one) | datasets and software are released, too |
 | the reconstructed scene | **twin** — "neural twin (NuRec)", "OpenUSD twin" | — | |
 | storage tiers | **accumulation** (축적) vs **serving** (진열) | — | professor, 2026-09-16 |
 | evaluation regimes | **open-loop** / **closed-loop**, expanded on first use | — | standard |
@@ -63,4 +64,4 @@ Renamed on 2026-10-06: `harness.py` → `evaluator.py` (`harness.py` stays as a 
 
 검증장 proving ground · 진열 serving (tier / mode) · 축적 accumulation (tier) · 금은동
 medallion tiers · 호환 모드 serving mode · 에피소드 episode · 시나리오 scenario class ·
-주행 정책 driving policy · 교통 참여자 traffic participants / actors.
+주행 정책 driving policy · 교통 참여자 traffic participants / actors · Gold 릴리스 Gold release.

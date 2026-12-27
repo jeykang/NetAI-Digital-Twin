@@ -268,7 +268,8 @@ def decide(tmp_path, monkeypatch):
         runs = Runs(tmp_path, *what, **how)
         runs.version = version
         monkeypatch.setattr(run_suite, "run", runs)
-        done = gate.decide(terms, runs=str(tmp_path), say=lambda text: None)
+        decide.said = []
+        done = gate.decide(terms, runs=str(tmp_path), say=decide.said.append)
         stored = json.loads((tmp_path / "gates" / "mine" / "verdict.json").read_text())
         expect(stored == {k: v for k, v in done.items() if k != "folder"}, "what is stored is not what is returned")
         return done, runs.asked
@@ -289,15 +290,18 @@ def test_a_gate_goes_from_its_terms_to_a_verdict(written, decide):
     expect(done["suite_sha256"] == suites.load("synthetic-closed")["sha256"] and done["runs"]["candidate"].endswith("--1"), f"{done['runs']}")
     expect(set(done["situations"]) == {"lead", "braking", "standing", "crossing", "bend"} and done["situations"]["lead"]["drives"] == 12, "situations")
     expect(done["remarks"] == ["route_idm: it may know the clips"] and not done["earlier"], f"{done['remarks']}")
+    expect(done["release"] is None and not any("release" in line for line in decide.said), f"{decide.said}")
 
 
-def test_a_verdict_repeats_what_makes_its_suite_uncertain(written, decide, monkeypatch):
+def test_a_verdict_repeats_where_its_suite_comes_from_and_what_makes_it_uncertain(written, decide, monkeypatch):
     import suites
 
     terms, load = written(), suites.load
-    monkeypatch.setattr(suites, "load", lambda name: {**load(name), "note": suites.NO_DRIVES})
+    monkeypatch.setattr(suites, "load", lambda name: {**load(name), "note": suites.NO_DRIVES, "release": "2027-01"})
     done, _ = decide(terms, {"constant_velocity": 0.8})
     expect(done["verdict"] == "pass" and done["remarks"] == [suites.NO_DRIVES, "route_idm: it may know the clips"], f"{done['remarks']}")
+    expect(done["release"] == "2027-01" and "constant_velocity on synthetic-closed of the Gold release 2027-01; measured" in
+           "\n".join(decide.said), f"{decide.said}")
 
 
 def test_what_is_measured_depends_on_how_often_the_baseline_fails(written, decide):

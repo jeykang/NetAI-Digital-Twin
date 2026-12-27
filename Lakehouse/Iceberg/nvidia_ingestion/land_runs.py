@@ -33,7 +33,7 @@ from pyspark.sql import functions as F
 
 from nvidia_ingestion.catalog_errors import is_absent
 from nvidia_ingestion.config import NvidiaPipelineConfig, build_spark_session
-from nvidia_ingestion.table_updates import land
+from nvidia_ingestion.table_updates import frame, land
 
 RUN = {"run_id": "string", "suite": "string", "suite_sha256": "string", "dataset": "string", "level": "string",
        "policy": "string", "fingerprint": "string", "weights_sha256": "string", "adapted": "array<string>",
@@ -43,10 +43,11 @@ RUN = {"run_id": "string", "suite": "string", "suite_sha256": "string", "dataset
        "scored": "bigint", "withdrawn": "bigint", "policy_faults": "bigint", "failed": "double", "score": "double",
        "plan_s": "double", "started_at": "string", "finished_at": "string", "record": "string"}
 SUITE = {"suite": "string", "suite_sha256": "string", "title": "string", "dataset": "string", "level": "string",
-         "horizon_s": "double", "takeover_s": "double", "drive_s": "double", "history_s": "double", "clips": "bigint",
-         "cases": "bigint", "left_out": "string", "note": "string"}
+         "release": "string", "release_sha256": "string", "chosen": "string", "horizon_s": "double", "takeover_s": "double",
+         "drive_s": "double", "lead_s": "double", "history_s": "double", "clips": "bigint", "cases": "bigint",
+         "left_out": "string", "note": "string"}
 SUITE_CASE = {"suite": "string", "suite_sha256": "string", "episode_id": "string", "clip_id": "string", "drive_id": "string",
-              "situation": "string", "t0_us": "bigint", "takeover_us": "bigint", "clip_sha256": "string"}
+              "situation": "string", "t0_us": "bigint", "takeover_us": "bigint", "peak_us": "bigint", "clip_sha256": "string"}
 POLICY = {"policy": "string", "fingerprint": "string", "title": "string", "sheet": "string"}
 GATE = {"gate": "string", "terms_sha256": "string", "registered_at": "string", "suite": "string", "suite_sha256": "string",
         "baseline": "string", "candidate": "string", "measure": "string", "margin": "double", "seeds": "bigint",
@@ -58,15 +59,6 @@ GATE = {"gate": "string", "terms_sha256": "string", "registered_at": "string", "
 def _read(*path):
     with open(os.path.join(*path), encoding="utf-8") as fh:
         return json.load(fh)
-
-
-def frame(spark, rows, columns):
-    """A DataFrame with these columns, {name: type}, from dicts. What a dict lacks is null."""
-    exact = {"double": float, "bigint": int}
-    return spark.createDataFrame(
-        [tuple(None if row.get(name) is None else exact.get(kind, lambda value: value)(row[name])
-               for name, kind in columns.items()) for row in rows],
-        ", ".join(f"`{name}` {kind}" for name, kind in columns.items()))
 
 
 def found(runs):

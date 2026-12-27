@@ -5,9 +5,9 @@ from nvidia_ingestion.config import add_dataset_options, build_spark_session, da
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("out", nargs="?", default="/mnt/netai-e2e/_scores_dump.csv")
-add_dataset_options(parser)
+add_dataset_options(parser, files=False)
 args = parser.parse_args()
-cfg = dataset_config(args.dataset, args.root)
+cfg = dataset_config(args.dataset, files=False)
 spark = build_spark_session(cfg)
 df = spark.table(f"{cfg.spark_catalog_name}.{cfg.nvidia.namespace_gold}.clip_scores") \
     .select("clip_id", "difficulty_score", "perception_score", "sensor_covered")

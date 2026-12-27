@@ -6,7 +6,7 @@ Terms follow [TERMINOLOGY.md](../TERMINOLOGY.md) (evaluator, driving policy, act
 |---|---|
 | score a policy at recorded moments (open loop) | `run_eval.py`: [What it reports](#what-it-reports), [Usage](#usage) |
 | let it drive (closed loop) | `closed_loop.py`: [Closed loop](#closed-loop) |
-| compare policies on the same cases | `run_suite.py`: [Suites](#suites), [Runs and verdicts](#runs-and-verdicts) |
+| compare policies on the same cases, for example on Gold | `run_suite.py`: [Suites](#suites), [Runs and verdicts](#runs-and-verdicts) |
 | decide whether a new version may replace the old one | `gate.py`: [Runs and verdicts](#runs-and-verdicts) |
 
 A clip needs ego poses and actor tracks for all of this, but no map, no images and no GPU. A policy may need more.
@@ -277,6 +277,7 @@ docker compose exec -w /opt/spark spark-iceberg python -m nvidia_ingestion.pipel
 
 [planning/README.md](../planning/README.md) has the other signals. What to know about the result:
 
+- **The next scoring run replaces it.** Give it a name before you test policies on it ([Suites of Gold](#suites-of-gold)).
 - **How dark a clip is** gets measured in its pictures, if the adapter names a `front_camera`. Otherwise the height of the
   sun has to say it, and `clip_info` the country and the time on a clock there (`country`, `recorded_at`). The scorer names
   countries that `nvidia_ingestion/daylight.py` has no reference point for: add one, or the sun stands there as at 45° N.
@@ -339,14 +340,7 @@ policies and kept in `suites/<name>.json` together with a hash of every clip.
 ```bash
 python suites.py check                                  # suites and clips are what they were
 python suites.py build my-suite --dataset synthetic --level closed_loop_tracks --clips all
-python suites.py build gold-tracks --dataset nvidia --level closed_loop_tracks --clips gold.txt     # a clip id per line
-```
-
-The clips of the Gold tier come from any of its views:
-
-```bash
-docker compose exec -T trino trino --output-format TSV \
-  --execute "SELECT DISTINCT clip_id FROM iceberg.nvidia_gold.camera" > gold.txt
+python suites.py build my-list --dataset nvidia --level open_loop --clips clips.txt      # a clip id per line
 ```
 
 `build` says what it has left out and why. It also says when the dataset does not tell which clips are from one drive, as
@@ -357,6 +351,49 @@ NVIDIA's does not. Each clip then counts as a drive of its own, and every verdic
 | `synthetic-open` | open loop | 60 clips, 3 decisions each |
 | `synthetic-closed` | closed loop on tracks | the same 60 clips, one drive each |
 | `synthetic-images` | closed loop with images | 6 of them, for policies that drive by drawn images |
+
+### Suites of Gold
+
+Every scoring run changes what is in Gold. A suite therefore takes its clips from a **release**: Gold as it was after one run,
+under a name that stays.
+
+```bash
+# in the Spark container, after Gold scoring. For another dataset than NVIDIA's, add --dataset
+docker compose exec -w /opt/spark spark-iceberg python -m nvidia_ingestion.release_gold make 2027-01
+# on the host
+R=../user_data/releases/nvidia/2027-01.json
+python suites.py build gold-closed --release $R --level closed_loop_tracks --clips gold --draw 230          # for verdicts
+python suites.py build control-closed --release $R --level closed_loop_tracks --clips control --draw 230    # outside Gold
+python suites.py build gold-open --release $R --level open_loop --clips gold --without trained_on.txt
+python suites.py build discovery --release $R --level closed_loop_tracks --clips gold --without gold-closed
+```
+
+`trained_on.txt` names the clips that a policy was trained on, one in each line. For its Alpamayo models NVIDIA publishes them
+with the dataset ([since version 26.10](https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles)):
+
+```bash
+python -c "
+import pyarrow.parquet as pq
+clips = pq.read_table('splits/alpamayo_aligned.parquet').to_pylist()
+print(*(c['clip_id'] for c in clips if c['split'] == 'train'), sep='\n')" > trained_on.txt
+```
+
+- **In closed loop the policy takes over before it gets difficult**: three seconds (`--lead-s`) before the moment with the
+  heaviest traffic, or earlier if the drive would not fit into the rest of the clip. Where that moment comes too early, the
+  clip is left out. A clip without one begins after four seconds, as in any other suite.
+- **The moments come from `planning/conflict_runner.py`.** If its file is from before 2026-12-27 it has none: run it again,
+  and Gold scoring after it. `make` says how many Gold clips have one.
+- **`--draw` takes clips at random**, but the same ones every time, and a second clip of a drive only when each drive has had
+  one. If a clip has no case, the next one takes its place.
+- **`--without` leaves out whole drives**: those in other suites, or those of the clips in a file. A policy must not be judged
+  on what it was trained on. NVIDIA's dataset does not say which clips are from one drive. There only the listed clips
+  themselves are left out, and the suite says so.
+- **Results are broken down by what brought a clip into Gold**, unless the dataset itself says what kind of situation it
+  shows: `traffic`, `perception`, `either` (each would have been enough) or `both` (it took the two together).
+- **A release is never changed, and its name is not used again.** It is stored in `<dataset>_gold.release` and
+  `<dataset>_gold.release_clip`. The scores it was made from can still be read in Spark, however often Gold is scored again:
+  `SELECT * FROM iceberg.nvidia_gold.clip_scores VERSION AS OF '2027-01'`. A suite holds the name and the hash of its release,
+  so every result leads back to it.
 
 ## Runs and verdicts
 
@@ -426,18 +463,20 @@ docker exec -w /opt/spark spark-iceberg /opt/spark/bin/spark-submit nvidia_inges
 | `eval.run` | complete run: suite, policy, versions, machine, result, and `run.json` in full (`record`) |
 | `eval.decision` | open-loop case and seed, with the plan |
 | `eval.rollout` | closed-loop case and seed, with the path, beside the rollouts of `rollouts.py` ([EPISODES.md](EPISODES.md)) |
-| `eval.suite`, `eval.suite_case`, `eval.policy` | suite, case in it, policy sheet |
+| `eval.suite`, `eval.suite_case`, `eval.policy` | suite with its Gold release, case in it, policy sheet |
 | `eval.gate` | version of a candidate that a gate has judged, with the terms and the verdict |
 
 A run that is landed again replaces its own rows and no others. Incomplete runs are not landed. This finds the clips that a
-candidate fails and the baseline does not, to look at them and to curate more of their kind:
+candidate fails and the baseline does not, to look at them and to curate more of their kind. If the suite is one of a Gold
+release, it also says how much traffic each of them had in that release and how hard it was to see, as ranks from 0 to 1:
 
 ```sql
-SELECT c.clip_id, c.situation, c.outcome, s.scene_score
+SELECT c.clip_id, c.situation, c.outcome, r.traffic, r.perception
 FROM iceberg.eval.gate g
+JOIN iceberg.eval.suite s ON s.suite_sha256 = g.suite_sha256
 JOIN iceberg.eval.rollout c ON c.run = g.candidate_run
 JOIN iceberg.eval.rollout b ON b.run = g.baseline_run AND b.episode_id = c.episode_id AND b.rollout = c.rollout
-LEFT JOIN iceberg.nvidia_gold.clip_scores s ON s.clip_id = c.clip_id
+LEFT JOIN iceberg.nvidia_gold.release_clip r ON r.release = s.release AND r.clip_id = c.clip_id
 WHERE g.gate = 'my-gate' AND c.failed AND NOT b.failed
 ORDER BY c.clip_id
 ```
@@ -487,7 +526,7 @@ because its clips are not in the on-disk subset.
 | `synthetic.py` | a computed dataset: 60 short drives in five situations with known answers, for tests and CI |
 | `stand_in.py` | drawn images for it, as an adapter's images and as AlpaSim's renderer, and a policy that drives by them alone |
 | `registry.py`, `registry/` | a sheet for every policy and dataset, and the table of what runs where |
-| `suites.py`, `suites/` | fixed lists of cases, so that all policies are measured at the same moments |
+| `suites.py`, `suites/` | fixed lists of cases, also from a Gold release, so that all policies are measured at the same moments |
 | `run_suite.py` | runs policies on a suite, continues what was stopped, keeps the full record |
 | `gate.py`, `gates/` | compares a candidate with a baseline on terms that were registered before, and gives the verdict |
 | `policy_server.py`, `policy_client.py` | a policy in a process and Python of its own, behind AlpaSim's driver protocol |

@@ -108,6 +108,10 @@ def test_the_peak_is_the_moment_with_the_highest_load(evaluation):
     expect(tried > 40, f"only {tried} cases with anybody ahead")
     still = {"t": [0, 100_000, 200_000], "track": ["car"] * 3, "x": [9.0] * 3, "y": [0.0] * 3}
     expect(rule.busiest(still) == (0, 0.1), f"nobody moves: {rule.busiest(still)}, not the first moment")
+    passing = {"t": [n * 100_000 for n in range(11)], "track": ["car"] * 11, "x": [30.0] * 3 + [4.0] + [30.0] * 7, "y": [0.0] * 11}
+    expect(rule.busiest(passing) == (300_000, 0.2), f"close for a tenth of a second: {rule.busiest(passing)}")
+    gone = {"t": [0, 1_000_000], "track": ["car"] * 2, "x": [9.0] * 2, "y": [0.0] * 2}
+    expect(rule.clip_load(gone) == 0.0, "a box counts at a moment that is more than 0.1 s away")
 
 
 def test_the_box_programs_run_on_a_dataset_that_has_no_files(tmp_path, evaluation):
@@ -186,9 +190,11 @@ def test_a_clip_that_the_adapter_cannot_load_is_named_and_keeps_its_row(dataset,
     expect(all(clip in said for clip in dataset.trouble) and "bend-02" not in said, f"named: {said}")
     out = capsys.readouterr().out
     expect(all(reason in out for reason in ("a disk is gone", "labels cannot be read", "no ego motion")), out)
-    expect({c: (r[load], r["scored_at"]) for c, r in _rows(file).items() if c in dataset.trouble}
-           == {c: (r[load], r["scored_at"]) for c, r in before.items() if c in dataset.trouble}, "a row has changed")
-    dataset.withdrawn = frozenset({"lead-01"})
+    was, now = ({c: (r[load], r["scored_at"], r.get("peak_us")) for c, r in rows.items() if c in dataset.trouble}
+                for rows in (before, _rows(file)))
+    expect(now == was and (name != "conflict_runner" or was["lead-01"][2]), f"a row has changed: {now}, not {was}")
+    del dataset.trouble["lead-01"]
+    dataset.withdrawn = frozenset({"lead-01"})          # it can be read, but must not be
     dataset.run(f"planning.{name}")
     expect(sorted(_rows(file)) == ["bend-02", "crossing-06", "standing-02"], f"left: {sorted(_rows(file))}")
     dataset.trouble["bend-02"], stored = "labels cannot be read", file.read_bytes()

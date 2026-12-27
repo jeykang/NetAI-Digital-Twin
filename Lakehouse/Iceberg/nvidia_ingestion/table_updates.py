@@ -96,6 +96,15 @@ def changes_for(spark, table, df) -> list:
     return changes
 
 
+def frame(spark, rows, columns):
+    """A DataFrame with these columns, {name: type}, from dicts. What a dict lacks is null."""
+    exact = {"double": float, "bigint": int}
+    return spark.createDataFrame(
+        [tuple(None if row.get(name) is None else exact.get(kind, lambda value: value)(row[name])
+               for name, kind in columns.items()) for row in rows],
+        ", ".join(f"`{name}` {kind}" for name, kind in columns.items()))
+
+
 def land(spark, table, rows, key):
     """Put `rows` in the place of those that `table` has for the same `key`, in one commit. All
     other rows stay as they are, and null in a column that only `rows` has. A column that only the

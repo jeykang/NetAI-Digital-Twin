@@ -26,7 +26,7 @@ labels (OOD AUC 0.450) and re-architected. Full detail: [`progress/2026-06.md`](
 |---|---|
 | `nvidia_bronze` | raw sensor data registered via `add_files()` |
 | `nvidia_silver` | quality-filtered views (exclude FAIL clips from `quality_report`) |
-| `nvidia_gold` | edge-case views (top-N% hardest) + `clip_scores` |
+| `nvidia_gold` | edge-case views (top-N% hardest) + `clip_scores`; `release` + `release_clip`: Gold kept under a name |
 
 ## Monthly progress log
 - **[2026-04 — Foundational build](progress/2026-04.md)** — Bronze/Silver/Gold
@@ -50,6 +50,8 @@ labels (OOD AUC 0.450) and re-architected. Full detail: [`progress/2026-06.md`](
   writes `.behavioral/`, and `camera_perception_runner.py` + `write_camera_gated.py` write
   `.camera_perception/`. Emits dual `difficulty_camera`/`difficulty_lidar`
   (`run_gold_score.py --gold-axis camera|lidar`).
+- **Gold release**: every scoring run replaces Gold; `python -m nvidia_ingestion.release_gold make NAME`
+  keeps it under a name that suites and results cite ([`../evaluation/README.md`](../evaluation/README.md)).
 - **Validation**: `validity_battery.py` / `union_validate.py`.
 - **Cosmos augmentation** (A100 cluster, one node): `cosmos_augmentation/select_easy_clips.py`
   → `stage_batch.py` → `cosmos_batch.sbatch` → `apply_hallucination_gate.py`. Setup/creds

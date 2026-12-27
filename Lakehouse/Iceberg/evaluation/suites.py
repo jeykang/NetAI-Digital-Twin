@@ -2,6 +2,8 @@
 """A suite is a fixed list of cases: which clip, and from which moment on.
 
     python suites.py build my-suite --dataset synthetic --level open_loop --clips all
+    python suites.py build gold-closed --release ../user_data/releases/nvidia/2027-01.json \\
+        --level closed_loop_tracks --clips gold --draw 230
     python suites.py check                  # are the suites, and the clips behind them, what they were?
     python suites.py export synthetic-closed --out /tmp
 
@@ -19,6 +21,13 @@ so the cases are chosen once, for all policies, and kept in suites/<name>.json:
     images. The runner refuses a clip that has changed, and a list that does not match its `sha256`.
   * `drive` is the recording that a clip was cut from. Clips of one drive resemble each other, so the
     gate counts drives, not clips.
+  * A Gold release (nvidia_ingestion/release_gold.py) hands over its clips and, for closed loop, the
+    moment in each at which the traffic ahead is heaviest. The policy takes over `lead_s` before it, or
+    earlier if the drive would not fit into the rest of the clip. If the clip has no room for that,
+    because the moment comes too early, it is left out. Without such a moment it is `takeover_s`, as in
+    every other suite.
+  * `--draw` takes clips at random, yet the same ones every time: in the order of a hash of their ids.
+    A second clip of a drive comes after the first ones of all drives.
 
 A suite is never edited. Another list is another suite, with another name.
 """
@@ -32,6 +41,7 @@ import os
 import sys
 from typing import List, Optional, Sequence
 
+import alpasim_scene
 import closed_loop
 import evaluator
 from provenance import text_hash
@@ -40,9 +50,12 @@ from scenario import Scenario
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FOLDER = os.path.join(HERE, "suites")
-REASONS = {**evaluator.REASONS, "recorded_failure": "the recorded drive itself fails here"}     # not to take a clip
+REASONS = {**evaluator.REASONS, "recorded_failure": "the recorded drive itself fails here",     # not to take a clip
+           "early_peak": "the heaviest traffic comes too early in the clip"}
 # The longest plan of a policy with a sheet is 6.4 s, the longest history 3.5 s of images.
 HORIZON_S, HISTORY_S = 6.4, 3.5
+LEAD_S = 3.0        # from the takeover to the heaviest traffic, at least: time to notice it and to react
+OF_RELEASE = {"gold": "clips in Gold", "control": "clips outside Gold", "all": "clips of the release"}
 NO_DRIVES = ("the dataset does not say which clips are from one drive, so each counts as a drive of its own. "
              "If some of them share a drive, a verdict is less certain than it says")
 
@@ -74,7 +87,31 @@ def _hash(suite: dict) -> str:
 
 
 def _pose_before(sc: Scenario, t_us: int) -> int:
-    return max(e.t_us for e in sc.ego if e.t_us <= t_us)
+    return max((e.t_us for e in sc.ego if e.t_us <= t_us), default=sc.ego[0].t_us)
+
+
+def _drive(adapter, clip_id: str) -> str:
+    return adapter.clip_info(clip_id).drive_id or clip_id
+
+
+def _listed(path: str) -> List[str]:
+    """The clip ids of a file with one in each line, or in the first column of each line."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return [line.strip().split(",")[0] for line in fh if line.strip()]
+    except UnicodeDecodeError as error:
+        raise SuiteError(f"{path} is no text file with a clip id in each line") from error
+
+
+def _at_random(adapter, clips: Sequence[str]) -> List[str]:
+    """The clips in an order that has nothing to do with them and is the same every time. The gate counts drives, so a
+    second clip of a drive comes after the first ones of all drives."""
+    seen, order = collections.Counter(), []
+    for clip_id in sorted(clips, key=text_hash):
+        drive = _drive(adapter, clip_id)
+        order.append((seen[drive], len(order), clip_id))
+        seen[drive] += 1
+    return [clip_id for *_, clip_id in sorted(order)]
 
 
 def _decisions(sc: Scenario, suite: dict):
@@ -89,10 +126,18 @@ def _decisions(sc: Scenario, suite: dict):
     return [{"episode_id": evaluator.episode_id(sc.clip_id, t, images), "clip_id": sc.clip_id, "t0_us": t} for t in starts]
 
 
-def _takeover(sc: Scenario, suite: dict):
-    """The closed-loop case of a clip as a list, or (reason, detail)."""
+def _takeover(sc: Scenario, suite: dict, peak_us: Optional[int] = None):
+    """The closed-loop case of a clip as a list, or (reason, detail). It is about the moment `peak_us`, if there is one."""
+    def missing(start):
+        return closed_loop.not_covered(sc, start, suite["history_s"], suite["drive_s"])
+
     start = _pose_before(sc, sc.ego[0].t_us + round(suite["takeover_s"] * 1e6))
-    why = closed_loop.not_covered(sc, start, suite["history_s"], suite["drive_s"])
+    if peak_us is not None:
+        latest = _pose_before(sc, alpasim_scene.span_us(sc)[1] - round(suite["drive_s"] * 1e6) - 1)
+        start = _pose_before(sc, min(latest, peak_us - round(suite["lead_s"] * 1e6)))
+        if missing(start) and not missing(latest):
+            return "early_peak", f"{(peak_us - sc.ego[0].t_us) / 1e6:.1f} s after its start"
+    why = missing(start)
     if why:
         return "not_covered", why
     end = start + round(suite["drive_s"] * 1e6)
@@ -101,33 +146,87 @@ def _takeover(sc: Scenario, suite: dict):
     if recorded["failed"]:
         return "recorded_failure", f"{recorded['outcome']} {recorded['collision_track'] or ''}".strip()
     return [{"episode_id": closed_loop.episode_id(sc.clip_id, start, suite["level"] == "closed_loop_images"),
-             "clip_id": sc.clip_id, "takeover_us": start}]
+             "clip_id": sc.clip_id, "takeover_us": start, **({"peak_us": peak_us} if "release" in suite else {})}]
 
 
-def build(adapter, name: str, level: str, clips: Sequence[str], *, title: str = "", horizon_s: float = HORIZON_S,
+def load_release(path: str) -> dict:
+    """A Gold release, from the file that nvidia_ingestion/release_gold.py has written."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            release = json.load(fh)
+        if _hash(release) == release["sha256"]:
+            return release
+    except (OSError, ValueError, KeyError, AttributeError) as error:
+        raise SuiteError(f"{path} cannot be read as a Gold release: {error!r}") from error
+    raise SuiteError(f"{path} has been edited: its sha256 does not match. release_gold.py can write it again")
+
+
+def build(adapter, name: str, level: str, clips, *, title: str = "", horizon_s: float = HORIZON_S,
           drive_s: float = closed_loop.DRIVE_S, history_s: float = HISTORY_S,
-          takeover_s: float = closed_loop.TAKEOVER_S) -> dict:
-    """Choose the cases of a suite. Deterministic: the same clips give the same suite."""
-    suite = {"name": name, "title": title, "level": level, "dataset": adapter.name,
-             **({"horizon_s": horizon_s} if level == "open_loop" else {"takeover_s": takeover_s, "drive_s": drive_s}),
-             "history_s": history_s, "clips": {}, "cases": [], "left_out": []}
+          takeover_s: float = closed_loop.TAKEOVER_S, lead_s: float = LEAD_S, release: Optional[dict] = None,
+          without: Sequence[str] = (), draw: Optional[int] = None) -> dict:
+    """Choose the cases of a suite. Deterministic: the same clips give the same suite.
+
+    `clips` is a list of ids or, with a Gold `release` (load_release), "gold", "control" or "all" (OF_RELEASE). Of these,
+    `without` leaves out all clips from the drives in other suites or in files with clip ids, such as those that a policy
+    was trained on, and `draw` takes so many at random. Of a clip without a known drive only itself can be left out."""
     if level not in LEVELS:
         raise SuiteError(f"{level!r} is none of {sorted(LEVELS)}")
+    if draw is not None and draw < 1:
+        raise SuiteError(f"{draw} clips cannot be drawn")
+    about, chosen = {clip["clip_id"]: clip for clip in release["clips"]} if release else {}, "listed clips"
+    if isinstance(clips, str):
+        if not release or clips not in OF_RELEASE:
+            raise SuiteError(f"{clips!r} is no list of clips, " + (
+                f"nor one of {sorted(OF_RELEASE)}" if release else "and there is no release to take them from"))
+        chosen, clips = OF_RELEASE[clips], [k for k, clip in about.items() if clips == "all" or clip["gold"] == (clips == "gold")]
     if len(set(clips)) != len(clips):
         raise SuiteError("a clip is listed twice")
-    for clip_id in clips:
+    unknown = [clip_id for clip_id in clips if release and clip_id not in about]
+    if unknown:
+        raise SuiteError(f"{len(unknown)} of {len(clips)} clips are not in the release {release['release']}: {unknown[:3]}")
+    chosen = (f"{draw:,} drawn from " if draw else "all ") + f"{len(clips):,} {chosen}"
+    if without:
+        taken, others = set(), []
+        for other in without:
+            if os.path.isfile(other) and not other.endswith(".json"):
+                ids = _listed(other)
+                unknown = sum(adapter.clip_info(clip_id).drive_id is None for clip_id in ids)
+                taken.update(_drive(adapter, clip_id) for clip_id in ids)
+                others.append(f"{os.path.basename(other)} ({len(ids):,} clips"
+                              + (f", {unknown:,} without a known drive)" if unknown else ")"))
+                continue
+            suite = load(other)
+            if suite["dataset"] != adapter.name:
+                raise SuiteError(f"{suite['name']} is a suite of {suite['dataset']}, not of {adapter.name}")
+            taken.update(clip["drive"] for clip in suite["clips"].values())
+            others.append(suite["name"])
+        clips = [clip_id for clip_id in clips if _drive(adapter, clip_id) not in taken]
+        chosen += f", {len(clips):,} of them from other drives than {', '.join(others)}"
+    suite = {"name": name, "title": title, "level": level, "dataset": adapter.name,
+             **({"release": release["release"], "release_sha256": release["sha256"]} if release else {}),
+             **({"chosen": chosen} if release or without or draw else {}),
+             **({"horizon_s": horizon_s} if level == "open_loop" else {"takeover_s": takeover_s, "drive_s": drive_s}),
+             **({"lead_s": lead_s} if release and level != "open_loop" else {}),
+             "history_s": history_s, "clips": {}, "cases": [], "left_out": []}
+    for clip_id in _at_random(adapter, clips) if draw else clips:
+        if draw and len(suite["clips"]) == draw:
+            break
+        clip = about.get(clip_id, {})
         sc, *why = evaluator.load_clip(adapter, clip_id)
-        cases = tuple(why) if sc is None else (_decisions if level == "open_loop" else _takeover)(sc, suite)
+        cases = tuple(why) if sc is None else _decisions(sc, suite) if level == "open_loop" else _takeover(sc, suite, clip.get("peak_us"))
         if isinstance(cases, tuple):
             suite["left_out"].append({"clip_id": clip_id, "reason": cases[0], "detail": cases[1]})
             continue
         drive = adapter.clip_info(clip_id).drive_id
         if drive is None:
             suite["note"] = NO_DRIVES
-        suite["clips"][clip_id] = {"drive": drive or clip_id, "situation": sc.meta.get("kind"), "content": content(sc)}
+        suite["clips"][clip_id] = {"drive": drive or clip_id, "situation": sc.meta.get("kind") or clip.get("why"),
+                                   "content": content(sc)}
         suite["cases"] += cases
-    if not suite["cases"]:
-        raise SuiteError(f"none of {len(clips)} clips has a case: {suite['left_out'][:3]}")
+    if not suite["cases"] or draw and len(suite["clips"]) < draw:
+        raise SuiteError(f"{len(suite['clips']) or 'none'} of {len(clips)} clips {'has' if len(suite['clips']) < 2 else 'have'} "
+                         f"a case{f', not {draw}' if draw else ''}: {suite['left_out'][:3]}")
     return {**suite, "sha256": _hash(suite)}
 
 
@@ -198,6 +297,8 @@ def _count(suite: dict) -> str:
         f"{suite['name']}: {len(suite['cases'])} cases of {len(suite['clips'])} clips from {len(drives)} drives, "
         f"{LEVELS[suite['level']]}, {suite['dataset']}, sha256 {suite['sha256'][:12]}" + (
             "; left out: " + ", ".join(f"{n} x {REASONS[reason]}" for reason, n in left.most_common()) if left else ""),
+        suite.get("release") and f"from the Gold release {suite['release']} (sha256 {suite['release_sha256'][:12]})",
+        suite.get("chosen"),
         suite.get("note"),
         blind and f"{blind} cases have no images: a policy that needs some cannot complete a run on this suite"]))
 
@@ -209,14 +310,22 @@ def main(arguments: Optional[Sequence[str]] = None):
     does = ap.add_subparsers(dest="what", required=True)
     b = does.add_parser("build", help="choose the cases and write suites/<name>.json")
     b.add_argument("name")
-    b.add_argument("--dataset", required=True, choices=sorted(ADAPTERS))
+    data = b.add_mutually_exclusive_group(required=True)
+    data.add_argument("--dataset", choices=sorted(ADAPTERS))
+    data.add_argument("--release", help="a Gold release, as a file of nvidia_ingestion/release_gold.py. It names the dataset")
     b.add_argument("--level", required=True, choices=sorted(LEVELS))
-    b.add_argument("--clips", required=True, help="clip ids with commas between them, a file with one in each line, or 'all'")
+    b.add_argument("--clips", required=True, help="clip ids with commas between them, a file with one in each line, or 'all'. "
+                   "With a release also 'gold', or 'control' for its clips that are not in Gold")
+    b.add_argument("--draw", type=int, help="take this many of them, at random")
+    b.add_argument("--without", default="", help="leave out the drives of these suites, or of the clips listed in these files, "
+                   "for example of those that a policy was trained on (with commas between them)")
     b.add_argument("--title", default="", help="what it is for, in a few words")
     b.add_argument("--horizon-s", type=float, default=HORIZON_S, help="open loop: longest plan (%(default)s)")
     b.add_argument("--drive-s", type=float, default=closed_loop.DRIVE_S, help="closed loop: length of a drive (%(default)s)")
     b.add_argument("--takeover-s", type=float, default=closed_loop.TAKEOVER_S,
                    help="closed loop: when the policy takes over, from the start of the clip on (%(default)s)")
+    b.add_argument("--lead-s", type=float, default=LEAD_S, help="closed loop, from a release: how long before the heaviest "
+                   "traffic it takes over at the latest (%(default)s)")
     b.add_argument("--history-s", type=float, default=HISTORY_S, help="what is recorded before every case (%(default)s)")
     b.add_argument("--folder", default=FOLDER)
     c = does.add_parser("check", help="compare the suites with their hashes and with the clips as they are now")
@@ -227,14 +336,17 @@ def main(arguments: Optional[Sequence[str]] = None):
     a = ap.parse_args(arguments)
     try:
         if a.what == "build":
-            adapter = get_adapter(a.dataset)
-            if os.path.exists(a.clips):
-                with open(a.clips, encoding="utf-8") as fh:
-                    clips = [line.strip().split(",")[0] for line in fh if line.strip()]
+            release = load_release(a.release) if a.release else None
+            adapter = get_adapter(release["dataset"] if release else a.dataset)
+            if a.clips in OF_RELEASE and (release or a.clips != "all"):
+                clips = a.clips
+            elif os.path.exists(a.clips):
+                clips = _listed(a.clips)
             else:
                 clips = list(adapter.list_clips()) if a.clips == "all" else a.clips.split(",")
             suite = build(adapter, a.name, a.level, clips, title=a.title, horizon_s=a.horizon_s, drive_s=a.drive_s,
-                          history_s=a.history_s, takeover_s=a.takeover_s)
+                          history_s=a.history_s, takeover_s=a.takeover_s, lead_s=a.lead_s, release=release,
+                          without=list(filter(None, a.without.split(","))), draw=a.draw)
             print(f"{_count(suite)}\nwrote {save(suite, a.folder)}")
         elif a.what == "check":
             for name in a.names or names():

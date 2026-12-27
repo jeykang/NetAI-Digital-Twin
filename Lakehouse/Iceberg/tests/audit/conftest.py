@@ -110,4 +110,8 @@ def view_catalog(local_spark, catalogs):
     local_spark.conf.set("spark.sql.catalog.viewcat", "org.apache.iceberg.spark.SparkCatalog")
     local_spark.conf.set("spark.sql.catalog.viewcat.catalog-impl",
                          "org.apache.iceberg.inmemory.InMemoryCatalog")
-    return catalogs("viewcat")
+    # Its store fails for a task that has no row to write, and an adaptive plan of a MERGE into an
+    # empty table has one.
+    local_spark.conf.set("spark.sql.adaptive.enabled", "false")
+    yield catalogs("viewcat")
+    local_spark.conf.unset("spark.sql.adaptive.enabled")

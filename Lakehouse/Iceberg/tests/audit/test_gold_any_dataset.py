@@ -122,6 +122,8 @@ def test_the_tables_hold_what_the_adapter_hands_out(dataset, capsys):
                                               "rear_axle_to_bbox_center": sc.ego_center}, f"{sizes['lead-01', 'vehicle']}")
     expect(tuple(place[k] for k in ("x", "y", "z", "qx", "qy", "qz", "qw")) == (*camera.position, *camera.rotation)
            and json.loads(lens)["fx"] == camera.fx, f"{place}, {lens}")
+    level = dataclasses.replace(sc.ego[0], yaw=1.0, qx=0.0, qy=0.0, qz=0.0, qw=1.0)         # nothing but a heading is known
+    expect(common_tables._rotation(level) == pytest.approx((0, 0, math.sin(0.5), math.cos(0.5))), f"{common_tables._rotation(level)}")
     expect(signals.withdrawn(dataset) == {"standing-05"} and not any(
         row["clip_id"] == "standing-05" for name in tables if name != "Session" for row in tables[name]), "withdrawn")
 

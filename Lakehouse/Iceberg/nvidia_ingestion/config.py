@@ -110,9 +110,14 @@ class NvidiaConfig:
     overwrite_existing: bool = True
 
     @property
-    def options(self) -> str:
+    def dataset_option(self) -> str:
         """What a message has to add to a command, so that it is about this dataset."""
-        return "" if self.dataset in NVIDIA else f" --dataset {self.dataset} --root ..."
+        return "" if self.dataset in NVIDIA else f" --dataset {self.dataset}"
+
+    @property
+    def options(self) -> str:
+        """The same for a program that reads files of the dataset."""
+        return self.dataset_option and f"{self.dataset_option} --root ..."
 
 
 @dataclass
@@ -140,8 +145,9 @@ class NvidiaPipelineConfig:
         return name or self.spark_catalog_name
 
 
-def dataset_config(dataset: str = NVIDIA[0], root: Optional[str] = None) -> NvidiaPipelineConfig:
+def dataset_config(dataset: str = NVIDIA[0], root: Optional[str] = None, files: bool = True) -> NvidiaPipelineConfig:
     """The settings of a dataset. `root` is its folder, in which its signal files lie as well.
+    A program that only works on tables can do without (`files=False`).
 
     Each dataset has its own layers, <dataset>_bronze, <dataset>_silver and <dataset>_gold.
     NVIDIA_NS_* and NVIDIA_SOURCE_PATH hold for NVIDIA's alone: a deployment sets them for
@@ -152,19 +158,20 @@ def dataset_config(dataset: str = NVIDIA[0], root: Optional[str] = None) -> Nvid
         return config
     if not re.fullmatch(r"[a-z][a-z0-9_]*", dataset):
         raise SystemExit(f"{dataset!r} cannot be a part of a table's name: use lower-case letters, digits and _")
-    if not root:
+    if files and not root:
         raise SystemExit(f"--root has to name the folder with the files of {dataset}")
     layers = {f"namespace_{layer}": f"{dataset}_{layer}" for layer in ("bronze", "silver", "gold")}
-    config.nvidia = NvidiaConfig(dataset=dataset, source_path=os.path.abspath(root), **layers)
+    config.nvidia = NvidiaConfig(dataset=dataset, source_path=os.path.abspath(root) if root else "", **layers)
     return config
 
 
-def add_dataset_options(parser) -> None:
-    """--dataset and --root, for dataset_config()."""
+def add_dataset_options(parser, files: bool = True) -> None:
+    """--dataset, and --root if the program reads files, for dataset_config()."""
     parser.add_argument("--dataset", default=NVIDIA[0],
                         help="the dataset, under the name of its adapter (default: %(default)s)")
-    parser.add_argument("--root", help="its folder, as this program sees it. Its signal files are read from "
-                                       "there (default: NVIDIA_SOURCE_PATH, for NVIDIA's dataset only)")
+    if files:
+        parser.add_argument("--root", help="its folder, as this program sees it. Its signal files are read from "
+                                           "there (default: NVIDIA_SOURCE_PATH, for NVIDIA's dataset only)")
 
 
 def build_spark_session(config: NvidiaPipelineConfig, app_name: str = "nvidia-ingestion"):
@@ -191,6 +198,9 @@ def build_spark_session(config: NvidiaPipelineConfig, app_name: str = "nvidia-in
         .config(f"spark.sql.catalog.{catalog}.catalog-impl", "org.apache.iceberg.rest.RESTCatalog")
         .config(f"spark.sql.catalog.{catalog}.uri", cat_cfg.uri)
         .config(f"spark.sql.catalog.{catalog}.warehouse", cat_cfg.warehouse)
+        # Iceberg would send the metrics of every scan to the catalog. Polaris 1.5.0 refuses them
+        # (REPORT_READ_METRICS is not among root's rights), and each refusal logs a stack trace.
+        .config(f"spark.sql.catalog.{catalog}.rest-metrics-reporting-enabled", "false")
         # ResolvingFileIO: handles both file:// (NFS/FUSE) and s3:// (MinIO) paths
         .config(f"spark.sql.catalog.{catalog}.io-impl", "org.apache.iceberg.io.ResolvingFileIO")
         .config(f"spark.sql.catalog.{catalog}.s3.endpoint", storage.endpoint)

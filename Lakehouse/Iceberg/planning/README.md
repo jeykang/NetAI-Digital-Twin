@@ -41,7 +41,8 @@ faster. `write_camera_gated.py` reads only the signal files, so it takes the fol
 
 Then run Gold scoring again (`nvidia_ingestion/run_gold_score.py`, in the Spark
 container). All scores are ranks or are ranked over all clips, so a signal that changes
-for some clips can move every clip.
+for some clips can move every clip. `python -m nvidia_ingestion.release_gold make NAME`
+keeps a Gold under a name before the next run replaces it.
 
 The camera run can be split over GPUs. Each part writes a file of its own, and
 `analyze_camera_perception.py` joins them into `camera_perception.parquet` (and compares
@@ -57,8 +58,9 @@ python3 planning/analyze_camera_perception.py
 What to know about them:
 
 - **The traffic conflict also names a moment.** `peak_us` is when the load on the road ahead is highest, on the clock
-  of the clip. A test of a driving policy starts shortly before it (`evaluation/README.md`, "Suites"). Files from
-  before this column stay valid; run `conflict_runner.py` again to get the moments. The scores do not change by that.
+  of the clip. A closed-loop test starts shortly before it (`evaluation/README.md`, "Suites of Gold"). Files from
+  before this column stay valid. To get the moments, run `conflict_runner.py` again and Gold scoring after it, before
+  you release Gold. The scores do not change by that.
 - **NVIDIA's label archives must stay zips.** The first two programs read
   `labels/obstacle.offline/obstacle.offline.chunk_*.zip`. They do not find extracted labels.
 - **A run never makes a file smaller by accident.** Without input, or if nothing can be

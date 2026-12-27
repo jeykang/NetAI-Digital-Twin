@@ -10,6 +10,7 @@ from .contracts import LAKEHOUSE, expect
 
 pytest.importorskip("pyspark.sql")
 from .test_run_suite import CLIPS, driven, fake_drives, pretend, suite  # noqa: E402,F401  (fixtures)
+from .test_suites import _release  # noqa: E402
 
 NAMESPACE = "audit.eval_"
 
@@ -82,7 +83,7 @@ def test_what_is_landed_is_what_was_run(lakehouse, three_runs, suite, driven):  
 def test_nothing_that_a_suite_says_is_left_behind(lakehouse, evaluation, pretend):
     import run_suite
     import suites
-    from nvidia_ingestion.land_runs import SUITE
+    from nvidia_ingestion.land_runs import SUITE, SUITE_CASE
     from scenario import ClipInfo
     from synthetic import SyntheticAdapter
 
@@ -91,13 +92,19 @@ def test_nothing_that_a_suite_says_is_left_behind(lakehouse, evaluation, pretend
             return ClipInfo()
 
     pretend()
-    for level in ("open_loop", "closed_loop_tracks"):
-        suite = suites.build(NoDrives(), level, level, CLIPS)
+    release = _release({clip: None if clip == "bend-05" else 11_000_000 for clip in CLIPS}, {"lead-02": None})
+    built = {level: suites.build(NoDrives(), level, level, "gold", release=release, draw=4) for level in ("open_loop", "closed_loop_tracks")}
+    for suite in built.values():
         run_suite.run(suite, "replay_human", runs=lakehouse.runs)
-        unknown = set(suite) - {"name", "sha256"} - set(SUITE)
-        expect(not unknown and suite["note"] == suites.NO_DRIVES, f"eval.suite has no column for {unknown}")
+        unknown = set(suite) - {"name", "sha256"} - set(SUITE), set(suite["cases"][0]) - set(SUITE_CASE)
+        expect(unknown == (set(), set()), f"eval.suite and eval.suite_case have no columns for {unknown}")
     lakehouse.land()
-    expect([r["note"] for r in lakehouse.rows("suite")] == [suites.NO_DRIVES] * 2, f"{lakehouse.rows('suite')}")
+    rows, cases = {r["suite"]: r for r in lakehouse.rows("suite")}, {r["episode_id"]: r for r in lakehouse.rows("suite_case")}
+    for name, suite in built.items():
+        told = {k: v for k, v in suite.items() if k not in ("name", "sha256", "clips", "cases", "left_out")}
+        expect({k: rows[name][k] for k in told} == told and told["release_sha256"] == release["sha256"]
+               and told["note"] == suites.NO_DRIVES, f"{rows[name]}, not {told}")
+        expect(all({k: cases[case["episode_id"]][k] for k in case} == case for case in suite["cases"]), f"{name}: {cases}")
 
 
 def test_landing_a_run_again_changes_only_its_own_rows(lakehouse, three_runs, suite, driven, monkeypatch):  # noqa: F811
@@ -267,16 +274,22 @@ def test_verdicts_are_kept_version_by_version(lakehouse, evaluation, monkeypatch
     expect(rows["synthetic-closed--route_idm--1"]["low"] > 0 and json.loads(second["record"])["runs"] == done["runs"], "the first verdict lost its numbers")
 
 
-def test_the_query_in_the_readme_finds_the_clips_that_only_the_candidate_fails(lakehouse, driven, pretend, tmp_path):  # noqa: F811
+def test_the_query_in_the_readme_finds_the_clips_that_only_the_candidate_fails(lakehouse, pretend, tmp_path):  # noqa: F811
     import re
 
     import yaml
 
     import gate
     import suites
+    from nvidia_ingestion.release_gold import CLIP
+    from nvidia_ingestion.table_updates import frame
+    from synthetic import SyntheticAdapter
+
     from .test_gate import TERMS
 
     pretend()
+    release = _release({"bend-05": None, "braking-02": None, "crossing-04": None}, {"lead-01": None, "standing-03": None})
+    driven = suites.build(SyntheticAdapter(), "driven", "closed_loop_tracks", "all", release=release)
     (tmp_path / "mine.yaml").write_text(yaml.safe_dump({
         **TERMS, "suite": suites.save(driven, str(tmp_path)), "baseline": "replay_human", "candidate": "constant_velocity",
         "measure": "failed", "screen": None}))
@@ -284,9 +297,12 @@ def test_the_query_in_the_readme_finds_the_clips_that_only_the_candidate_fails(l
     expect(done["result"]["drives"] == 5 and done["verdict"] == "inconclusive", f"{done}")
     lakehouse.land()
     gold = f"{lakehouse.cfg.spark_catalog_name}.{lakehouse.cfg.nvidia.namespace_gold}"
-    lakehouse.spark.createDataFrame([("bend-05", 0.75)], "clip_id string, scene_score double").writeTo(f"{gold}.clip_scores").create()
+    # the same clips have other scores in another release
+    frame(lakehouse.spark, [{**clip, "release": name, "traffic": traffic} for name, traffic in (("2027-01", 0.75), ("2027-02", 0.25))
+                            for clip in release["clips"] if clip["clip_id"] != "standing-03"], CLIP).writeTo(f"{gold}.release_clip").create()
     query, = re.findall(r"```sql\n(.*?)```", (LAKEHOUSE / "evaluation/README.md").read_text(), re.S)
     rows = lakehouse.spark.sql(query.replace("iceberg.eval.", lakehouse.namespace + ".").replace("iceberg.nvidia_gold.", gold + ".")
                                     .replace("my-gate", "mine")).collect()
-    expect([tuple(r) for r in rows] == [("bend-05", "bend", "off-road", 0.75), ("braking-02", "braking", "collision", None),
-                                        ("crossing-04", "crossing", "collision", None), ("standing-03", "standing", "collision", None)], f"{rows}")
+    expect([tuple(r) for r in rows] == [
+        ("bend-05", "bend", "off-road", 0.75, 0.1), ("braking-02", "braking", "collision", 0.75, 0.1),
+        ("crossing-04", "crossing", "collision", 0.75, 0.1), ("standing-03", "standing", "collision", None, None)], f"{rows}")

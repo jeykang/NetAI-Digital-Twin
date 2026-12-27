@@ -102,6 +102,7 @@ def test_no_reason_is_left_without_a_test(evaluation):
     here = {"withdrawn", "load_failed", "no_data", "no_actor_labels", "no_actors", "too_short", "clip_failed",
             "no_images", "plan_failed", "no_plan", "short_plan", "bad_plan", "score_failed", "no_history",
             "not_covered"}
+    here |= {"simulation_failed"}               # in test_closed_loop.py
     expect(set(evaluator.REASONS) == here, f"new or gone: {set(evaluator.REASONS) ^ here}")
     expect(evaluator.ERRORS | evaluator.POLICY_FAULTS <= here, "a group names a reason that does not exist")
 

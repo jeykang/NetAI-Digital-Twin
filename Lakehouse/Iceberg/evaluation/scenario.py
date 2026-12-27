@@ -237,9 +237,10 @@ COMMAND_ASIDE_M = 3.0
 ROUTE_POINTS, ROUTE_LENGTH_M = 20, 80.0
 
 
-def route_ahead(route: Sequence[Tuple[float, float]], x: float, y: float) -> List[Tuple[float, float]]:
-    """ROUTE_POINTS places on a route, evenly spaced over ROUTE_LENGTH_M from the one closest to
-    (x, y). Fewer where the route ends before."""
+def route_ahead(route: Sequence[Tuple[float, float]], x: float, y: float,
+                n_points: int = ROUTE_POINTS) -> List[Tuple[float, float]]:
+    """`n_points` places on a route from the one closest to (x, y) on, with the spacing that
+    ROUTE_POINTS have over ROUTE_LENGTH_M. Fewer where the route ends before."""
     best = None
     for i, ((ax, ay), (bx, by)) in enumerate(zip(route, route[1:])):
         dx, dy = bx - ax, by - ay
@@ -256,7 +257,7 @@ def route_ahead(route: Sequence[Tuple[float, float]], x: float, y: float) -> Lis
     wanted = spacing                    # how far along the rest of the route the next point lies
     for bx, by in route[i + 1:]:
         length = math.hypot(bx - here[0], by - here[1])
-        while wanted <= length and len(points) < ROUTE_POINTS:
+        while wanted <= length and len(points) < n_points:
             f = wanted / length
             points.append((here[0] + f * (bx - here[0]), here[1] + f * (by - here[1])))
             wanted += spacing

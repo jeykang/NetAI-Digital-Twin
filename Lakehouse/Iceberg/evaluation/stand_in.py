@@ -14,9 +14,11 @@ sees nothing it knows in them.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import math
 import os
 import sys
+from functools import lru_cache
 from typing import List, Optional, Sequence, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -24,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cv2                                  # noqa: E402
 import numpy as np                          # noqa: E402
 
-from frames import rotation                 # noqa: E402
+from frames import rotation, yaw_of         # noqa: E402
 from policies import Policy, follow_path    # noqa: E402
 from scenario import AgentBox, Camera       # noqa: E402
 
@@ -146,3 +148,84 @@ class ImageFollower(Policy):
         x, y = np.array(path).T
         in_lane = np.abs(aside - np.interp(ahead + camera.position[0], x, y)) < 1.4
         return float((ahead + camera.position[0])[in_lane].min()) if in_lane.any() else None
+
+
+# ── the renderer ─────────────────────────────────────────────────────────────────────────
+
+def renderer(adapter):
+    """Answers AlpaSim's SensorsimService with drawings of the clips of `adapter`. The road is the one
+    of the clip; where everybody is, AlpaSim says with every request."""
+    import provenance
+    import protocol as wire
+    from alpasim_scene import placement
+
+    @lru_cache(maxsize=512)
+    def scene(clip_id: str):
+        sc = adapter.load(clip_id)
+        if sc is None:
+            raise LookupError(f"{adapter.name} has no clip {clip_id!r}")
+        at = placement(sc)
+        edges = [[(x - at.x, y - at.y) for x, y in line] for line in sc.road_edges or ()]
+        return sc.cameras, edges, {track: boxes[-1] for track, boxes in sc.agents.items()}
+
+    class Renderer(wire.sensors_grpc.SensorsimServiceServicer):
+        def get_version(self, request, context):
+            return wire.common.VersionId(version_id="stand_in", git_hash=provenance.file_hash(__file__)[:12])
+
+        def get_available_scenes(self, request, context):
+            return wire.common.AvailableScenesReturn(scene_ids=adapter.list_clips())
+
+        def get_available_ego_masks(self, request, context):
+            return wire.sensors.AvailableEgoMasksReturn()
+
+        def get_available_cameras(self, request, context):
+            return wire.sensors.AvailableCamerasReturn(
+                available_cameras=[wire.camera_message(c) for c in scene(request.scene_id)[0].values()])
+
+        def render_rgb(self, request, context):
+            _, edges, boxes = scene(request.scene_id)
+            # The request gives the pose of the camera, not of the vehicle that carries it.
+            camera = wire.camera_of(wire.sensors.AvailableCamerasReturn.AvailableCamera(
+                intrinsics=request.camera_intrinsics, rig_to_camera=wire.pose((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))))
+            sx, sy = request.resolution_w / camera.width, request.resolution_h / camera.height
+            camera = dataclasses.replace(camera, width=request.resolution_w, height=request.resolution_h, fx=sx * camera.fx,
+                                         fy=sy * camera.fy, cx=sx * camera.cx, cy=sy * camera.cy)
+            others = []
+            for o in request.dynamic_objects:
+                where = o.pose_pair.end_pose
+                others.append(dataclasses.replace(boxes[o.track_id], x=where.vec.x, y=where.vec.y,
+                                                  yaw=yaw_of(wire.attitude_of(where))))
+            eye = request.sensor_pose.end_pose
+            image = draw(camera, wire.position_of(eye), wire.attitude_of(eye), edges, others)
+            kind = ".jpg" if request.image_format == wire.sensors.ImageFormat.JPEG else ".png"
+            _, data = cv2.imencode(kind, image[:, :, ::-1])
+            return wire.sensors.RGBRenderReturn(image_bytes=data.tobytes())
+
+    return Renderer()
+
+
+def main():
+    from concurrent import futures
+
+    import grpc
+
+    import protocol as wire
+    from adapters import get_adapter
+
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dataset", default="synthetic", help="name of an adapter whose clips have a camera")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=0, help="0 takes a free one")
+    ap.add_argument("--address-file", help="write host:port here once it answers")
+    ap.add_argument("--parent", type=int, help="stop when the parent is no longer the process with this id")
+    a = ap.parse_args()
+    server = grpc.server(futures.ThreadPoolExecutor(8), options=wire.OPTIONS)
+    wire.sensors_grpc.add_SensorsimServiceServicer_to_server(renderer(get_adapter(a.dataset)), server)
+    address = f"{a.host}:{server.add_insecure_port(f'{a.host}:{a.port}')}"
+    server.start()
+    print(f"images of {a.dataset} are drawn at {address}", flush=True)
+    wire.stay(server, address, a.address_file, a.parent)
+
+
+if __name__ == "__main__":
+    main()

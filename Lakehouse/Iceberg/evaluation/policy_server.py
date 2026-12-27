@@ -99,7 +99,8 @@ class Session:
 
     def __init__(self, request, horizon_s: float, dt_s: float, single: bool):
         vehicle = request.rollout_spec.vehicle
-        self.clip_id, self.seed = request.debug_info.scene_id, request.random_seed
+        # AlpaSim appends when the policy takes over.
+        self.clip_id, self.seed = request.debug_info.scene_id.partition("@t0=")[0], request.random_seed
         self.length, self.width = vehicle.bounding_box.size_x, vehicle.bounding_box.size_y
         self.center = vehicle.rig_to_bounding_box.vec.x
         self.cameras = {c.logical_id: wire.camera_of(c) for c in vehicle.available_cameras}
@@ -340,13 +341,7 @@ def main():
     server, address = serve(PolicyServer(policy, a.horizon_s or asked.get("horizon_s", 4.0),
                                          a.dt_s or asked.get("step_s", 0.1), about), a.host, a.port)
     print(f"{policy.name} answers at {address}", flush=True)
-    if a.address_file:
-        with open(a.address_file + ".tmp", "w") as fh:
-            fh.write(address)
-        os.replace(a.address_file + ".tmp", a.address_file)
-    while a.parent is None or os.getppid() == a.parent:
-        time.sleep(0.5)
-    server.stop(0)
+    wire.stay(server, address, a.address_file, a.parent)
 
 
 if __name__ == "__main__":

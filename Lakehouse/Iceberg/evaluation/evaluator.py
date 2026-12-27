@@ -68,11 +68,12 @@ REASONS = {
     "short_plan": "the policy returned fewer waypoints than asked for",
     "bad_plan": "the policy returned something else than numbers",
     "score_failed": "the metrics raised an error",
+    "simulation_failed": "the simulator could not finish the drive",
 }
 # The ones that say that the policy or the evaluation is broken, and the ones that are the
 # policy's own doing: leaving these out of a comparison would reward a policy for failing where
 # it is hard.
-ERRORS = frozenset({"clip_failed", "plan_failed", "bad_plan", "score_failed"})
+ERRORS = frozenset({"clip_failed", "plan_failed", "bad_plan", "score_failed", "simulation_failed"})
 POLICY_FAULTS = frozenset({"plan_failed", "no_plan", "short_plan", "bad_plan"})
 # How far a recording may end before the horizon: the same time metrics.agent_at bridges.
 COVERAGE_SLACK_US = 200_000
@@ -144,8 +145,8 @@ def history_poses(obs: Observation) -> List[Pose]:
     return [Pose(e.t_us, e.x, e.y, e.yaw) for e in obs.ego_history]
 
 
-def decision_times(sc: Scenario, require_sensors: bool = False,
-                   horizon_s: Optional[float] = None) -> List[int]:
+def decision_times(sc: Scenario, require_sensors: bool = False, horizon_s: Optional[float] = None,
+                   history_s: float = HISTORY_S) -> List[int]:
     """Decision points inside the window where the data actually supports scoring.
 
     The window is the INTERSECTION of ego, agent and (optionally) sensor coverage —
@@ -169,7 +170,7 @@ def decision_times(sc: Scenario, require_sensors: bool = False,
         t_lo, t_hi = max(t_lo, sp[0]), min(t_hi, sp[1])
     need = int(((HORIZON_S if horizon_s is None else horizon_s) + 0.5) * 1e6)
     usable = t_hi - need
-    lo = t_lo + int(HISTORY_S * 1e6)
+    lo = t_lo + int(history_s * 1e6)
     if usable <= lo:
         return []
     return [lo + int(f * (usable - lo)) for f in DECISION_FRACS]

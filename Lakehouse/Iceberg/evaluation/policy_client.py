@@ -171,27 +171,32 @@ def _told(obs: Observation, later: int):
             waypoints=map(wire.vector, vehicle.into([(x, y, now.z) for x, y in obs.route]))))
 
 
-@contextlib.contextmanager
 def served(code: str, *, python: Optional[str] = None, horizon_s: float = 4.0, dt_s: float = 0.1,
            log: Optional[str] = None, environment: Optional[Dict[str, str]] = None, wait_s: float = 1200.0):
     """Start policy_server.py for the policy `module:Class` and give its address, until the block ends.
+    `python` is the interpreter that has the policy's libraries."""
+    return started(f"the server of {code}", [
+        python or sys.executable, os.path.join(HERE, "policy_server.py"), "--policy", code,
+        "--horizon-s", str(horizon_s), "--dt-s", str(dt_s)], log=log, environment=environment, wait_s=wait_s)
 
-    `python` is the interpreter that has the policy's libraries. The server stops with this process,
-    however that comes to its end."""
-    with tempfile.TemporaryDirectory(prefix="policy-") as folder:
+
+@contextlib.contextmanager
+def started(what: str, command: List[str], *, log: Optional[str] = None,
+            environment: Optional[Dict[str, str]] = None, wait_s: float = 1200.0):
+    """Start one of our servers and give its address, until the block ends. It stops with this
+    process, however that comes to its end (protocol.stay)."""
+    with tempfile.TemporaryDirectory(prefix="server-") as folder:
         address_file, log = os.path.join(folder, "address"), log or os.path.join(folder, "log")
         with open(log, "ab") as out:
-            server = subprocess.Popen(
-                [python or sys.executable, os.path.join(HERE, "policy_server.py"), "--policy", code,
-                 "--horizon-s", str(horizon_s), "--dt-s", str(dt_s), "--address-file", address_file,
-                 "--parent", str(os.getpid())], stdout=out, stderr=out, env={**os.environ, **(environment or {})})
+            server = subprocess.Popen([*command, "--address-file", address_file, "--parent", str(os.getpid())],
+                                      stdout=out, stderr=out, env={**os.environ, **(environment or {})})
         try:
             end = time.monotonic() + wait_s
             while not os.path.exists(address_file):
                 if server.poll() is not None or time.monotonic() > end:
                     with open(log, errors="replace") as said:
                         why = said.read()[-2000:].strip()
-                    raise RuntimeError(f"the server of {code} " + (
+                    raise RuntimeError(f"{what} " + (
                         f"is not ready after {wait_s:.0f} s" if server.poll() is None else
                         f"has stopped with exit code {server.returncode}") + f": {why}")
                 time.sleep(0.05)

@@ -20,7 +20,8 @@ import os
 import shutil
 import sys
 import tempfile
-from typing import Sequence, Tuple
+import time
+from typing import Optional, Sequence, Tuple
 
 from scenario import Camera
 
@@ -81,6 +82,18 @@ def _generated() -> str:
 
 
 common, driver, driver_grpc, sensors, sensors_grpc, traffic = _messages()
+
+
+def stay(server, address: str, address_file: Optional[str] = None, parent: Optional[int] = None):
+    """Answer until the process `parent` is no longer the one that this one was started by, or for
+    good. `address_file` gets the address, for policy_client.started to find."""
+    if address_file:
+        with open(address_file + ".tmp", "w") as fh:
+            fh.write(address)
+        os.replace(address_file + ".tmp", address_file)
+    while parent is None or os.getppid() == parent:
+        time.sleep(0.5)
+    server.stop(0)
 
 
 # ── messages ─────────────────────────────────────────────────────────────────────────────

@@ -234,6 +234,46 @@ edges, and the drive a clip was cut from (`clip_info`). What it lacks stays `Non
 are missing or cannot be read belong into `Scenario.actors_missing`, because an empty list of
 actors means an empty road. `synthetic.py` is a small adapter that fills in all of them.
 
+## Closed loop
+
+In open loop a policy plans at a few moments of a recorded drive and never has to live with what it
+planned. In closed loop it takes over: AlpaSim moves the vehicle by its plans, ten a second, and the
+next plan starts from where that has led.
+
+```bash
+alpasim/install_runtime.sh ~/alpasim-runtime          # once; needs git, uv and Rust
+export ALPASIM_PYTHON=~/alpasim-runtime/venv/bin/python
+python closed_loop.py --policy route_idm --clips bend-01,crossing-02 --folder /tmp/drives
+```
+
+This is AlpaSim without its renderer: runtime and controller only, on a CPU, on x86 and on ARM. What it
+drives in are the poses, boxes, route and road edges of a `Scenario`, which `alpasim_scene.py` writes as a
+scene file, so any dataset with an adapter can be driven in. The policy runs in a process of its own behind
+AlpaSim's driver protocol (`policy_server.py`); its sheet in [registry/](registry/README.md) says what it is given.
+
+A drive ends in `collision`, `off-road`, `policy-fault`, `no-progress` or `clean`; `closed_loop.py` defines
+them. Four things to know before reading a result:
+
+- **The others do not react.** They drive as they did in the recording, whatever the policy does. A
+  policy that brakes earlier than the recorded driver is run into from behind, which does not count against it.
+- **Without a renderer there are no images.** On tracks, a policy is given the boxes of the other road users. One
+  that drives by cameras needs a renderer: for the synthetic dataset `stand_in.py` draws the images, which tests the
+  way from the camera to the plan but is no test of a policy that was trained on photographs.
+- **Without road edges a drive can fail but not pass.** Only a collision, a policy fault or no progress can be told;
+  `outcome` stays empty otherwise.
+- **A drive that the simulator could not finish has no outcome.** It counts for nobody and has to be repeated.
+
+On the 60 synthetic clips, from the fourth second on for twelve seconds:
+
+| policy | clean | score | what it fails on |
+|---|---|---|---|
+| `replay_human` | 60 | 1.000 | |
+| `route_idm` | 60 | 0.980 | |
+| `constant_velocity`, `constant_turn_rate`, `reactive_idm` | 12 | 0.200 | runs into whoever brakes, stands or crosses; leaves the road in every bend |
+| `stationary` | 0 | 0.000 | makes no progress |
+
+[alpasim/](alpasim/README.md) is the older way into AlpaSim, with NVIDIA's reconstructed scenes and renderer.
+
 ## Serving, budgeting and the episode space (added 2026-09-21)
 
 Three tools sit beside the evaluator; none imports it or AlpaSim, they consume outputs.
@@ -274,7 +314,13 @@ because its clips are not in the on-disk subset.
 | `scenario.py` | `Scenario` / `Observation` types and the `DatasetAdapter` contract |
 | `adapters.py` | `NvidiaAdapter` (rig→world lift, footprint, tracks) and the list of adapters |
 | `synthetic.py` | a computed dataset: 60 short drives in five situations with known answers, for tests and CI |
-| `stand_in.py` | drawn images for it, and a policy that drives by them alone |
+| `stand_in.py` | drawn images for it, as an adapter's images and as AlpaSim's renderer, and a policy that drives by them alone |
+| `registry.py`, `registry/` | a sheet for every policy and dataset, and the table of what runs where |
+| `policy_server.py`, `policy_client.py` | a policy in a process and Python of its own, behind AlpaSim's driver protocol |
+| `protocol.py`, `proto/`, `frames.py` | that protocol: AlpaSim's message files, and vehicle frames in both conventions |
+| `closed_loop.py` | the closed-loop evaluator: outcome and score of every drive |
+| `alpasim_scene.py` | writes a `Scenario` as a scene that AlpaSim can drive in |
+| `alpasim_drive.py` | runs in AlpaSim's own Python and starts its runtime |
 | `metrics.py` | MF-PDMS sub-metrics, OBB collision, comfort |
 | `evaluator.py` (`harness.py` is a re-export shim) | decision times, no-future `Observation` construction, scoring; per-decision rows with `run_eval.py --per-decision` |
 | `policies.py` | `Policy` contract + oracle, naive baselines and two rule-based planners |
@@ -287,7 +333,7 @@ because its clips are not in the on-disk subset.
 | `materialize.py` | serve a Gold selection in a serving mode (openloop / nurec / ncore) |
 | `skip.py` | validation-budget screen: features / fit / select |
 | `episodes.py` | scenario × episode rows for Iceberg (`nvidia_ingestion/build_episode_tables.py`) |
-| `alpasim/` | closed-loop layer: policy bridge (AlpaSim plugin, `driver=harness`), `run_scene.sh` (catalog or `LOCAL_USDZ_DIR`), `per_clip.py` |
+| `alpasim/` | `install_runtime.sh` for `closed_loop.py`. The older layer with NVIDIA's scenes: policy bridge (AlpaSim plugin, `driver=harness`), `run_scene.sh` (catalog or `LOCAL_USDZ_DIR`), `per_clip.py` |
 | `ncore/` | NCore v4 serving mode: staging script + vendored NVIDIA converter |
 
 `run_eval.py` deliberately has no Spark dependency — the evaluation pipeline should

@@ -3,3 +3,7 @@ title: keeps its turn rate and its distance to whoever is ahead (intelligent dri
 code: policies:ReactiveIDM
 needs: {tracks: true}
 returns: {horizon_s: null, step_s: null}
+notes: |
+  Never brakes harder than about 1.5 m/s^2, since it spreads the braking over the whole horizon. In
+  closed loop on the synthetic clips it runs into everybody who brakes, stands or crosses, and it knows
+  no route, so it leaves the road in every bend. It is a baseline, not a careful driver: that is `route_idm`.

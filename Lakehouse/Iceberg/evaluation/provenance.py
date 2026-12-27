@@ -21,9 +21,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # The modules that decide what a policy is given and what its answer is worth. A change in any of
 # them can change a score, so scores from before and after it belong to different runs. A policy
 # with a module of its own (policy_*.py) is hashed with that policy (registry.py).
-SCORING_CODE = ("adapters.py", "alpasim_scene.py", "closed_loop.py", "evaluator.py", "frames.py",
-                "metrics.py", "policies.py", "policy_client.py", "policy_server.py", "protocol.py",
-                "scenario.py", "stand_in.py", "synthetic.py")
+SCORING_CODE = ("adapters.py", "alpasim_drive.py", "alpasim_scene.py", "closed_loop.py", "evaluator.py",
+                "frames.py", "metrics.py", "policies.py", "policy_client.py", "policy_server.py",
+                "protocol.py", "scenario.py", "stand_in.py", "synthetic.py")
 
 
 def file_hash(path: str) -> str:

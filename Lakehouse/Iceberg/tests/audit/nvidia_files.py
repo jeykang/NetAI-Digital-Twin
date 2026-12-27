@@ -11,6 +11,9 @@ import zipfile
 SLOPE = 0.05                    # five metres up in a hundred
 LATER_US = 3_700                # from a pose of the vehicle to the boxes that were seen from it
 ONWARD_S = 120
+LIDAR = "lidar_top_360fov"
+# How it is mounted: a quarter turned and leaning a little, 1.9 m above the road
+MOUNT = {"sensor_name": LIDAR, "qx": 0.0123407, "qy": 0.0123407, "qz": 0.7069991, "qw": 0.7069991, "x": 1.2, "y": 0.1, "z": 1.9}
 
 
 def _ego_motion(sc):
@@ -28,6 +31,36 @@ def _ego_motion(sc):
     for k in range(1, ONWARD_S * 100):
         rows.append((e.t_us + k * 10_000, e.x + c * speed * k / 100, e.y + s * speed * k / 100, e.yaw, c * speed, s * speed, 0.0, 0.0))
     return rows
+
+
+def write_lidar(root, clips):
+    """Sweeps of the clips, five a second, as Draco clouds in the frame of the sensor, and how it is mounted."""
+    import DracoPy
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from frames import Frame
+
+    from .recording import cloud
+
+    folders = [os.path.join(root, *part.split("/")) for part in (f"lidar/{LIDAR}/{LIDAR}.chunk_0001", "calibration/sensor_extrinsics")]
+    for folder in folders:
+        os.makedirs(folder)
+    sensor = Frame([MOUNT[k] for k in "xyz"], [MOUNT[k] for k in ("qx", "qy", "qz", "qw")])
+    for clip, sc in clips.items():
+        rows = []
+        for i in range(2, len(sc.ego), 2):
+            e, boxes = sc.ego[i], []
+            for b in (b for track in sc.agents.values() for b in track if b.t_us == e.t_us):
+                c, s, dx, dy = math.cos(e.yaw), math.sin(e.yaw), b.x - e.x, b.y - e.y
+                if math.hypot(dx, dy) < 35.0:
+                    boxes.append((c * dx + s * dy, c * dy - s * dx, b.yaw - e.yaw, b.length, b.width, 1.5))
+            points = sensor.into(cloud(boxes, (360, 24))).astype(np.float32)
+            rows.append({"spin_start_timestamp": e.t_us - sc.ego[0].t_us - 100_000, "spin_end_timestamp": e.t_us - sc.ego[0].t_us,
+                         "draco_encoded_pointcloud": DracoPy.encode(points, quantization_bits=16)})
+        pq.write_table(pa.Table.from_pylist(rows), os.path.join(folders[0], f"{clip}.{LIDAR}.parquet"))
+    pq.write_table(pa.Table.from_pylist([{"clip_id": clip, **MOUNT} for clip in clips]),
+                   os.path.join(folders[1], "sensor_extrinsics.chunk_0001.parquet"))
 
 
 def write(root, clips):

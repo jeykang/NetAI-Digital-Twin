@@ -274,6 +274,23 @@ On the 60 synthetic clips, from the fourth second on for twelve seconds:
 
 [alpasim/](alpasim/README.md) is the older way into AlpaSim, with NVIDIA's reconstructed scenes and renderer.
 
+## Suites
+
+Left to themselves, two policies with plans of different length are not asked at the same moments, and
+their scores cannot be compared case by case. A suite is a fixed list of clips and moments, chosen once for all
+policies and kept in `suites/<name>.json` together with a hash of every clip.
+
+```bash
+python suites.py check                                  # suites and clips are what they were
+python suites.py build my-suite --dataset synthetic --level closed_loop_tracks --clips all
+```
+
+| suite | level | cases |
+|---|---|---|
+| `synthetic-open` | open loop | 60 clips, 3 decisions each |
+| `synthetic-closed` | closed loop on tracks | the same 60 clips, one drive each |
+| `synthetic-images` | closed loop with images | 6 of them, for policies that drive by drawn images |
+
 ## Serving, budgeting and the episode space (added 2026-09-21)
 
 Three tools sit beside the evaluator; none imports it or AlpaSim, they consume outputs.
@@ -316,6 +333,7 @@ because its clips are not in the on-disk subset.
 | `synthetic.py` | a computed dataset: 60 short drives in five situations with known answers, for tests and CI |
 | `stand_in.py` | drawn images for it, as an adapter's images and as AlpaSim's renderer, and a policy that drives by them alone |
 | `registry.py`, `registry/` | a sheet for every policy and dataset, and the table of what runs where |
+| `suites.py`, `suites/` | fixed lists of cases, so that all policies are measured at the same moments |
 | `policy_server.py`, `policy_client.py` | a policy in a process and Python of its own, behind AlpaSim's driver protocol |
 | `protocol.py`, `proto/`, `frames.py` | that protocol: AlpaSim's message files, and vehicle frames in both conventions |
 | `closed_loop.py` | the closed-loop evaluator: outcome and score of every drive |

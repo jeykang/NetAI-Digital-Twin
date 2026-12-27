@@ -1,0 +1,11 @@
+name: synthetic
+title: computed drives in five situations, 60 clips (synthetic.py)
+images: drawings
+cameras:
+  camera_front: {looks: front, view_deg: 90, width: 640, height: 360, hz: 10}
+tracks: true
+route: true
+road_edges: true
+renderer: stand_in.py
+licence: {name: this repository}
+notes: Shows that the evaluation works. It says nothing about real traffic.

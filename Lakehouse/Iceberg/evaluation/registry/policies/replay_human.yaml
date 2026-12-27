@@ -1,0 +1,8 @@
+name: replay_human
+title: the recorded driver
+code: policies:ReplayHuman
+needs: {recording: true}
+returns: {horizon_s: null, step_s: null}
+notes: >-
+  No policy but a check of the evaluation. It scores close to 1.0 open loop, and a scene in which it fails in
+  closed loop is not fit to judge anyone.

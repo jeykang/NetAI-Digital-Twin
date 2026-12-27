@@ -1,0 +1,26 @@
+# What this system has to know about a dataset to say which policies can run on it. It describes what
+# the adapter supplies (scenario.Scenario), not what the recordings could be made to give.
+
+name: my_dataset                # the name of the adapter in adapters.py
+title: what it is and who made it
+
+images: photographs             # or drawings. null: none
+cameras:                        # under the names that the adapter uses
+  camera_front:
+    looks: front                # front, front left, front right, rear, rear left, rear right
+    view_deg: 100               # horizontal field of view
+    width: 1920
+    height: 1080
+    hz: 10
+lidar: false
+tracks: true                    # boxes of the other road users
+route: false                    # where the driver was asked to go
+road_edges: false               # needed to say whether a policy left the road
+map: false                      # lanes and traffic lights
+renderer: null                  # what can draw its scenes from any place. null: nothing yet
+
+licence:
+  name: null
+  until: null                   # a date, when it ends
+sources: []
+notes: null

@@ -1,0 +1,69 @@
+# Policies and datasets
+
+One sheet per driving policy (`policies/`) and per dataset (`datasets/`). A policy's sheet says what
+it has to be given and what it returns, a dataset's what its adapter supplies. `../registry.py` sets
+one against the other:
+
+```bash
+python registry.py check --dataset synthetic --policy vavam
+```
+
+- **runs**: the policy gets what it was made for.
+- **runs adapted**: it runs, but gets something else than in its training. What that is stands next to
+  it. Two versions of one policy are still compared fairly that way, two different policies less so.
+- **cannot run**: with the reason, and with what would change it.
+
+`run_suite.py` and `gate.py` take only policies and datasets with a sheet. `run_eval.py` also takes a class
+without one, to try something out.
+
+**A new policy**: copy [policy-form.yaml](policy-form.yaml), which explains every field. It is also what to
+send to somebody who wants a policy evaluated. **A new dataset**: write the adapter
+(`../scenario.py`, `DatasetAdapter`) and copy [dataset-form.yaml](dataset-form.yaml). Then write the table below
+anew with `python registry.py table`; a test compares it with the sheets.
+
+Licences and training data are copied from the sources that each sheet names, as of 27 December 2026. They are
+no legal advice.
+
+## What runs where
+
+Of several reasons the table names one. `registry.py check` lists them all.
+
+<!-- table: written by registry.py -->
+
+### NVIDIA Physical AI Autonomous Vehicles
+
+| policy | open loop | closed loop on tracks | closed loop with images |
+|---|---|---|---|
+| `constant_turn_rate` | runs | runs | cannot run: nothing here can draw this dataset's scenes yet |
+| `constant_velocity` | runs | runs | cannot run: nothing here can draw this dataset's scenes yet |
+| `image_follower` | cannot run: it knows drawings, not photographs | cannot run: it drives by images | cannot run: nothing here can draw this dataset's scenes yet |
+| `reactive_idm` | runs | runs | cannot run: nothing here can draw this dataset's scenes yet |
+| `replay_human` | runs | runs | cannot run: nothing here can draw this dataset's scenes yet |
+| `route_idm` | cannot run: the dataset has no route | cannot run: the dataset has no route | cannot run: nothing here can draw this dataset's scenes yet |
+| `stationary` | runs | runs | cannot run: nothing here can draw this dataset's scenes yet |
+| `alpamayo2_super` | runs | cannot run: it drives by images | cannot run: nothing here can draw this dataset's scenes yet |
+| `alpamayo_1_5` | runs | cannot run: it drives by images | cannot run: nothing here can draw this dataset's scenes yet |
+| `alpamayo_r1` | runs | cannot run: it drives by images | cannot run: nothing here can draw this dataset's scenes yet |
+| `diffusiondrive` | runs adapted: is always told to go straight on; gets NVIDIA's cameras with the crops that were made for nuPlan's | cannot run: it drives by images | cannot run: nothing here can draw this dataset's scenes yet |
+| `ltf` | cannot run: there is no bridge to it yet | cannot run: there is no bridge to it yet | cannot run: there is no bridge to it yet |
+| `vavam` | runs adapted: is always told to go straight on | cannot run: it drives by images | cannot run: nothing here can draw this dataset's scenes yet |
+
+### Computed drives in five situations, 60 clips (synthetic.py)
+
+| policy | open loop | closed loop on tracks | closed loop with images |
+|---|---|---|---|
+| `constant_turn_rate` | runs | runs | runs |
+| `constant_velocity` | runs | runs | runs |
+| `image_follower` | runs | cannot run: it drives by images | runs |
+| `reactive_idm` | runs | runs | runs |
+| `replay_human` | runs | runs | runs |
+| `route_idm` | runs | runs | runs |
+| `stationary` | runs | runs | runs |
+| `alpamayo2_super` | cannot run: it knows photographs, not drawings | cannot run: it drives by images | cannot run: it knows photographs, not drawings |
+| `alpamayo_1_5` | cannot run: it knows photographs, not drawings | cannot run: it drives by images | cannot run: it knows photographs, not drawings |
+| `alpamayo_r1` | cannot run: it knows photographs, not drawings | cannot run: it drives by images | cannot run: it knows photographs, not drawings |
+| `diffusiondrive` | cannot run: it knows photographs, not drawings | cannot run: it drives by images | cannot run: it knows photographs, not drawings |
+| `ltf` | cannot run: there is no bridge to it yet | cannot run: there is no bridge to it yet | cannot run: there is no bridge to it yet |
+| `vavam` | cannot run: it knows photographs, not drawings | cannot run: it drives by images | cannot run: it knows photographs, not drawings |
+
+<!-- end of the table -->

@@ -1,0 +1,46 @@
+# What this system has to know about a driving policy before it can run it. Fill in what you know, send
+# it back or put it into registry/policies/. A line that does not apply can be left out.
+
+name: my_policy                 # short; the class in `code` carries the same one
+title: what it is and who made it
+code: null                      # module:Class with plan(obs) as in policies.py. null: there is no bridge yet
+
+needs:                          # leave out what the policy does not use
+  images: photographs           # what it was trained on: photographs or drawings
+  cameras:                      # each camera whose images it takes, under the name in the dataset
+    camera_front:
+      looks: front              # front, front left, front right, rear, rear left, rear right
+      view_deg: 100             # horizontal field of view. null: not known
+      images: 4                 # how many, the newest from the moment of the decision
+      every_s: 0.5              # time between two of them
+  lidar: false                  # the points of the last sweep
+  tracks: false                 # position, heading, size and class of the other road users
+  route: false                  # points along the way, 80 m ahead
+  map: false                    # lanes and traffic lights
+  text: false                   # instructions in words
+  recording: false              # the recorded drive itself: only for `replay_human`
+
+adapted: []                     # where the bridge gives it something else than it was trained with
+
+returns:
+  horizon_s: 4.0                # how far ahead it plans. null: as far as it is asked
+  step_s: 0.5                   # time between two points; any multiple of it can be asked for. null: any
+closed_loop:                    # what it is asked for in the simulator. Left out: the same
+  horizon_s: 4.0
+  step_s: 0.5
+seeded: true                    # the same seed gives the same plan. false: it draws numbers of its own.
+                                # null: it draws none
+
+runs_on:                        # as far as it is known
+  gpu_gb: 24
+  python: "3.10"
+  torch: "2.8"
+  arm: not tried
+
+trained_on: []                  # datasets; the comparison leaves out clips a policy may know
+seen: {}                        # dataset in registry/datasets/ -> what the policy may know of it
+licence:
+  code: null
+  weights: null
+sources: []                     # where the above is from
+notes: null

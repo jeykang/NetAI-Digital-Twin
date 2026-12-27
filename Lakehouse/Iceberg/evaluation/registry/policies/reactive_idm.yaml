@@ -1,0 +1,5 @@
+name: reactive_idm
+title: keeps its turn rate and its distance to whoever is ahead (intelligent driver model)
+code: policies:ReactiveIDM
+needs: {tracks: true}
+returns: {horizon_s: null, step_s: null}

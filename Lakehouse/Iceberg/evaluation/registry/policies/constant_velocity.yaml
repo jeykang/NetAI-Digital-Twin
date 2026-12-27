@@ -1,0 +1,6 @@
+name: constant_velocity
+title: keeps its speed and its heading
+code: policies:ConstantVelocity
+needs: {}
+returns: {horizon_s: null, step_s: null}
+notes: The baseline that a learned policy has to beat. It sees nobody and takes no bend.

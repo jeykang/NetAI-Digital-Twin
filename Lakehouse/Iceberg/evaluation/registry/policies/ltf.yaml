@@ -1,0 +1,16 @@
+name: ltf
+title: Latent TransFuser, NAVSIM version (autonomousvision)
+code: null
+needs:
+  images: photographs
+  cameras:
+    cam_l0: {looks: front left, view_deg: null, images: 1, every_s: 0.5}
+    cam_f0: {looks: front, view_deg: null, images: 1, every_s: 0.5}
+    cam_r0: {looks: front right, view_deg: null, images: 1, every_s: 0.5}
+returns: {horizon_s: 4.0, step_s: 0.5}
+trained_on: [nuPlan (NAVSIM)]
+licence: {code: Apache-2.0, weights: Apache-2.0}
+sources:
+  - https://github.com/autonomousvision/navsim/blob/main/docs/agents.md
+  - https://huggingface.co/autonomousvision/navsim_baselines
+notes: So far it only drives in HUGSIM, through that project's own client (HUGSIM.md).

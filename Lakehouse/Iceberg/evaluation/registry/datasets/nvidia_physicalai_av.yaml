@@ -1,0 +1,22 @@
+name: nvidia_physicalai_av
+title: NVIDIA Physical AI Autonomous Vehicles
+images: photographs
+cameras:
+  camera_front_wide_120fov: {looks: front, view_deg: 120, width: 1920, height: 1080, hz: 30}
+  camera_front_tele_30fov: {looks: front, view_deg: 30, width: 1920, height: 1080, hz: 30}
+  camera_cross_left_120fov: {looks: front left, view_deg: 120, width: 1920, height: 1080, hz: 30}
+  camera_cross_right_120fov: {looks: front right, view_deg: 120, width: 1920, height: 1080, hz: 30}
+  camera_rear_left_70fov: {looks: rear left, view_deg: 70, width: 1920, height: 1080, hz: 30}
+  camera_rear_right_70fov: {looks: rear right, view_deg: 70, width: 1920, height: 1080, hz: 30}
+  camera_rear_tele_30fov: {looks: rear, view_deg: 30, width: 1920, height: 1080, hz: 30}
+lidar: true
+tracks: true
+licence:
+  name: NVIDIA Autonomous Vehicle Dataset License Agreement
+  until: 2027-01-09
+sources:
+  - https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles
+notes: >-
+  The licence runs for twelve months from the download, so the date is the one of this project. NVIDIA's own
+  renderer draws the scenes of a part of the clips, which AlpaSim 0.134.0 drives (ALPASIM.md), but run_suite.py
+  does not use it.

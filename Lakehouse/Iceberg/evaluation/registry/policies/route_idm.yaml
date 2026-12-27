@@ -1,0 +1,6 @@
+name: route_idm
+title: follows the route and yields to whoever is on it or about to be (intelligent driver model)
+code: policies:RouteIDM
+needs: {tracks: true, route: true}
+returns: {horizon_s: null, step_s: null}
+notes: Knows by rule what a learned policy has to find out. It should pass the synthetic suites.

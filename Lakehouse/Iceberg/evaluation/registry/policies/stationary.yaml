@@ -1,0 +1,6 @@
+name: stationary
+title: stays where it is
+code: policies:Stationary
+needs: {}
+returns: {horizon_s: null, step_s: null}
+notes: The lower end of the scale. It hits nobody and gets nowhere.

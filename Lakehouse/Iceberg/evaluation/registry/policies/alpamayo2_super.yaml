@@ -1,0 +1,24 @@
+name: alpamayo2_super
+title: Alpamayo 2 Super, 34B (NVIDIA)
+code: policy_alpamayo:Alpamayo2Policy
+needs:
+  images: photographs
+  cameras:
+    camera_cross_left_120fov: {looks: front left, view_deg: 120, images: 4, every_s: 0.1}
+    camera_front_wide_120fov: {looks: front, view_deg: 120, images: 4, every_s: 0.1}
+    camera_cross_right_120fov: {looks: front right, view_deg: 120, images: 4, every_s: 0.1}
+    camera_rear_left_70fov: {looks: rear left, view_deg: 70, images: 4, every_s: 0.1}
+    camera_rear_tele_30fov: {looks: rear, view_deg: 30, images: 4, every_s: 0.1}
+    camera_rear_right_70fov: {looks: rear right, view_deg: 70, images: 4, every_s: 0.1}
+    camera_front_tele_30fov: {looks: front, view_deg: 30, images: 4, every_s: 0.1}
+returns: {horizon_s: 6.4, step_s: 0.1}
+seeded: true
+runs_on: {gpu_gb: 76, torch: "2.8", arm: not tried here; AlpaSim's ARM image includes it}
+trained_on: [NVIDIA's own recordings]
+seen:
+  nvidia_physicalai_av: the model card lists the dataset and does not say whether clips of it were used for training
+licence: {code: Apache-2.0, weights: OpenMDW-1.1}
+sources:
+  - https://huggingface.co/nvidia/Alpamayo2-Super
+  - https://github.com/NVlabs/alpasim/blob/main/src/driver/pyproject.toml
+notes: Memory is NVIDIA's figure for an H100. In 8 bit it is another policy and needs a sheet of its own.

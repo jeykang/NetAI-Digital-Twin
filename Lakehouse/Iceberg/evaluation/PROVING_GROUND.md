@@ -1,9 +1,12 @@
-# The proving ground on Gold: gap analysis and implementation plan (2026-12-26)
+# The proving ground on Gold: gap analysis and implementation plan
+
+2026-12-26. Updated on 2026-12-27, when the first of three [milestones](#milestones) was built.
 
 The long-term goal is one system that evaluates driving policies (each in its turn the system
 under test, SUT) on Gold-tier data, open loop and closed loop, and feeds what they get wrong back
-into curation. This note compares that goal with the repository at `f62094f` and plans the work.
-Nothing in the phases below has been built yet.
+into curation. This note compares that goal with the repository at `f62094f`, to which its line
+numbers refer, and plans the work. Steps marked ✓ are done; [README.md](README.md) says how to use
+what they brought.
 
 Four facts frame the plan:
 
@@ -18,10 +21,14 @@ Terms follow [TERMINOLOGY.md](../TERMINOLOGY.md). Paths are relative to this fol
 
 ## Short answer
 
-**Most of the parts exist. What is missing is what connects them, and a way to change datasets.** No
-evaluation code reads Gold, Gold has no version that a result could cite, every run is started by
-hand, no rule turns scores into a verdict, and nothing flows back into curation. Several parts also
-fit only NVIDIA's files and cameras. The plan therefore puts two contracts at the centre: one for
+**Most of the parts exist, and for policies that drive by tracks they now work together.** One
+command, `python gate.py synthetic`, runs a candidate and a baseline on frozen suites, open loop and
+closed loop, keeps what it takes to repeat the runs, and ends in a verdict. CI does that with every
+change, on x86 and on ARM, without a dataset or a GPU.
+
+**Still missing are Gold, cameras and the way back.** Gold has no version that a result could cite.
+Its signals, and the learned policies, fit only NVIDIA's files and cameras. The Spark has no renderer.
+Nothing flows back into curation. The plan therefore puts two contracts at the centre: one for
 datasets and one for driving policies.
 
 Five findings set the order of work:
@@ -33,27 +40,27 @@ Five findings set the order of work:
    tier.
 2. **"As many policies as possible" and "only the Spark" pull apart.** Most public policies looked at
    are pinned to PyTorch 1.9 to 2.4; the Spark's GPU needs 2.7 or later. Giving every policy its own
-   server settles the software conflict (tried: a policy on Python 3.8 drove in a simulator on
-   Python 3.12), but not the GPU. Such a policy has to be ported, or served from an x86 machine.
-3. **Closed loop runs without NVIDIA's renderer, but not yet with realistic images.** In a trial for
-   this note, the simulator AlpaSim drove 24 synthetic scenes made from this repository's `Scenario`
-   type on four CPU cores, with policies that read tracks and with one that saw only the images of a
-   small stand-in renderer. What the Spark lacks is a photorealistic renderer. Until it has one,
-   policies that use cameras get open-loop scores, not a verdict.
+   server settles the software conflict (a policy on Python 3.8 drives in a simulator on Python 3.12),
+   but not the GPU. Such a policy has to be ported, or served from an x86 machine.
+3. **Closed loop runs without NVIDIA's renderer, but not yet with realistic images.** The simulator
+   AlpaSim drives any clip with an adapter on four CPU cores, with policies that read tracks and with
+   one that sees only the images of a small stand-in renderer. What the Spark lacks is a photorealistic
+   renderer. Until it has one, policies that use cameras get open-loop scores, not a verdict.
 4. **Open loop cannot be the judge, and Gold has not been shown to select failures.** For VaVAM, the
    learned policy tested most so far, the open-loop score does not separate the scenes it drives
    cleanly from those it fails (`ALPASIM.md:245`). The curation axes rank its failures no better than
    chance (`SKIP.md:30`), and traffic conflict alone ranks them the wrong way round (`SKIP.md:34`).
    So closed loop decides, and "Gold is harder" is a registered test with a random control.
-5. **Results of different dates cannot be compared.** The published scores come from version 1 of the
-   evaluator (`README.md:70`), which is now at version 2, and a rollout does not say which version or
-   seed produced it.
+5. **Older results cannot be compared with new ones.** The published scores come from version 1 of the
+   evaluator (`README.md:70`), which is now at version 2, and the older rollouts do not say which
+   version or seed produced them. Runs made with `run_suite.py` do.
 
 The order that follows: close the old dataset (0), make results comparable (A), accept any dataset
 (B) and any policy (C), run a suite with one command that ends in a verdict (D), drive in closed loop
-(E), send failures back (F). A and large parts of B to E can be built and tested on synthetic scenes,
-without a dataset or a GPU. The rest waits for the first of three [open questions](#open-questions):
-which dataset comes next.
+(E), send failures back (F). A is done, and so is the part of B to E that the first milestone needs.
+**What can be built next without a dataset or a GPU:** B2 to B4, C3, C5, D4 and F4. C4 and C6 need the
+Spark. The rest waits for the first of three [open questions](#open-questions): which dataset comes
+next.
 
 ## What "done" means
 
@@ -69,22 +76,26 @@ which dataset comes next.
 ```mermaid
 flowchart LR
   D["Dataset<br/>adapter"] --> G["Gold<br/>signals"]
-  G --> S["Releases<br/>and suites"]
+  G --> L["Gold<br/>releases"]
+  L --> S["Suites"]
   S --> N["Suite<br/>runner"]
-  P["Policy sheets,<br/>server, bridges"] --> N
+  B["Bridges to<br/>learned policies"] --> P["Policy sheets<br/>and server"]
+  P --> N
   N --> O["Open-loop<br/>evaluator"]
   N --> T["AlpaSim<br/>on tracks"]
   N --> R["AlpaSim with<br/>a renderer"]
   O --> E["Records"]
   T --> E
   R --> E
-  E --> V["Verdict and<br/>scorecard"]
+  E --> V["Verdict"]
+  E --> C["Scorecard"]
   E --> F["Failures for the<br/>next release and<br/>for training"]
   classDef todo stroke-dasharray:6 4
-  class S,P,N,T,R,V,F todo
+  class L,B,R,C,F todo
 ```
 
-Dashed: to be built. The records exist in part. Only failures from discovery suites go back.
+Dashed: still to be built. Gold's signals exist, but so far they go around the adapter. Only failures from
+discovery suites go back.
 
 ## Before 9 January
 
@@ -96,22 +107,44 @@ section 8). Whether that covers what was derived from it is for NVIDIA to say.
 |---|---|---|
 | 0.1 | Ask NVIDIA: do scores, labels, twins, Cosmos variants and lists of clip identifiers count as the dataset? Do the NuRec scenes (NVIDIA's neural reconstructions), which have an agreement of their own ([card][nurec-data]), end on their own date? | the answers decide how much has to go |
 | 0.2 | List every copy: file share, MinIO with old snapshots and tags, slices, converted clips, twins and scenes, variants, download and container caches on every machine, sample frames in this repository | the licence asks for such a list anyway (section 4.8) |
-| 0.3 | If the data can still be reached: score the five reference policies with version 2 of the evaluator on the published slices. CPU only, ≈0.5 s per clip | otherwise the version 1 tables have to be marked as final for this dataset |
-| 0.4 | If time allows: drive the 3,174 Gold clips and as many random ones in closed loop on tracks, with constant velocity and `reactive_idm`; ≈15 core-hours at the rate of the trial. Needs C2 and E1 first | shows on thousands of clips whether the traffic-conflict axis finds harder situations. The axis carries over to the next dataset |
+| 0.3 | If the data can still be reached: score the five reference policies that run on it with version 2 of the evaluator on the published slices. CPU only, ≈0.5 s per clip. All it needs is there | otherwise the version 1 tables have to be marked as final for this dataset |
+| 0.4 | If time allows: drive the 3,174 Gold clips and as many random ones in closed loop on tracks, with constant velocity and `reactive_idm`. All it needs is there, apart from the comparison of two suites (E2), which can follow later | shows on thousands of clips whether the traffic-conflict axis finds harder situations. The axis carries over to the next dataset |
 | 0.5 | Say in the documents what will not run any more: `rerun_after_fixes.sh`, the registered triage test (`SKIP.md:155`), the nine-clip HUGSIM comparison (`HUGSIM.md:391`) | nobody should wait for them |
 | 0.6 | Delete, and keep a log. Replace the sample frames | `DROP TABLE` alone leaves the files in place ([Iceberg][iceberg-ddl]), so check that the storage is empty |
+
+For 0.3 and 0.4, in this folder, with one clip id per line in the lists ([how to get
+`gold.txt`](README.md#suites)). Closed loop needs AlpaSim ([how to install it](README.md#closed-loop)).
+
+```bash
+python suites.py build slice-60 --dataset nvidia --level open_loop --clips slice.txt
+python run_suite.py --suite slice-60 --workers 8 \
+  --policy replay_human,constant_velocity,constant_turn_rate,reactive_idm,stationary
+
+python suites.py build gold-tracks --dataset nvidia --level closed_loop_tracks --clips gold.txt
+python suites.py build control-tracks --dataset nvidia --level closed_loop_tracks --clips control.txt
+python run_suite.py --suite gold-tracks --policy constant_velocity,reactive_idm
+python run_suite.py --suite control-tracks --policy constant_velocity,reactive_idm
+```
+
+The random clips come from `SELECT clip_id FROM iceberg.nvidia_gold.clip_scores WHERE sensor_covered
+ORDER BY random() LIMIT 3174`. The 12,696 drives of 0.4 take ≈4 hours on four x86 cores with little
+traffic and ≈8 with 80 road users per clip, and leave up to 90 GB of logs, which may be deleted. Loading
+the clips comes on top. All of this was measured on synthetic clips in NVIDIA's file layout, on up to 240
+scenes; nobody has tried it on the dataset, on a file share, or on thousands of clips.
 
 ## What exists, and what carries over
 
 | part | today | carries over to a new dataset | missing |
 |---|---|---|---|
 | Gold selection | a camera and a lidar difficulty per clip (`nvidia_ingestion/edge_case_scorer.py`) | the scoring rules; not the programs that open the files | a version; signals through the adapter |
-| Bronze, episodes | 16 common tables built from NVIDIA's files (`nvidia_ingestion/canonical_bronze.py`); episodes in 20 scenario classes (`EPISODES.md:41`) | table layout and code | a loader for the new dataset; suites |
-| open-loop evaluator | five reference policies; VaVAM, DiffusionDrive and three Alpamayo versions | all but the camera names in the learned policies | a reason for every dropped case; the same moments for every policy |
-| closed loop | AlpaSim 0.134.0 with our policy bridge on NVIDIA's scenes (`EPISODES.md:52`) | the bridge, after a port to 0.224.0 | scenes of the new dataset; a renderer for ARM |
+| Bronze, episodes | 16 common tables built from NVIDIA's files (`nvidia_ingestion/canonical_bronze.py`); episodes in 20 scenario classes (`EPISODES.md:41`) | table layout and code | a loader for the new dataset |
+| suites ✓ | frozen lists of cases with a hash, from any dataset with an adapter (`suites.py`) | yes | suites of a Gold release |
+| open-loop evaluator | six reference policies; VaVAM, DiffusionDrive and three Alpamayo versions | all but the camera names in the learned policies | the learned policies behind the policy server |
+| closed loop on tracks ✓ | AlpaSim 0.224.0 on any clip with an adapter, the policy in a process of its own (`closed_loop.py`) | yes | |
+| closed loop with images | AlpaSim 0.134.0 with our policy bridge on NVIDIA's scenes (`EPISODES.md:52`) | the bridge, after a port to 0.224.0 | scenes of the new dataset; a renderer for ARM |
 | our own twins | NCore v4 (NVIDIA's sensor format) to NuRec, checked on nine clips (`nurec/README.md:215`) | the method | a converter for the new dataset |
 | rollout triage | a screen and a budget dial (`skip.py`) | the method | rollouts to fit the screen on |
-| results | `eval.policy_runs`, `eval.rollout`; a paired comparison started by hand (`compare_runs.py`) | yes | what it takes to repeat a run; one runner; a rule; a scorecard |
+| runs and verdicts ✓ | one runner that resumes, a gate with a rule fixed beforehand, seven `eval.*` tables landed run by run | yes | a scorecard |
 | the way back | nothing | | a failure signal, a search for similar clips, a training manifest |
 
 ## What stands in the way
@@ -126,20 +159,6 @@ handover in between is neutral already: one Parquet file per signal, one value p
 **Gold has no version.** Each scoring run replaces `clip_scores`, and the Gold views carry the
 threshold as a number (`nvidia_ingestion/edge_case_scorer.py:1431`, `:1452`).
 
-**Each policy is scored at its own moments.** They depend on the horizon and on whether the policy
-needs images (`evaluator.py:106`). With horizons of 3 and 4 seconds, none of a clip's three decision
-points coincide (tried for this note), so such runs cannot be paired.
-
-**Dropped cases leave no trace.** A clip that fails to load is printed and forgotten
-(`evaluator.py:206`), and one whose labels are missing is dropped like one without traffic
-(`adapters.py:181`). AlpaSim adds a trap: on a scene without a map its summary gives the off-road
-rate as 0.0 instead of "not measured" (seen in the trial).
-
-**A rollout does not say how it was made.** The rollout table leaves AlpaSim's seed empty, takes the
-scene file from today's list instead of the run, and has no simulator version (`rollouts.py:76`,
-`:157`). Open-loop rows get date and commit when they are published, not when they were measured
-(`publish.py:126`).
-
 **One policy, three programs.** VaVAM sees eight frames in the open-loop evaluator and one in both
 simulators, and AlpaSim's own driver does not seed it (`policy_vavam.py:42`,
 `hugsim/clients/vavam_client.py:34`, `HUGSIM.md:258`). In our bridge every policy drives as if told
@@ -153,8 +172,18 @@ trial for this note a test policy misread the frame of the tracks and ran into t
 followed. Bench2Drive had to correct a camera projection error in its UniAD and VAD ports
 ([news][b2d]). The more policies are connected, the more often this will happen.
 
-**Most evaluation tests never run in CI.** With the packages it installs, 244 of 526 tests are
-skipped (run for this note), among them most tests of the evaluator.
+Four more obstacles are gone:
+
+- *Each policy was scored at its own moments* (`evaluator.py:106`), so runs with other horizons could not
+  be paired. A suite now fixes the moments for all.
+- *Dropped cases left no trace* (`evaluator.py:206`, `adapters.py:181`). Now every case that was asked for
+  has a row with a status and a reason.
+- *A rollout did not say how it was made* (`rollouts.py:76`, `:157`). Now a run names what it takes to
+  repeat it, and is identified by a hash of all that can change a score.
+- *Most evaluation tests never ran in CI*, 244 of 526 being skipped. Now each runs in at least one job.
+
+AlpaSim keeps one trap: on a scene without a map, its own summary gives the off-road rate as 0.0. This
+repository reads the outcome from the path instead, and leaves it empty where nobody can tell.
 
 ## What the next dataset has to offer
 
@@ -167,10 +196,15 @@ skipped (run for this note), among them most tests of the evaluator.
 | + road edges or an HD map | off-road verdicts; policies written for nuPlan |
 | + place and time of each clip | darkness where the sky cannot be measured |
 
-- **Size.** Finding a 10-point difference in failure rate takes about 230 Gold scenes that no compared
+- **Size.** Finding a difference of about 10 points in failure rate takes 230 Gold scenes that no compared
   policy has seen (see [Verdicts](#verdicts)). nuScenes, for example, keeps 150 labelled scenes outside
   its training part ([split file][nusc-splits]). Long recordings can be cut into several windows, but
   windows of one drive are not independent and count for less.
+- **Label rate.** In open loop, an actor is there for 0.2 s before and after each of its boxes. Where boxes
+  are more than 0.4 s apart, as in nuScenes with two per second ([schema][nusc-schema]), the adapter has to
+  fill in those between.
+- **Which clips share a drive.** NVIDIA's dataset does not say. Each clip then counts as a drive of its own,
+  and a verdict is less certain than it says.
 - **Leakage.** A public dataset may be the one a policy learned from: UniAD was trained on nuScenes
   ([guide][uniad-train]), NAVSIM's policies on nuPlan recordings ([splits][navsim-splits]), VaVAM on
   both (`BENCHMARKS.md:157`). With a dataset that none of them knows, every clip counts for every
@@ -186,15 +220,15 @@ skipped (run for this note), among them most tests of the evaluator.
 |---|---|---|---|
 | the lakehouse itself | yes | every image in `docker-compose.yml` is published for ARM; not tried | yes |
 | Gold's signals | traffic conflict, behavioural score, sky brightness | detector confidence: not tried | yes |
-| open loop, policies on tracks | yes | plain Python; not tried | yes |
+| open loop, policies on tracks | yes | runs in CI on GitHub's ARM machines; not tried on the Spark | yes |
 | open loop, learned policies | no | VaVAM and Alpamayo: AlpaSim's ARM image includes them ([Dockerfile][alpasim-docker]); others after a port | yes |
-| closed loop on tracks | yes, tried on x86 | supported by AlpaSim ([change log][alpasim-log]); not tried | yes |
+| closed loop on tracks | yes | runs in CI on GitHub's ARM machines, with the same verdicts as on x86; not tried on the Spark | yes |
 | rendering | stand-in images only | NVIDIA publishes no ARM image; according to an AlpaSim collaborator at NVIDIA one might come in Q1 2027 ([issue][arm-issue]). An open library is to be tried (E3) | yes; the A10 with 24 GB was enough |
 | reconstructing scenes | no | conversion to NCore yes (`ncore/README.md:107`), NuRec no (`ncore/README.md:104`); open library to be tried | yes |
 
 There are three ways to realistic images: NVIDIA's ARM image once it is out, a renderer of our own on
 an open library on the Spark, or a GPU in an x86 machine, own or rented. AlpaSim does not care which:
-the stand-in renderer of the trial answers just five calls of its [renderer protocol][sensorsim].
+the stand-in renderer (`stand_in.py`) answers just five calls of its [renderer protocol][sensorsim].
 
 ## Design
 
@@ -229,8 +263,9 @@ signal files; `gold.release_clip` holds the axis values of each clip and what br
 is never edited. Its threshold holds for one dataset only, because Gold is a top share of its own
 population.
 
-A suite is a frozen list of cases (clip, time, horizon, scene file) with a stored hash. The runner
-refuses a list that does not match.
+A suite is a frozen list of cases, each a clip and a moment, with a hash of the list and of every clip.
+The runner refuses a list or a clip that does not match (`suites.py` ✓). These are the suites that a Gold
+release needs:
 
 | suite | cases | used for |
 |---|---|---|
@@ -241,13 +276,14 @@ refuses a list that does not match.
 | `conformance` | synthetic scenes and a few clips checked by hand | does the policy get the right inputs? |
 
 - Two policies are compared only on cases that neither was trained on.
-- The policy takes over shortly before the moment that made the clip Gold. The conflict runner
-  computes the load at three moments but keeps only the mean (`planning/conflict_runner.py:43`).
-- A scene in which the recorded drive itself fails when replayed is left out, with the reason.
+- The policy takes over shortly before the moment that made the clip Gold. So far it does so four seconds
+  into every clip, because the conflict runner computes the load at three moments but keeps only the
+  mean (`planning/conflict_runner.py:43`).
+- A scene in which the recorded drive itself fails when replayed is left out, with the reason ✓.
 
 ### Driving policies
 
-**Describe.** Each policy has a sheet, a YAML file in `evaluation/registry/`: cameras (number, field of
+**Describe ✓.** Each policy has a sheet, a YAML file in `evaluation/registry/`: cameras (number, field of
 view, projection, image history), lidar, tracks, route, command, text and map; what it returns, how far
 ahead and how often; seed, memory, Python and PyTorch version, processor; training data and licence.
 Set against what the dataset supplies, this gives one of three answers: *runs*, *runs adapted*, with a
@@ -255,12 +291,13 @@ list of what was adapted, or *cannot run*, with the reason. The table of all pol
 datasets is generated from the sheets. An empty sheet is also the form to send to a partner who wants a
 policy evaluated.
 
-**Connect.** Every learned policy runs in its own environment behind a small server that speaks
-`EgodriverService`, AlpaSim's [protocol for policies][egodriver]. It covers sessions, seeds, images, ego
-motion, route, text and tracks, and accepts a trajectory or acceleration and steering. The open-loop
-evaluator calls the same server, so a policy is connected once and is the same program everywhere.
-Lidar is missing from the protocol; a second service on the same port can carry it (tried). Behind the
-server sits one bridge per family:
+**Connect.** The server is there ✓, the bridges to learned policies are not. Every learned policy runs in
+its own environment behind a small server (`policy_server.py`) that speaks `EgodriverService`,
+AlpaSim's [protocol for policies][egodriver]. It covers sessions, seeds, images, ego motion, route, text
+and tracks, and accepts a trajectory or acceleration and steering. The open-loop evaluator calls the same
+server, so a policy is connected once and is the same program everywhere. Lidar is missing from the
+protocol; a second service on the same port can carry it (tried). Behind the server sits one bridge per
+family:
 
 | family | the policy gets | it returns | brings in | bridge |
 |---|---|---|---|---|
@@ -295,64 +332,77 @@ These checks would have caught the errors of June.
 **Choose the machine.** On the Spark, VaVAM and Alpamayo come first. DiffusionDrive is the next
 candidate for a port, since it needs no compiled extensions (`planning/diffusiondrive/Dockerfile:7`);
 UniAD, VAD and SparseDrive need those of mmcv and are harder. A policy that is not worth porting is
-served from an x86 machine, which AlpaSim allows (`driver_source=external_static`,
-[operations][alpasim-ops]).
+served from an x86 machine (`run_suite.py --policy-at host:port`), which AlpaSim allows
+([operations][alpasim-ops]).
 
-### Records
+### Records ✓
 
-| table | a row per | new in it |
+`run_suite.py` and `gate.py` write files only, because the evaluation deliberately does not depend on
+Spark (`README.md:274`). `nvidia_ingestion/land_runs.py` lands them, and landing a run again replaces its
+own rows and no others.
+
+| table | a row per | holds |
 |---|---|---|
-| `eval.suite`, `eval.suite_case` | suite, case | all of it |
-| `eval.policy` | registered policy | the sheet, checkpoint hash |
-| `eval.run` | run | dataset, suite and hash, policy, what was adapted, commit, machine, versions of evaluator, simulator, renderer and bridge; requested, scored and dropped cases |
+| `eval.run` | run | suite and policy with their hashes, what was adapted, commit, machine, versions of evaluator, simulator and renderer; how many cases were scored, withdrawn or failed by the policy |
 | `eval.decision` | open-loop decision | the plan itself, so that a new scorer can score old runs; status and reason |
-| `eval.rollout` | closed-loop rollout | run, seed, scene file as used, takeover time, status and reason |
-| `eval.gate` | comparison | baseline, candidate, measure, margin and seeds before the run; estimate, interval and verdict after it |
+| `eval.rollout` | closed-loop rollout | run, seed, scene, takeover time, path, outcome, status and reason |
+| `eval.suite`, `eval.suite_case`, `eval.policy` | suite, case in it, policy sheet | what the runs refer to |
+| `eval.gate` | version of a candidate that was judged | terms as registered before the run; estimate, interval and verdict |
 
 A measure that could not be taken is stored as "not measured", never as zero.
 
-### Runner
+### Runner ✓
 
-`run_suite.py` resolves a suite, checks policy against dataset, fetches a batch of scenes that fits the
-disk, runs every policy and seed on it, writes the rows and takes the next batch. It holds a lock on
-the GPU and skips finished cases after a restart. It writes files only. Landing them in Iceberg stays a
-separate step, because `run_eval.py` deliberately does not depend on Spark (`README.md:274`).
+`run_suite.py` takes a suite, checks policy against dataset, runs every case and seed, and writes a row as
+soon as a case is over. The same command continues a run that was stopped. A run is named after a hash of
+all that can change a score, so a change in code, weights or suite starts another one.
 
-```text
-# target commands, none of them exists yet
-registry.py check --dataset <name>              # which policy runs, runs adapted, cannot run
-suites.py build --dataset <name> --release r1
-run_suite.py --suite gold-closed --policy vavam --seeds 3
-gate.py --suite gold-closed --baseline vavam --candidate <policy>
+```bash
+python registry.py check --dataset nvidia                    # which policy runs, runs adapted, cannot run
+python suites.py build my-suite --dataset nvidia --level closed_loop_tracks --clips clips.txt
+python run_suite.py --suite my-suite --policy constant_velocity,reactive_idm
+python gate.py my-gate                                       # gates/my-gate.yaml: suite, policies, margin
 ```
 
-### Verdicts
+Two things wait for the renderer: a lock on the GPU, and batches of scenes that fit the disk.
+
+### Verdicts ✓
 
 A gate compares a candidate with a baseline on the same cases. Suite, measure, margin and seeds are
-registered before the candidate runs, as this project already does (`SKIP.md:133`, `HUGSIM.md:436`).
-Take the candidate's share of failed scenes minus the baseline's, with a 95% interval from resampling
-whole drives, seeds averaged per scene:
+registered before the candidate runs, as this project already did for its earlier tests (`SKIP.md:133`,
+`HUGSIM.md:436`). Before that, the recorded driver drives the suite: where even that fails, the case is
+left out, and if it fails in more than one case in twenty, the gate stops. Then the candidate's share of
+failed cases minus the baseline's decides, averaged over drives, with a 95% interval:
 
 - **fail**: the whole interval lies above zero;
-- **pass**: it does not, and its upper end is at most the margin;
+- **pass**: it does not, its upper end is at most the margin, and there are enough drives for that to count;
 - **inconclusive**: anything else. This is a result, not a pass.
 
-| scenes | smallest difference found in 4 of 5 tries | an equally good policy passes a 10-point margin in |
+| drives | smallest difference found in 4 of 5 tries | an equally good policy passes a 10-point margin in |
 |---|---|---|
-| 100 | 15 points | 45% of tries |
-| 150 | 12 points | 61% |
-| 230 | 10 points | 79% |
-| 400 | 8 points | 95% |
+| 60 | 20 points | 22% of tries |
+| 100 | 16 points | 36% |
+| 150 | 13 points | 52% |
+| 230 | 11 points | 72% |
+| 400 | 8 points | 93% |
 | 940 | 5 points | 98% |
 
-(Assumes that two policies differ on 30% of the scenes, with one rollout per scene from independent
-drives. More seeds narrow the interval.)
+(Exact values for two policies that differ on 30% of the drives, with one rollout each. The less they
+differ, the fewer drives it takes: at 10%, an equally good policy passes in 72% of tries with 100 drives.
+More seeds narrow the interval.)
+
+The first version of this plan took the interval from resampling whole drives. That is not strict enough:
+a policy that is worse by the margin would pass in 4 to 6% of tries instead of at most 2.5%, because the
+few failures that decide are easily missed. The interval of [Tango][tango] for paired shares, extended to
+graded scores, keeps the promise (`gate.py`, computed in `tests/audit/test_gate.py`). It holds for one try.
+Whoever sends one version after the other to the same gate gets one through at some time, so every verdict
+says how many there were before.
 
 **The measure depends on how often a policy fails.** VaVAM fails often (`ALPASIM.md:305`), so counting
 failed scenes works. A strong policy rarely fails on ordinary scenes: Alpamayo 2 Edge had 33 to 38
 at-fault incidents in 2,625 rollouts ([notes][edge-notes]), and telling such a rate from twice that
 takes more than 1,000 scenes. The gate therefore counts failed scenes while the baseline fails in at
-least one scene in ten, and uses a graded score otherwise. This is also the best argument for testing on
+least one scene in ten, and uses the score otherwise. This is also the best argument for testing on
 Gold: if its scenes are hard enough, failures are frequent enough to count.
 
 Results per axis and per scenario class are reported only, since they rest on too few scenes.
@@ -372,33 +422,34 @@ Results per axis and per scenario class are reported only, since they rest on to
 ## Implementation plan
 
 "Needs" says what a step takes besides writing code: **–** means it can be written and tested on
-synthetic scenes, without a dataset or a GPU.
+synthetic scenes, without a dataset or a GPU. ✓ means that a step is done and its "done when" is checked
+by tests in CI.
 
 ### A. Make results comparable
 
 | | work | done when | needs |
 |---|---|---|---|
-| A1 | CI installs `numpy`, `pandas<3`, `pyarrow` and `opencv-python-headless`; a second job adds PySpark 3.5.5 and Iceberg; the evaluation tests also run on GitHub's ARM machines, [free for public repositories][arm-ci] (`.github/workflows/lakehouse-ci.yml`) | no test is skipped for a missing package | – |
-| A2 | A row with status and reason for every requested clip and decision (`evaluator.py`, `adapters.py`, `run_eval.py`); an error when a scene list is missing (`episodes.py:152`) | requested = scored + listed reasons, checked by a test | – |
-| A3 | Provenance written when a run happens: policy, checkpoint hash, seed, machine and commit (`run_eval.py:294`), simulator version, seed and scene file (`rollouts.py`); the plan stored with each decision (`evaluator.py:186`) | a row names everything needed to repeat it, and a stored run can be scored again | – |
+| A1 ✓ | CI installs `numpy`, `pandas<3`, `pyarrow` and `opencv-python-headless`; a second job adds PySpark 3.5.5 and Iceberg; the evaluation tests also run on GitHub's ARM machines, [free for public repositories][arm-ci] (`.github/workflows/lakehouse-ci.yml`) | no test is skipped for a missing package | – |
+| A2 ✓ | A row with status and reason for every requested clip and decision (`evaluator.py`, `adapters.py`, `run_eval.py`); an error when a scene list is missing (`episodes.py:152`) | requested = scored + listed reasons, checked by a test | – |
+| A3 ✓ | Provenance written when a run happens: policy, checkpoint hash, seed, machine and commit (`run_eval.py:294`), simulator version, seed and scene file (`rollouts.py`); the plan stored with each decision (`evaluator.py:186`) | a row names everything needed to repeat it, and a stored run can be scored again | – |
 
 ### B. Accept any dataset
 
 | | work | done when | needs |
 |---|---|---|---|
-| B1 | Extended adapter contract (`scenario.py`, `adapters.py`) and a synthetic dataset behind it: straight roads, bends, braking and crossing traffic, simple images | the open-loop evaluator runs on it in CI | – |
-| B2 | Gold's signal programs read through the adapter and write the same files as before. Their rules can stay; the behavioural score is meant for any dataset already (`planning/behavioral_runner.py:8`) | old and new programs give the same values on synthetic files in NVIDIA's layout | – |
+| B1 ✓ | Extended adapter contract (`scenario.py`, `adapters.py`) and a synthetic dataset behind it: straight roads, bends, braking and crossing traffic, simple images | the open-loop evaluator runs on it in CI | – |
+| B2 | Gold's signal programs read through the adapter and write the same files as before, traffic conflict also the moment of the highest load. Their rules can stay; the behavioural score is meant for any dataset already (`planning/behavioral_runner.py:8`) | old and new programs give the same values on synthetic files in NVIDIA's layout | – |
 | B3 | The scorer reads the common tables only (`nvidia_ingestion/edge_case_scorer.py:919`, `:992`); table names without a dataset in them | Gold is built from the synthetic dataset, locally | – |
-| B4 | Gold releases: tag and two tables; an existing name is refused | after a new scoring run the old release still returns its clips | –; Polaris for the last test |
-| B5 | `suites.py` builds, freezes and exports suites; decisions at the suite's times | two policies with different horizons share every decision point | – |
+| B4 | Gold releases: tag and two tables; an existing name is refused; `suites.py` takes clips and moments from a release | after a new scoring run the old release still returns its clips | –; Polaris for the last test |
+| B5 ✓ | `suites.py` builds, freezes and exports suites; decisions at the suite's times | two policies with different horizons share every decision point | – |
 | B6 | The new dataset: adapter, loader into the common Bronze tables, both detectors, first Gold release | the adapter passes its conformance test; every clip has a score or a reason | the dataset; a GPU for the detectors |
 
 ### C. Accept any policy
 
 | | work | done when | needs |
 |---|---|---|---|
-| C1 | Policy sheets, dataset sheets, and the generated table of what runs where (`registry.py`) | every existing policy has a sheet; an unregistered one is refused | – |
-| C2 | The policy server, and the open-loop evaluator as its client | the reference policies score the same through the server as in process | – |
+| C1 ✓ | Policy sheets, dataset sheets, and the generated table of what runs where (`registry.py`) | every existing policy has a sheet; an unregistered one is refused | – |
+| C2 ✓ | The policy server, and the open-loop evaluator as its client | the reference policies score the same through the server as in process | – |
 | C3 | The conformance test | it rejects the wrong inputs of June when they are put back on purpose | – |
 | C4 | Our bridge on AlpaSim 0.224.0, with the driving command (`alpasim/plugin/alpasim_harness/harness_model.py`); VaVAM and one Alpamayo version on the Spark | both pass the conformance test there | the Spark |
 | C5 | Re-projection to a policy's cameras, with the covered share recorded | images projected there and back match where they overlap | – |
@@ -408,17 +459,17 @@ synthetic scenes, without a dataset or a GPU.
 
 | | work | done when | needs |
 |---|---|---|---|
-| D1 | The `eval.*` tables, landed per run instead of replacing the whole table (`nvidia_ingestion/build_rollout_table.py:39`) | landing a run again changes only its own rows | – |
-| D2 | `run_suite.py` | stopped at any point, it resumes without a missing or doubled case | – |
-| D3 | `gate.py` on top of `compare_runs.py` | in simulated trials, a policy that is worse by the margin passes at most 2.5% of the time | – |
+| D1 ✓ | The `eval.*` tables, landed per run instead of replacing the whole table (`nvidia_ingestion/build_rollout_table.py:39`) | landing a run again changes only its own rows | – |
+| D2 ✓ | `run_suite.py` | stopped at any point, it resumes without a missing or doubled case | – |
+| D3 ✓ | `gate.py` | a policy that is worse by the margin passes at most 2.5% of the time, computed for shares and scores of many shapes | – |
 | D4 | Scorecard per scenario class and axis; dashboard over `eval.*` | classes with too few scenes say so; a reader gets from a verdict to the scenes behind it | –; Superset for the dashboard |
 
 ### E. Drive in closed loop
 
 | | work | done when | needs |
 |---|---|---|---|
-| E1 | Converter from the adapter's `Scenario` to AlpaSim's scene file; AlpaSim without a renderer; the stand-in renderer as a test of the image path | the synthetic suite runs in CI, on x86 and ARM | – (tried on x86) |
-| E2 | Registered test on tracks: do policies fail more often on Gold than on the control? | reported either way | the dataset; CPU |
+| E1 ✓ | Converter from the adapter's `Scenario` to AlpaSim's scene file; AlpaSim without a renderer; the stand-in renderer as a test of the image path | the synthetic suite runs in CI, on x86 and ARM | – |
+| E2 | Registered test on tracks: do policies fail more often on Gold than on the control? The runs need nothing new, but `gate.py` compares two policies on one suite, not one policy on two | reported either way | the dataset; CPU |
 | E3 | Renderer trial on one scene of the new dataset, with a time limit set beforehand. First choice is [gsplat][gsplat], an open library whose current version supports the PyTorch and CUDA versions of the Spark. Fallback is re-projecting the recorded frames, as [VISTA][vista] does, which works only near the recorded path | image quality on held-out frames and time per image are known, and one of the [three ways](#what-runs-where) is chosen | the dataset, the Spark |
 | E4 | Scenes for `gold-closed` and its control; replay of the recorded drive in each | failing scenes are left out, with the reason | the way chosen in E3 |
 | E5 | Registered tests with a camera policy: is Gold harder than the control, and does level 3 agree with level 4? | reported either way; a "no" changes Gold's quotas, or level 3 stays a report | E4 |
@@ -435,9 +486,9 @@ synthetic scenes, without a dataset or a GPU.
 
 ### Milestones
 
-1. **On synthetic scenes.** One command in CI runs the reference policies on a synthetic suite, open loop
-   and on tracks, stores the full record and ends in a verdict. Needs A, B1, B5, C1, C2, D1 to D3 and E1,
-   but no dataset and no GPU. This comes first.
+1. **On synthetic scenes ✓.** One command in CI runs the reference policies on a synthetic suite, open loop
+   and on tracks, stores the full record and ends in a verdict. Took A, B1, B5, C1, C2, D1 to D3 and E1,
+   but no dataset and no GPU.
 2. **On the new dataset.** Its first Gold release, and learned policies of three families scored open loop,
    each past its conformance test. Policies on tracks get verdicts. Needs B2 to B4, B6, C3 to C6 and E2.
 3. **With images.** The first closed-loop verdict on a camera policy, and the answer to whether Gold is
@@ -449,7 +500,8 @@ synthetic scenes, without a dataset or a GPU.
 |---|---|---|
 | open loop, reference policy | ≈0.5 s per clip (`README.md:181`) | CPU, 8 workers |
 | open loop, VaVAM | 11.6 s per clip (`nvidia_ingestion/STORAGE_SIZING.md:79`) | A10 |
-| closed loop on tracks | ≈4 core-seconds per 15 s rollout | x86 CPU, the trial |
+| closed loop on tracks, 12 s per drive | ≈4 core-seconds with a few other road users, ≈9 with 80; loading the clip comes on top | x86 CPU |
+| the whole gate `synthetic`: 180 drives, 360 open-loop decisions | ≈3 min on x86, ≈2 min on ARM | GitHub's machines in CI |
 | closed loop with images, VaVAM | 38 s per rollout (`ALPASIM.md:300`) | A10 |
 | reconstructing a scene with NuRec | 5.8 h with our pipeline (`nvidia_ingestion/STORAGE_SIZING.md:89`); 55 min with NVIDIA's ([how to reproduce][nurec-repro]) | A10; L40S |
 | Cosmos variant of 4 s, one camera | 90 min (`nvidia_ingestion/STORAGE_SIZING.md:91`) | Spark |
@@ -483,6 +535,8 @@ policy, closed-loop run or reconstruction has been timed on the Spark.
 
 ## Open questions
 
+All three were still open on 2026-12-27.
+
 1. **Which dataset comes next?** Its sensors, tracks, size and licence decide B6, C5, C6 and E3. If the
    choice is still open, the table [above](#what-the-next-dataset-has-to-offer) and the policies' training
    data are the criteria.
@@ -495,19 +549,22 @@ policy, closed-loop run or reconstruction has been timed on the Spark.
 
 Upstream as of 2026-12-26. AlpaSim was read and run at `8f5b8941` (0.224.0).
 
-Runs made for this note, on CPU and without the dataset; their code is not in the repository:
+Everything marked ✓ is tested in CI. Other runs made for this note, on CPU and without the dataset; their
+code is not in the repository:
 
-- the test suite with exactly the packages CI installs, the Iceberg tag, the two decision horizons, and the
-  sample sizes (paired McNemar test, 5% level, 80% power);
-- a policy on Python 3.8 behind AlpaSim's protocol, with lidar on a second service;
-- AlpaSim in closed loop without NVIDIA's renderer: 24 scenes with a car ahead, on straight and curved
-  road, 18 of them braking. Constant velocity hit the car in 6 of the 18. A policy that reads the tracks and
-  one that sees only the stand-in images never did. AlpaSim's collision verdict and this repository's own
-  (`metrics.py`) agreed in all 72 rollouts.
+- the test suite with exactly the packages CI installed at `f62094f`, and the Iceberg tag;
+- lidar on a second service next to AlpaSim's protocol;
+- a first trial of AlpaSim without NVIDIA's renderer: 24 scenes with a car ahead, on straight and curved
+  road, 18 of them braking. AlpaSim's collision verdict and this repository's own (`metrics.py`) agreed in
+  all 72 rollouts;
+- times and sizes in closed loop: 240 synthetic scenes in one go, 120 clips in NVIDIA's file layout, and 48
+  scenes with 80 more road users;
+- the table of drives and differences, and the error rate of resampling whole drives (both exact).
 
 PyTorch versions: [UniAD][uniad-install] and [VAD][vad-install] 1.9.1, [NAVSIM][navsim-req] 2.0.1,
 [VaVAM][vavam-req] 2.4.0. [PyTorch 2.7][torch27] added support for the GPU generation of the Spark.
 
+[tango]: https://www.niph.go.jp/soshiki/gijutsu/staffs/tango/sm_eng2.html
 [pai]: https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles
 [nurec-data]: https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles-NuRec
 [nurec-repro]: https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles-NuRec/blob/main/REPRODUCE.md
@@ -532,6 +589,7 @@ PyTorch versions: [UniAD][uniad-install] and [VAD][vad-install] 1.9.1, [NAVSIM][
 [navsim-splits]: https://github.com/autonomousvision/navsim/blob/main/docs/splits.md
 [navsim-req]: https://github.com/autonomousvision/navsim/blob/main/requirements.txt
 [nuplan-planner]: https://github.com/motional/nuplan-devkit/blob/master/nuplan/planning/simulation/planner/abstract_planner.py
+[nusc-schema]: https://github.com/nutonomy/nuscenes-devkit/blob/master/docs/schema_nuscenes.md
 [nusc-splits]: https://github.com/nutonomy/nuscenes-devkit/blob/master/python-sdk/nuscenes/utils/splits.py
 [uniad-train]: https://github.com/OpenDriveLab/UniAD/blob/main/docs/TRAIN_EVAL.md
 [uniad-install]: https://github.com/OpenDriveLab/UniAD/blob/main/docs/INSTALL.md

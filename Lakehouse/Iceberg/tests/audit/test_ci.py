@@ -1,0 +1,36 @@
+"""CI must not pass because tests were switched off."""
+import os
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+from .contracts import LAKEHOUSE, expect
+
+SKIPS = """
+import pytest
+{line}
+def test_needs_a_package():
+    pytest.importorskip("a_package_nobody_has")
+def test_runs():
+    pass
+"""
+
+
+@pytest.mark.parametrize("line", ["", 'pytest.importorskip("a_package_nobody_has")'], ids=["in a test", "in the module"])
+def test_a_skip_nobody_has_allowed_is_a_failure(tmp_path, line):
+    shutil.copy(LAKEHOUSE / "tests/conftest.py", tmp_path)
+    (tmp_path / "test_it.py").write_text(SKIPS.format(line=line))
+
+    def passes(allowed):
+        env = {k: v for k, v in os.environ.items() if k != "SKIPS_ALLOWED"}
+        run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--rootdir", str(tmp_path), str(tmp_path)],
+                             env=env if allowed is None else {**env, "SKIPS_ALLOWED": allowed}, capture_output=True, text=True)
+        fine = run.returncode in (0, 5)                         # 5: the module has skipped itself, so nothing was left to run
+        expect(fine or "a_package_nobody_has" in run.stdout, f"it does not say what is missing: {run.stdout}")
+        return fine
+
+    expect(passes(None), "on a developer's machine, a test may be skipped")
+    expect(passes("pyspark|a_package"), "a skip that is allowed counts as failed")
+    expect(not passes("pyspark") and not passes(""), "a test that is switched off goes unseen")

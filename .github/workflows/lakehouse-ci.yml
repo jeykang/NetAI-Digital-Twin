@@ -11,22 +11,94 @@ defaults:
   run:
     working-directory: Lakehouse/Iceberg
 
+# No job needs more, and some run code of other projects.
+permissions:
+  contents: read
+
 jobs:
+  # SKIPS_ALLOWED: the reasons for which a job may skip a test (tests/conftest.py). Whatever one job
+  # skips, another one runs, apart from the test of the Git history, which a shallow clone does not have.
   lint-test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]       # the DGX Spark is an ARM machine
+    runs-on: ${{ matrix.os }}
+    env:
+      SKIPS_ALLOWED: "pyspark|OLD_PYTHON|ALPASIM_PYTHON|Git history"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      # Helm and PyYAML are for the chart tests in tests/audit/test_deployment.py: they
-      # render the chart and check what it ships, and they are skipped without either.
-      # So is the test of superset/reencrypt_secrets.py without the packages in the last line.
+      # For the chart tests in tests/audit/test_deployment.py: they render the chart and check what it ships.
       - uses: azure/setup-helm@v4
-      - run: pip install ruff pytest pyyaml sqlalchemy sqlalchemy-utils cryptography
+      - run: pip install ruff -r tests/requirements.txt
       - name: ruff (errors-only, per ruff.toml)
         run: ruff check .
-      - name: pytest (config resolution — no Spark / no live services)
+      - name: pytest (no Spark, no live services)
         run: pytest tests/ -q
+
+  spark-test:
+    runs-on: ubuntu-latest
+    env:
+      SKIPS_ALLOWED: "ALPASIM_PYTHON|Git history"
+      # The same version as in deploy/docker/Dockerfile.spark
+      ICEBERG_JAR: https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-spark-runtime-3.5_2.12/1.8.1/iceberg-spark-runtime-3.5_2.12-1.8.1.jar
+      ICEBERG_SHA256: a42f6e3f89943ddc67d35738f822396970d0c83d5688c7614099a810aeabf9e0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: azure/setup-helm@v4
+      - run: pip install uv pytest-xdist pyspark==3.5.5 -r tests/requirements.txt
+      - name: Iceberg
+        run: |
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/iceberg.jar" "$ICEBERG_JAR"
+          echo "$ICEBERG_SHA256  $RUNNER_TEMP/iceberg.jar" | sha256sum -c
+          echo "ICEBERG_LOCAL_JAR=$RUNNER_TEMP/iceberg.jar" >> "$GITHUB_ENV"
+      - name: Python 3.8 (a policy may be tied to an old Python, so its server has to run on one)
+        run: |
+          uv venv -q --python 3.8 "$RUNNER_TEMP/old"
+          uv pip install -q --python "$RUNNER_TEMP/old/bin/python" numpy grpcio grpcio-tools
+          echo "OLD_PYTHON=$RUNNER_TEMP/old/bin/python" >> "$GITHUB_ENV"
+      - name: pytest (Spark and Iceberg, in this process and on this disk)
+        run: pytest tests/ -q -n 4 --dist loadfile
+
+  # Policies drive in closed loop, and the gate goes from nothing to a verdict. No GPU, no dataset.
+  proving-ground:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      SKIPS_ALLOWED: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install uv pytest-xdist -r tests/requirements.txt
+      - name: AlpaSim
+        run: |
+          evaluation/alpasim/install_runtime.sh "$RUNNER_TEMP/alpasim"
+          echo "ALPASIM_PYTHON=$RUNNER_TEMP/alpasim/venv/bin/python" >> "$GITHUB_ENV"
+      - name: pytest (closed loop)
+        run: pytest tests/audit/test_closed_loop.py tests/audit/test_run_suite.py -q -n 2
+      - name: a better policy passes
+        run: python evaluation/gate.py synthetic --expect pass
+      - name: a worse one does not
+        run: python evaluation/gate.py synthetic-worse --expect fail
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: runs-${{ matrix.os }}
+          path: |
+            Lakehouse/Iceberg/user_data/runs/**/*.json
+            Lakehouse/Iceberg/user_data/runs/**/*.parquet
+            Lakehouse/Iceberg/user_data/runs/**/*.log
 
   helm:
     runs-on: ubuntu-latest

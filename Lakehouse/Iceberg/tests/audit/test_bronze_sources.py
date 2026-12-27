@@ -725,6 +725,7 @@ def test_a_load_that_finds_nothing_is_an_error(registrar, config, tmp_path, way)
     def load():
         if way == "copy":
             pytest.importorskip("pyarrow")
+            pytest.importorskip("pyspark")
             from nvidia_ingestion.ingest_bronze import NvidiaBronzeIngester
             NvidiaBronzeIngester(None, config).ingest_all()
         elif way == "nfs":

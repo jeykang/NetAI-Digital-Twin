@@ -1,0 +1,21 @@
+# What the tests import. Without one of these, pytest skips the tests that need it, unless SKIPS_ALLOWED is set
+# (tests/conftest.py). The tests of the Spark jobs need more: pyspark==3.5.5, Java 17, and Iceberg's runtime in
+# ICEBERG_LOCAL_JAR. .github/workflows/lakehouse-ci.yml shows all of it.
+pytest
+pyyaml
+numpy
+pandas<3                    # PySpark 3.5 is older than pandas 3
+pyarrow
+scipy
+opencv-python-headless
+pillow
+DracoPy                     # lidar in NVIDIA's dataset
+grpcio                      # policy server and client
+grpcio-tools
+protobuf
+requests                    # cosmos_augmentation
+boto3
+paramiko
+sqlalchemy                  # superset/reencrypt_secrets.py
+sqlalchemy-utils
+cryptography

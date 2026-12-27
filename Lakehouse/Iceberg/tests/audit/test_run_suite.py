@@ -374,6 +374,21 @@ def test_drives_are_repeated_only_when_the_simulator_failed(driven, tmp_path, pr
     expect(not any(str(kind) == "null" for kind in stored.schema.types), "a column without a type")
 
 
+def test_a_large_suite_is_driven_in_batches(driven, tmp_path, pretend, monkeypatch, capsys):
+    import closed_loop
+    import run_suite
+
+    pretend()
+    batches, drives, results = [], closed_loop.drives, []
+    monkeypatch.setattr(closed_loop, "drives", lambda adapter, cases, **how: batches.append(len(cases)) or drives(adapter, cases, **how))
+    for name, at_once in (("whole", 5), ("parts", 2)):
+        monkeypatch.setattr(run_suite, "SCENES_AT_ONCE", at_once)
+        done = run_suite.run(driven, "constant_velocity", runs=str(tmp_path / name))
+        expect(done["complete"] and ("cases 3 to 4\n" in capsys.readouterr().out) == (name == "parts"), f"{done['missing']}")
+        results.append([{k: v for k, v in row.items() if k != "finished_at"} for row in done["rows"]])
+    expect(batches == [5, 2, 2, 1] and results[0] == results[1] and len(results[0]) == 5, f"{batches}")
+
+
 def test_the_command_says_what_came_out(suite, tmp_path, capsys, monkeypatch):
     import run_suite
     import suites
@@ -393,9 +408,10 @@ def test_the_command_says_what_came_out(suite, tmp_path, capsys, monkeypatch):
 
 
 @pytest.mark.skipif("ALPASIM_PYTHON" not in os.environ, reason="ALPASIM_PYTHON does not name a Python with AlpaSim")
-def test_a_suite_is_driven_in_alpasim(driven, tmp_path):
+def test_a_suite_is_driven_in_alpasim(driven, tmp_path, monkeypatch):
     import run_suite
 
+    monkeypatch.setattr(run_suite, "SCENES_AT_ONCE", 3)
     done = run_suite.run(driven, "constant_velocity", runs=str(tmp_path))
     expect(done["complete"] and done["summary"]["outcomes"] == {"collision": 3, "off-road": 1, "clean": 1}, f"{done['summary']}")
     expect(done["simulator_version"].startswith("alpasim_runtime ") and done["rows"][0]["simulator_version"] == done["simulator_version"], "version")

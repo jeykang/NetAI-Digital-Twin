@@ -52,6 +52,7 @@ RUNS = os.environ.get("EVAL_RUNS") or os.path.join(os.path.dirname(HERE), "user_
 HORIZON_S, STEP_S = 4.0, 0.5            # of a plan in open loop, unless the policy's is shorter
 # So many errors of a policy without a single plan mean that it is not set up right.
 ABORT_AFTER = 10
+SCENES_AT_ONCE = 200                    # in closed loop. AlpaSim starts anew for every batch, which takes about 15 s
 
 NUMBERS, POINTS = "float64", "list<list<float64>>"
 COMMON = {"run_id": "string", "suite": "string", "dataset": "string", "level": "string", "policy": "string",
@@ -199,15 +200,19 @@ def _open_loop(suite: dict, policy, asked: dict, todo: List[dict], workers: int)
 
 
 def _closed_loop(suite: dict, sheet: dict, address: str, todo: List[dict], folder: str, **how) -> Iterator[dict]:
+    """Batch after batch, because the scenes of all cases in a call are written before the first of them is driven."""
     adapter = _Frozen(get_adapter(suite["dataset"]), suite)
-    cases = {(case["episode_id"], case["policy_seed"]): case for case in todo}
-    drives = closed_loop.drives(
-        adapter, [{**{k: case[k] for k in ("episode_id", "clip_id", "takeover_us")}, "seed": case["policy_seed"]} for case in todo],
-        policy=address, folder=folder, drive_s=suite["drive_s"], **closed_loop.settings(sheet), **how)
-    with contextlib.closing(drives):
-        for row in drives:
-            adapter.check()
-            yield {**row, **cases[row["episode_id"], row["seed"]]}
+    for first in range(0, len(todo), SCENES_AT_ONCE):
+        cases = {(case["episode_id"], case["policy_seed"]): case for case in todo[first:first + SCENES_AT_ONCE]}
+        if len(todo) > SCENES_AT_ONCE:
+            print(f"[suite] writing the scenes of cases {first + 1} to {first + len(cases)}", flush=True)
+        drives = closed_loop.drives(
+            adapter, [{**{k: case[k] for k in ("episode_id", "clip_id", "takeover_us")}, "seed": seed} for (_, seed), case in cases.items()],
+            policy=address, folder=folder, drive_s=suite["drive_s"], **closed_loop.settings(sheet), **how)
+        with contextlib.closing(drives):
+            for row in drives:
+                adapter.check()
+                yield {**row, **cases[row["episode_id"], row["seed"]]}
 
 
 def _over(row: dict) -> bool:

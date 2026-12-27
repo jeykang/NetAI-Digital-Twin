@@ -281,8 +281,10 @@ them. Four things to know before reading a result:
 - **A drive that the simulator could not finish has no outcome.** It counts for nobody and has to be repeated.
 
 On four CPU cores, a drive takes about one second with a few other road users and just over two seconds with 80 (measured on
-computed drives, up to 240 scenes in one go). It leaves 1 to 7 MB behind, nearly all of it in `rollouts/`. These are AlpaSim's
-own logs, for its tools; nothing here reads them once the drive is scored, so they may be deleted when a run is complete.
+computed drives, up to 240 scenes in one go). Loading the clips comes on top, one after the other. If they lie on a slow file
+share that can take longer than the driving; runs of different policies or suites may then be started side by side. A drive
+leaves 1 to 7 MB behind, nearly all of it in `rollouts/`. These are AlpaSim's own logs, for its tools; nothing here reads them
+once the drive is scored, so they may be deleted when a run is complete.
 
 On the 60 synthetic clips, from the fourth second on for twelve seconds:
 
@@ -347,7 +349,7 @@ PASS: route_idm against constant_velocity: it is better, by at least 66.9 points
 side. Each run has a folder in `../user_data/runs/`, whose name contains a hash of everything that can change a score. The same
 command therefore continues a run that was stopped and only reports one that is complete, and a change in the code, the
 weights or the suite starts another run. What the policy does wrong counts as a failure. What the evaluation could not do
-does not count, and leaves the run incomplete until it has been repeated.
+does not count, and leaves the run incomplete until it has been repeated. Large suites are driven in batches of 200 cases.
 
 **Gates.** A gate is a file in `gates/` with suite, baseline, candidate, measure and margin. It is registered with the first
 start and cannot be changed afterwards. To ask another question, give it another name.

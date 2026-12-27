@@ -32,6 +32,7 @@ closed-loop results are keyed to them.
 | `closedloop-nurec` | AlpaSim over NVIDIA's NuRec scene of the clip | AlpaSim's `sim_scenes.csv` |
 | `closedloop-nurec-ours` | AlpaSim over our NuRec twin of the clip (NVIDIA's map layers borrowed) | `nurec/twin_pipeline.sh` outputs |
 | `closedloop-hugsim` | HUGSIM over our HUGS twin of the clip (no map) | `hugsim/pai/twin_hugsim.sh` outputs |
+| `closedloop-tracks`, `closedloop-standin` | AlpaSim over the recorded boxes of the clip, without images or with drawn ones | a suite (`suites.py`). Not in `nvidia_gold.episode` yet |
 
 ## Tables
 
@@ -39,10 +40,11 @@ closed-loop results are keyed to them.
 |---|---|---|
 | `nvidia_gold.episode` | 189,638: 187,212 decision windows (31,202 clips), 2,364 NuRec scenes, 50 interaction windows, 12 twin scenes | `episode_id` |
 | `nvidia_gold.scenario` | 20 scenario classes, with episode, clip and kind counts and mean actors at the decision time | `scenario_id` = `condition\|augmentation\|serving_mode` |
-| `eval.rollout` | 182 closed-loop rollouts (AlpaSim 149, HUGSIM 33), every one matched to its episode | `rollout_key`; joins on `episode_id` |
+| `eval.rollout` | 182 closed-loop rollouts (AlpaSim 149, HUGSIM 33), every one matched to its episode; the runs of `run_suite.py` come on top | `rollout_key`; joins on `episode_id` |
 
 Episode ids: `<clip>:decision:<t0_us>:<a\|s>`, `<clip>:aug:<window_start>:<cond>`,
-`<clip>:nurec:<scene uuid>`, `<clip>:twin:<serving mode>:<twin name>`.
+`<clip>:nurec:<scene uuid>`, `<clip>:twin:<serving mode>:<twin name>`,
+`<clip>:<tracks|standin>:<takeover_us>`.
 
 **Actors at the decision time, by condition** (open-loop decision windows, `mean_actors_at_t0`):
 day 37.6, dawn/dusk 32.3, night 25.6. Night scenes carry about a third fewer traffic participants,
@@ -77,6 +79,13 @@ They are not interchangeable: a roadside barrier is off-road in AlpaSim (scenery
 geometry) and a background collision in HUGSIM (`HUGSIM.md`, caveats). Compare where and when a
 policy fails, not metric names.
 
+**Runs of `run_suite.py`** (`nvidia_ingestion/land_runs.py`) are in the same table. `run` is the `run_id` in
+`eval.run`, `rollout` the repetition and `seed` what the policy was given. They are scored by
+`closed_loop.py`, not by AlpaSim: `score` and its parts `score_ttc`, `score_ep`, `score_hc` and `score_ec`, the
+driven `path`, and `outcome`, which can also be `no-progress` or `policy-fault`; both count as
+failed. A case without a result has a `reason` instead. `condition` is that of the clip. `scenario_id`
+and `kind` are null, because `nvidia_gold.episode` does not list these episodes yet.
+
 ## Caveats
 
 - In the numbers above the condition is the dataset's hour label, not the pictures: `ba91fe2c` is
@@ -103,6 +112,7 @@ docker exec -w /opt/spark spark-iceberg /opt/spark/bin/spark-submit nvidia_inges
 # 3. closed-loop rollouts, keyed by episode
 .skip_venv/bin/python rollouts.py
 docker exec -w /opt/spark spark-iceberg /opt/spark/bin/spark-submit nvidia_ingestion/build_rollout_table.py
+docker exec -w /opt/spark spark-iceberg /opt/spark/bin/spark-submit nvidia_ingestion/land_runs.py --again
 # 4. the figure
 .skip_venv/bin/python fig_scenario_space.py
 ```
@@ -123,3 +133,7 @@ builds the tables: each clip gets the condition that the newest file has for it.
 of the two it did, how many clips are `unknown`, and how many had another condition in one of the
 files. The figure follows the same rules. `eval.rollout` takes its condition from
 `nvidia_gold.episode`, so step 3 has to follow step 2.
+
+**Run by run.** Step 3 replaces the rows of the runs that it lands and leaves all others in
+`eval.rollout`. A run whose folder is gone therefore stays in the table until it is deleted there:
+`DELETE FROM iceberg.eval.rollout WHERE simulator = '...' AND run = '...'`.

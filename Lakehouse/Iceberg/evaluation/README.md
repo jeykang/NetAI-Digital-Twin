@@ -172,7 +172,7 @@ python run_eval.py --policy constant_velocity --workers 8 \
 # paired comparison of per-clip results, or two outputs from --per-decision
 python compare_runs.py run_a.parquet run_b.parquet
 
-# land results in Iceberg beside the curation scores
+# land these results in Iceberg beside the curation scores (runs on a suite: see "Runs and verdicts")
 python publish.py .results_constant_velocity.parquet --run-id nightly-2026-08-11
 ```
 
@@ -346,6 +346,33 @@ The verdict is `pass`, `fail` or `inconclusive`. The last is the usual one with 
 for 92%.) A policy that is worse by the margin passes in at most 2.5% of all tries. `gate.interval` says how that is
 achieved, and `tests/audit/test_gate.py` computes it. Clips from one drive count as one, however many there are.
 
+**In Iceberg.** `run_suite.py` and `gate.py` only write files. One job lands whatever is new in their folder:
+
+```bash
+docker exec -w /opt/spark spark-iceberg /opt/spark/bin/spark-submit nvidia_ingestion/land_runs.py
+```
+
+| table | a row per |
+|---|---|
+| `eval.run` | complete run: suite, policy, versions, machine, result, and `run.json` in full (`record`) |
+| `eval.decision` | open-loop case and seed, with the plan |
+| `eval.rollout` | closed-loop case and seed, with the path, beside the rollouts of `rollouts.py` ([EPISODES.md](EPISODES.md)) |
+| `eval.suite`, `eval.suite_case`, `eval.policy` | suite, case in it, policy sheet |
+| `eval.gate` | version of a candidate that a gate has judged, with the terms and the verdict |
+
+A run that is landed again replaces its own rows and no others. Incomplete runs are not landed. This finds the clips that a
+candidate fails and the baseline does not, to look at them and to curate more of their kind:
+
+```sql
+SELECT c.clip_id, c.situation, c.outcome, s.scene_score
+FROM iceberg.eval.gate g
+JOIN iceberg.eval.rollout c ON c.run = g.candidate_run
+JOIN iceberg.eval.rollout b ON b.run = g.baseline_run AND b.episode_id = c.episode_id AND b.rollout = c.rollout
+LEFT JOIN iceberg.nvidia_gold.clip_scores s ON s.clip_id = c.clip_id
+WHERE g.gate = 'my-gate' AND c.failed AND NOT b.failed
+ORDER BY c.clip_id
+```
+
 Not there yet: a lock on the GPU, and fetching scenes in batches that fit the disk. Both come with the renderer
 ([PROVING_GROUND.md](PROVING_GROUND.md)).
 
@@ -405,7 +432,7 @@ because its clips are not in the on-disk subset.
 | `policy_alpamayo.py` | Alpamayo-1.5-10B (real VLA driving model) through the same contract |
 | `run_eval.py` | CLI for any policy and any list of clips, open loop only |
 | `provenance.py` | commit, hashes of code and weights, and the machine, as each run records them |
-| `publish.py` | optional Iceberg write (`eval.policy_runs`) |
+| `publish.py` | optional Iceberg write of what `run_eval.py` found (`eval.policy_runs`) |
 | `BENCHMARKS.md` | recorded scores, cost and resources per run; model-availability notes |
 | `PROVING_GROUND.md` | gap analysis and implementation plan: from these parts to one evaluation system on Gold |
 | `materialize.py` | serve a Gold selection in a serving mode (openloop / nurec / ncore) |
@@ -415,5 +442,5 @@ because its clips are not in the on-disk subset.
 | `ncore/` | NCore v4 serving mode: staging script + vendored NVIDIA converter |
 
 `run_eval.py` deliberately has no Spark dependency — the evaluation pipeline should
-be usable by people who do not run this lakehouse. `publish.py` is the opt-in step
-for people who do.
+be usable by people who do not run this lakehouse. `publish.py` and
+`nvidia_ingestion/land_runs.py` are the opt-in steps for people who do.

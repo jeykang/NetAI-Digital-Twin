@@ -6,6 +6,7 @@
 Every run has a folder in ../user_data/runs/ (EVAL_RUNS):
 
     run.json        what was run, with which versions, on which machine, and how it went
+    suite.json      the suite as it was
     rows.jsonl      a line per case, written as soon as the case is over
     cases.parquet   the same as a table, once the run is complete. nvidia_ingestion/land_runs.py lands it
     policy.log      what the policy said. A closed-loop run also keeps AlpaSim's logs and every drive
@@ -374,6 +375,7 @@ def _run(suite, sheet, found, asked, identity, run_id, folder, code, about, aske
         "simulator_version": identity["simulator"], "machine": about.get("machine"), "policy_python": about.get("python"),
         "identity": identity, "started": [*before.get("started", []), {"at": provenance.now(), **provenance.machine()}],
         "finished_at": None}
+    write_json(os.path.join(folder, "suite.json"), suite)
     write_json(path, record)
     print(f"[suite] {run_id}: {len(todo)} of {len(cases)} cases to do", flush=True)
     made = _open_loop(suite, asker, asked, todo, workers) if level == "open_loop" else _closed_loop(

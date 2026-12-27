@@ -22,19 +22,22 @@ def ensure_table(spark, table, schema):
 
 
 def replace_groups(spark, table, incoming, key, groups):
-    """Replace all rows of the listed keys in a single snapshot, including empty groups."""
+    """Replace all rows of the listed keys in a single snapshot, including empty groups. `key` is
+    the name of a column, or of several that make the key together."""
+    keys = [key] if isinstance(key, str) else list(key)
     ensure_table(spark, table, incoming.schema)
-    additions = incoming.select(key, F.lit(False).alias("clearing"),
+    additions = incoming.select(*keys, F.lit(False).alias("clearing"),
                                 F.struct("*").alias("finding"))
-    removals = groups.select(key).distinct().select(
-        key, F.lit(True).alias("clearing"), F.lit(None).cast(incoming.schema).alias("finding"))
+    removals = groups.select(*keys).distinct().select(
+        *keys, F.lit(True).alias("clearing"), F.lit(None).cast(incoming.schema).alias("finding"))
     view = "table_changes_" + uuid4().hex
     additions.unionByName(removals).createOrReplaceTempView(view)
     try:
         columns = ", ".join(f"`{c}`" for c in incoming.columns)
         values = ", ".join(f"s.finding.`{c}`" for c in incoming.columns)
+        same = " AND ".join(f"t.`{k}` = s.`{k}`" for k in keys)
         spark.sql(f"""
-            MERGE INTO {table} t USING {view} s ON s.clearing AND t.`{key}` = s.`{key}`
+            MERGE INTO {table} t USING {view} s ON s.clearing AND {same}
             WHEN MATCHED THEN DELETE
             WHEN NOT MATCHED AND NOT s.clearing THEN INSERT ({columns}) VALUES ({values})
         """)
@@ -58,6 +61,50 @@ def holds(stored, incoming) -> bool:
     """Whether a column of the stored type takes every value of the incoming type."""
     wide = widest([stored, incoming])
     return wide is not None and wide.simpleString() == stored.simpleString()
+
+
+def changes_for(spark, table, df) -> list:
+    """What has to be altered before `table` can take the rows of `df`: (column, clause of ALTER
+    TABLE) for every column that is missing or too narrow.
+
+    Spark casts what it writes to the type of the stored column: 0.5 becomes 0 in an integer
+    column, without an error. So int is widened to bigint and float to double, in lists as well.
+    Iceberg cannot change other types; there `df` is refused if it has a value that the cast
+    would change."""
+    stored = {name.lower(): kind for name, kind in stored_types(spark, spark.table(table)).items()}
+    incoming, changes = stored_types(spark, df), []
+    for name, kind in incoming.items():
+        column, held = quoted(name), stored.get(name.lower())
+        if held is None:
+            changes.append((name, f"ADD COLUMN {column} {kind.simpleString()}"))
+        elif holds(held, kind):
+            continue
+        elif widest([held, kind]) is not None:
+            part, wide = column, kind
+            while wide.typeName() == "array":
+                part, wide = f"{part}.element", wide.elementType
+            changes.append((name, f"ALTER COLUMN {part} TYPE {wide.simpleString()}"))
+        else:
+            value = F.col(column)
+            clip = ["clip_id"] if "clip_id" in incoming else []
+            altered = df.where(~value.eqNullSafe(value.cast(held).cast(kind))) \
+                .select(*clip, value).first()
+            if altered:
+                raise ValueError(
+                    f"{table}: column {name!r} holds {held.simpleString()}, but this batch "
+                    f"has {kind.simpleString()} values that would change in it: {altered}")
+    return changes
+
+
+def land(spark, table, rows, key):
+    """Put `rows` in the place of those that `table` has for the same `key`, in one commit. All
+    other rows stay as they are, and null in a column that only `rows` has. A column that only the
+    table has is null in the new rows. The table is created if it is not there."""
+    ensure_table(spark, table, rows.schema)
+    for _, change in changes_for(spark, table, rows):
+        print(f"  [LAYOUT] {table}: {change}")
+        spark.sql(f"ALTER TABLE {table} {change}")
+    replace_groups(spark, table, rows, key, rows)
 
 
 class StagedLoad:
@@ -139,43 +186,16 @@ class StagedLoad:
         self.before = self._current()
 
     def _fit(self, df):
-        """Give the table the columns that a batch needs, and the batch those it lacks.
-
-        Spark casts what it writes to the type of the stored column: 0.5 becomes 0 in an
-        integer column, without an error. So int is widened to bigint and float to double,
-        in lists as well. Iceberg cannot change other types; there the batch is refused if
-        it has a value that the cast would change.
-        """
-        stored, incoming = self._stored(), stored_types(self.spark, df)
-        self.delivered.update(name.lower() for name in incoming)
-        for name, kind in incoming.items():
-            column, held = quoted(name), stored.get(name.lower())
-            if held is None:
-                change = f"ADD COLUMN {column} {kind.simpleString()}"
-            elif holds(held, kind):
-                continue
-            elif widest([held, kind]) is not None:
-                part, wide = column, kind
-                while wide.typeName() == "array":
-                    part, wide = f"{part}.element", wide.elementType
-                change = f"ALTER COLUMN {part} TYPE {wide.simpleString()}"
-            else:
-                value = F.col(column)
-                clip = ["clip_id"] if "clip_id" in incoming else []
-                altered = df.where(~value.eqNullSafe(value.cast(held).cast(kind))) \
-                    .select(*clip, value).first()
-                if altered:
-                    raise ValueError(
-                        f"{self.table}: column {name!r} holds {held.simpleString()}, but this batch "
-                        f"has {kind.simpleString()} values that would change in it: {altered}")
-                continue
+        """Give the table the columns that a batch needs (changes_for), and the batch those it lacks."""
+        stored, had = self._stored(), {name.lower() for name in df.columns}
+        self.delivered.update(had)
+        for name, change in changes_for(self.spark, self.table, df):
             print(f"  [LAYOUT] {self.table}: {change}")
-            if held is None:
+            if name.lower() not in stored:
                 self.added.append(name)     # before it is there, for the answer can get lost
             self.spark.sql(f"ALTER TABLE {self.table} {change}")
             if name not in self.added:
                 self.widened.append(change)
-        had = {name.lower() for name in incoming}
         for name, kind in stored.items():
             if name not in had:
                 df = df.withColumn(name, F.lit(None).cast(kind))

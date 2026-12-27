@@ -72,9 +72,15 @@ def pretend(evaluation, monkeypatch):
     import closed_loop
     import run_suite
 
+    real = run_suite._policy
+
     @contextlib.contextmanager
     def policy(sheet, level, asked, **where):
-        yield None, sheet["name"], {"name": sheet["name"], "machine": "test"}
+        if level == "open_loop":
+            with real(sheet, level, asked, **where) as there:
+                yield there
+        else:
+            yield None, sheet["name"], {"name": sheet["name"], "machine": "test"}
 
     monkeypatch.setattr(run_suite, "_policy", policy)
     monkeypatch.setattr(run_suite, "_alpasim_version", lambda python: "none")
@@ -130,7 +136,7 @@ def test_a_run_that_was_killed_goes_on_where_it_was(suite, tmp_path):
     file = suites.save(suite, str(tmp_path / "suites"))
     command = ["--suite", file, "--policy", "replay_human", "--runs", str(tmp_path / "runs")]
     environment, held = {**os.environ, "PYTHONPATH": HERE}, []
-    for last in (1, 4, 6):                                      # the first time is for run.json
+    for last in (1, 5, 7):                                      # the first two are for suite.json and run.json
         child = subprocess.run([sys.executable, "-c", KILLED, str(last), *command], env=environment, capture_output=True, text=True)
         expect(child.returncode == -signal.SIGKILL, f"{child.returncode} {child.stdout} {child.stderr}")
         folder, = (tmp_path / "runs").iterdir()

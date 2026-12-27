@@ -307,7 +307,7 @@ def decide(gate: dict, *, runs: str = run_suite.RUNS, baseline: Optional[dict] =
             before = json.load(fh)
         out["earlier"] = before["earlier"]
         if before["tried"] and before["tried"] != _tried(out):
-            out["earlier"] = [*before["earlier"], {k: before[k] for k in ("tried", "verdict", "why", "finished_at")}]
+            out["earlier"] = [*before["earlier"], {k: v for k, v in before.items() if k != "earlier"}]
     out.update(tried=_tried(out), finished_at=provenance.now())
     if out["earlier"]:
         out["remarks"].append(f"this gate has judged {len(out['earlier'])} other version(s) of {gate['candidate']} before. With "

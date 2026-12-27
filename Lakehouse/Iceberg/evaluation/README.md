@@ -13,6 +13,14 @@ A clip needs ego poses and actor tracks for all of this, but no map, no images a
 Closed loop runs in NVIDIA's simulator AlpaSim; open loop needs no NVIDIA component. [FEASIBILITY.md](FEASIBILITY.md) says
 why open loop came first, [PROVING_GROUND.md](PROVING_GROUND.md) what is still missing.
 
+On a new machine, with Python 3.12:
+
+```bash
+pip install numpy pyarrow pyyaml grpcio grpcio-tools    # and opencv-python-headless, if a policy uses images
+```
+
+AlpaSim gets a Python of its own ([Closed loop](#closed-loop)), and so can every policy.
+
 ## What a consumer has to do
 
 Implement one method:
@@ -349,7 +357,8 @@ PASS: route_idm against constant_velocity: it is better, by at least 66.9 points
 side. Each run has a folder in `../user_data/runs/`, whose name contains a hash of everything that can change a score. The same
 command therefore continues a run that was stopped and only reports one that is complete, and a change in the code, the
 weights or the suite starts another run. What the policy does wrong counts as a failure. What the evaluation could not do
-does not count, and leaves the run incomplete until it has been repeated. Large suites are driven in batches of 200 cases.
+does not count, and leaves the run incomplete until it has been repeated. A clip that can never be read has to be left out, in
+a suite with another name. Large suites are driven in batches of 200 cases.
 
 **Gates.** A gate is a file in `gates/` with suite, baseline, candidate, measure and margin. It is registered with the first
 start and cannot be changed afterwards. To ask another question, give it another name.

@@ -257,7 +257,7 @@ def decide(gate: dict, *, runs: str = run_suite.RUNS, baseline: Optional[dict] =
         out["remarks"] += [r for r in (f"{name}: {x}" for x in done["remarks"]) if r not in out["remarks"]]
         if not done["complete"]:
             raise _Stop(f"the run of {name} on {suite['name']} is incomplete ({done['missing']}). Start the gate again "
-                        "to repeat what is missing")
+                        "to repeat what is missing. If a case never gets through, its clip has to be left out, in another suite")
         return done
 
     def name_of(share: float, measure: str) -> str:

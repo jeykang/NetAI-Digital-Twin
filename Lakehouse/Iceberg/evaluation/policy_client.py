@@ -69,12 +69,18 @@ class RemotePolicy(Policy):
         return {"name": version.version_id, **told}
 
     def plan(self, obs: Observation) -> Optional[List[Tuple[float, float]]]:
-        # The protocol counts time from zero up. A dataset may count from the middle of a clip.
-        first = min([obs.ego_history[0].t_us, *(boxes[0].t_us for boxes in obs.agent_history.values())])
-        later = max(0, -first)
-        messages = [*_told(obs, later), *self._seen(obs, later)]
-        key, now_us = uuid.uuid4().hex, obs.t0_us + later
-        self._ask("start_session", _opening(obs, key), metadata=(
+        key = uuid.uuid4().hex
+        try:
+            # The protocol counts time from zero up. A dataset may count from the middle of a clip.
+            first = min([obs.ego_history[0].t_us, *(boxes[0].t_us for boxes in obs.agent_history.values())])
+            later = max(0, -first)
+            opening, messages = _opening(obs, key), [*_told(obs, later), *self._seen(obs, later)]
+        except NoPlan:
+            raise
+        except Exception as error:              # nobody has asked the policy yet, so it is not to blame
+            raise NoPlan(f"{type(error).__name__}: {error}", "clip_failed") from error
+        now_us = obs.t0_us + later
+        self._ask("start_session", opening, metadata=(
             (wire.HORIZON_KEY, str(float(obs.horizon_s))), (wire.STEP_KEY, str(float(obs.dt_s)))))
         try:
             for method, message in messages:
@@ -93,9 +99,9 @@ class RemotePolicy(Policy):
     def _seen(self, obs: Observation, later: int):
         """The images of the cameras in `self.images`, without loss: the policy gets the same pixels
         as in this process."""
-        import cv2
-
         for camera, n, spacing_s in self.images:
+            import cv2                          # here, so that nobody needs it who sends no images
+
             wanted = [obs.t0_us - round((n - 1 - k) * spacing_s * 1e6) for k in range(n)]
             try:
                 times = obs.sensors.frame_times(camera, wanted) if obs.sensors else []

@@ -6,6 +6,7 @@ import dataclasses
 import json
 import math
 import os
+import sys
 import types
 
 import pytest
@@ -205,6 +206,26 @@ def test_a_failure_has_the_same_reason_through_the_server(ask, reason, plan):
     expect([r["reason"] for r in rows] == [reason, reason], f"{rows}")
     said = [str(r["detail"]).split(": [")[0] for r in rows]         # without the numbers, which may have been turned
     expect(said[0] == said[1] and rows[1]["plan_s"] > 0, f"{rows}")
+
+
+def test_what_goes_wrong_before_the_policy_is_asked_does_not_count_against_it(ask, monkeypatch):
+    import evaluator
+    import policies
+    import policy_client
+    from synthetic import SyntheticAdapter
+
+    def row(images=()):
+        return evaluator.score_decision(ask(policies.Stationary(), images), sc, 8_000_000, horizon_s=4.0, dt_s=0.5)
+
+    sc = SyntheticAdapter().load("lead-01")
+    monkeypatch.setitem(sys.modules, "cv2", None)               # as if it were not installed
+    expect(row()["status"] == "scored", "a policy that gets no images needs OpenCV")
+    blind = row([("camera_front", 1, 0.1)])
+    monkeypatch.setattr(policy_client, "_told", lambda obs, later: 1 / 0)
+    broken = row()
+    expect(blind["reason"] == "clip_failed" and "cv2" in blind["detail"], f"{blind}")
+    expect(broken["reason"] == "clip_failed" and broken["detail"] == "ZeroDivisionError: division by zero", f"{broken}")
+    expect("clip_failed" not in evaluator.POLICY_FAULTS, "it counts against the policy")
 
 
 def test_a_lost_server_stops_the_run_and_its_own_error_does_not_count_against_the_policy(ask, monkeypatch):

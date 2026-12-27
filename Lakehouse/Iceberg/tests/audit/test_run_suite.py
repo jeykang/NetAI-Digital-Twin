@@ -407,6 +407,25 @@ def test_the_command_says_what_came_out(suite, tmp_path, capsys, monkeypatch):
     expect("has no AlpaSim" in str(end.value.code), f"{end.value.code}")
 
 
+def test_the_packages_that_the_readme_names_are_enough(suite, tmp_path):
+    """What else the tests install is hidden from the command, and from the policy server that it starts."""
+    import suites
+
+    readme = (LAKEHOUSE / "evaluation/README.md").read_text(encoding="utf-8")
+    named = {"pytest", "protobuf", *re.search(r"^pip install ([a-z -]+?) +#", readme, re.M).group(1).split()}
+    modules = {"opencv-python-headless": "cv2", "pillow": "PIL"}
+    installed = re.findall(r"^[A-Za-z0-9-]+", (LAKEHOUSE / "tests/requirements.txt").read_text(encoding="utf-8"), re.M)
+    hidden = tmp_path / "hidden"
+    hidden.mkdir()
+    for name in {*installed} - named:
+        (hidden / f"{modules.get(name, name.replace('-', '_'))}.py").write_text("raise ModuleNotFoundError(__name__)\n")
+    expect({"cv2.py", "pandas.py", "scipy.py"} <= set(os.listdir(hidden)), f"{os.listdir(hidden)}")
+    done = subprocess.run(
+        [sys.executable, "run_suite.py", "--suite", suites.save(suite, str(tmp_path)), "--policy", "route_idm", "--runs", str(tmp_path / "runs")],
+        cwd=LAKEHOUSE / "evaluation", env={**os.environ, "PYTHONPATH": str(hidden)}, capture_output=True, text=True)
+    expect(done.returncode == 0 and "route_idm: 15 cases; complete" in done.stdout, done.stdout[-1500:] + done.stderr[-1500:])
+
+
 @pytest.mark.skipif("ALPASIM_PYTHON" not in os.environ, reason="ALPASIM_PYTHON does not name a Python with AlpaSim")
 def test_a_suite_is_driven_in_alpasim(driven, tmp_path, monkeypatch):
     import run_suite

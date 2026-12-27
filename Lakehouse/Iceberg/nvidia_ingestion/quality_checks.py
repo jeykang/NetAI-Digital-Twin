@@ -15,6 +15,10 @@ Five checks:
 Outputs `iceberg.nvidia_silver.quality_report` (one row per (clip_id, check)).
 Silver views then filter Bronze to clips without FAIL findings.
 
+The checks know which files, sensors and times NVIDIA's dataset has to have. Of another
+one (--dataset) they know its tables alone. There a clip fails if it has no ego motion or
+a gap of more than a second in it, or if a table has rows of it and `Clip` has none.
+
 A check that cannot finish says nothing about any clip, so it fails the run
 (QualityCheckError): the findings of the checks that did finish are saved, the
 earlier findings of the failed check are kept, and the Silver views are not rebuilt.
@@ -36,7 +40,9 @@ from pyspark.sql.types import StringType, StructField, StructType
 from pyspark.sql.window import Window
 
 from .table_updates import replace_groups
-from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
+from .config import (
+    NVIDIA, NvidiaPipelineConfig, add_dataset_options, build_spark_session, create_namespaces, dataset_config,
+)
 from .trino_views import ViewWriter, warn_of_misnamed_views
 from .withdrawn import tracked_withdrawn
 
@@ -89,10 +95,21 @@ class QualityResult:
     sensor: str = ""
 
 
+def silver_tables(spark: SparkSession, config: NvidiaPipelineConfig) -> List[str]:
+    """The Bronze tables that get a Silver view. NVIDIA's dataset must have all of them,
+    another one those that its adapter could fill (common_tables.py)."""
+    if config.nvidia.dataset in NVIDIA:
+        return SILVER_VIEW_TABLES
+    bronze = f"{config.spark_catalog_name}.{config.nvidia.namespace_bronze}"
+    there = {row.tableName.lower() for row in spark.sql(f"SHOW TABLES IN {bronze}").collect()}
+    return [name for name in SILVER_VIEW_TABLES if name in ("Clip", "EgoMotion") or name.lower() in there]
+
+
 class QualityChecker:
     def __init__(self, spark: SparkSession, config: NvidiaPipelineConfig):
         self.spark = spark
         self.config = config
+        self.nvidia = config.nvidia.dataset in NVIDIA
         self.cat = config.spark_catalog_name
         self.ns_b = config.nvidia.namespace_bronze
         self.source_path = config.nvidia.source_path
@@ -120,16 +137,19 @@ class QualityChecker:
           - not_in_index: in Clip and with sensor rows, but without a
             feature_presence row. The metadata files then come from different
             releases, and which sensors the clip should have is unknown.
+
+        The first and the last case are about NVIDIA's dataset only.
         """
         print("[QUALITY] Check: clips outside the current index")
         results: List[QualityResult] = []
         clips = self.spark.table(self._bronze("Clip")).select("clip_id").distinct()
-        presence = (self.spark.table(self._bronze("aux_sensor_presence"))
-                    .select("clip_id").distinct())
+        # A clip that has a row for its sensors. Another dataset has no such table.
+        presence = (self.spark.table(self._bronze("aux_sensor_presence")) if self.nvidia
+                    else clips).select("clip_id").distinct()
         tagged = [
             self.spark.table(self._bronze(tbl)).select("clip_id").distinct()
             .withColumn("tbl", F.lit(tbl))
-            for tbl in SILVER_VIEW_TABLES if tbl != "Clip"
+            for tbl in silver_tables(self.spark, self.config) if tbl != "Clip"
         ]
         seen = (
             reduce(DataFrame.unionByName, tagged)
@@ -139,7 +159,7 @@ class QualityChecker:
             .cache()
         )
         try:
-            withdrawn = tracked_withdrawn()
+            withdrawn = tracked_withdrawn() if self.nvidia else {}
             if withdrawn:
                 listed = self.spark.createDataFrame(
                     [(c,) for c in sorted(withdrawn)], "clip_id string")
@@ -208,9 +228,26 @@ class QualityChecker:
 
         A clip is only FAILed when an expected sensor is missing from Bronze
         *and* (for lidar) absent from disk.
+
+        Nobody says which sensors a clip of another dataset should have. There it FAILs
+        without ego motion, which its adapter hands out for every clip that it can load,
+        and gets a WARN for a table that has rows of other clips and none of it.
         """
         print("[QUALITY] Check: missing sensors per clip")
         results: List[QualityResult] = []
+        if not self.nvidia:
+            clips = self.spark.table(self._bronze("Clip")).select("clip_id").distinct()
+            for table in silver_tables(self.spark, self.config):
+                there = self.spark.table(self._bronze(table)).select("clip_id").distinct()
+                status = "FAIL" if table == "EgoMotion" else "WARN"
+                if status == "WARN" and not there.take(1):
+                    continue
+                missing = [r.clip_id for r in clips.join(there, "clip_id", "left_anti").collect()]
+                results += [QualityResult(clip_id, "missing_sensor", status, f"No {table} rows", table.lower())
+                            for clip_id in missing]
+                if missing:
+                    print(f"  {table}: {len(missing):,} clips without rows ({status})")
+            return results
 
         # Expected sensors per clip, from feature_presence (current-index truth).
         sp = self.spark.table(self._bronze("aux_sensor_presence"))
@@ -346,17 +383,37 @@ class QualityChecker:
 
         Clips with no aux_egomotion data are not flagged here — the
         missing_sensors check handles those.
+
+        Another dataset has other lengths, rates and clocks. There only a gap of more
+        than a second is anomalous, or a single sample. Its times are in Frame.
         """
-        print("[QUALITY] Check: timestamp quality (aux_egomotion)")
+        print("[QUALITY] Check: timestamp quality")
         UUID_RE = (
             r"/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\."
         )
-        ego = (
-            self.spark.table(self._bronze("aux_egomotion"))
-            .withColumn("clip_id", F.regexp_extract(F.input_file_name(), UUID_RE, 1))
-            .filter(F.col("clip_id") != "")
-        )
+        if self.nvidia:
+            ego = (
+                self.spark.table(self._bronze("aux_egomotion"))
+                .withColumn("clip_id", F.regexp_extract(F.input_file_name(), UUID_RE, 1))
+                .filter(F.col("clip_id") != "")
+            )
+        else:
+            taken = F.get_json_object("sensor_timestamps", "$[0]").cast("long").alias("timestamp")
+            ego = self.spark.table(self._bronze("EgoMotion")).select("clip_id", "frame_id").join(
+                self.spark.table(self._bronze("Frame")).select("clip_id", "frame_id", taken), ["clip_id", "frame_id"])
         times = Window.partitionBy("clip_id").orderBy("timestamp")
+        anomalous = F.col("max_gap_us") > 1_000_000
+        if self.nvidia:
+            # Thresholds tuned 2026-05-04 against actual distribution
+            # (probe_ts_range.py): healthy max_ts ranges 139M-141M (clips
+            # are NOT 20s as docs imply — actual range is ~140s); n median
+            # 2,814 with 1%-tile 2,036; min_ts always ~-200,000 (200ms
+            # pre-roll). Old `max_ts > 60M` flagged 100% of healthy clips.
+            anomalous |= ((F.col("min_ts") < -1_000_000)
+                          | (F.col("max_ts") > 200_000_000)
+                          | (F.col("n") < 1000))
+        else:
+            anomalous |= F.col("n") < 2
         per_clip = (
             ego.withColumn("gap_us", F.col("timestamp") - F.lag("timestamp").over(times))
             .groupBy("clip_id")
@@ -366,17 +423,7 @@ class QualityChecker:
                 F.count("timestamp").alias("n"),
                 F.max("gap_us").alias("max_gap_us"),
             )
-            .filter(
-                # Thresholds tuned 2026-05-04 against actual distribution
-                # (probe_ts_range.py): healthy max_ts ranges 139M-141M (clips
-                # are NOT 20s as docs imply — actual range is ~140s); n median
-                # 2,814 with 1%-tile 2,036; min_ts always ~-200,000 (200ms
-                # pre-roll). Old `max_ts > 60M` flagged 100% of healthy clips.
-                (F.col("min_ts") < -1_000_000)
-                | (F.col("max_ts") > 200_000_000)
-                | (F.col("n") < 1000)
-                | (F.col("max_gap_us") > 1_000_000)
-            )
+            .filter(anomalous)
         )
         rows = per_clip.collect()
         results = []
@@ -393,9 +440,16 @@ class QualityChecker:
         """Sample N Camera rows per camera; verify mp4 exists and has a valid
         ftyp/moov box header in the first 12 bytes. WARN, not FAIL — gaps in
         camera data don't automatically exclude clips from non-camera Silver views.
+
+        An adapter need not say which files its pictures come from, or have videos. Of
+        another dataset, only the rows that name one are looked at.
         """
         print(f"[QUALITY] Check: camera mp4 integrity (sample {sample_per_camera}/sensor)")
+        if "Camera" not in silver_tables(self.spark, self.config):
+            return []
         cam = self.spark.table(self._bronze("Camera"))
+        if not self.nvidia:
+            cam = cam.filter(F.col("filename").endswith(".mp4"))
         sensors = [r.camera_name for r in cam.select("camera_name").distinct().collect()]
         results: List[QualityResult] = []
         for sensor in sensors:
@@ -432,7 +486,7 @@ class QualityChecker:
         """For each canonical table, sample 1000 rows and check for all-null columns."""
         print("[QUALITY] Check: schema null-column scan")
         results = []
-        for tbl in SILVER_VIEW_TABLES + ["Frame", "Session"]:
+        for tbl in silver_tables(self.spark, self.config) + ["Frame", "Session"]:
             try:
                 df = self.spark.table(self._bronze(tbl)).limit(1000)
                 cols = df.columns
@@ -526,7 +580,7 @@ class SilverQualityBuilder:
             f"WHERE status = 'FAIL' AND clip_id != '*'"
         ))
         results = {}
-        for tbl in SILVER_VIEW_TABLES:
+        for tbl in silver_tables(self.spark, self.config):
             silver_view = f"{self.cat}.{self.ns_s}.{tbl}"
             bronze_tbl = f"{self.cat}.{self.ns_b}.{tbl}"
             columns = self.spark.table(bronze_tbl).columns
@@ -555,7 +609,7 @@ def run_quality_pipeline(
 ) -> Tuple[DataFrame, Dict[str, int]]:
     if config is None:
         config = NvidiaPipelineConfig()
-    spark = build_spark_session(config, app_name="nvidia-quality")
+    spark = build_spark_session(config, app_name=f"{config.nvidia.dataset}-quality")
     try:
         create_namespaces(spark, config)
         checker = QualityChecker(spark, config)
@@ -610,5 +664,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description="Silver data quality pipeline (canonical schema)")
     p.add_argument("--checks", nargs="*", choices=sorted(CHECK_NAMES))
     p.add_argument("--no-views", action="store_true")
+    add_dataset_options(p)
     args = p.parse_args()
-    run_quality_pipeline(checks=args.checks, build_views=not args.no_views)
+    run_quality_pipeline(dataset_config(args.dataset, args.root), checks=args.checks,
+                         build_views=not args.no_views)

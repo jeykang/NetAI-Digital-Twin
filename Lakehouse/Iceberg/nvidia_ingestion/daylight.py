@@ -137,15 +137,17 @@ def _ramp(value: float, dark_at: float, bright_at: float) -> float:
     return max(0.0, min(1.0, (bright_at - value) / (bright_at - dark_at)))
 
 
-def sun_dark_fraction(country: Optional[str], month, hour) -> Tuple[Optional[float], Optional[float]]:
+def sun_dark_fraction(country: Optional[str], month, hour,
+                      placeholder: bool = True) -> Tuple[Optional[float], Optional[float]]:
     """(dark fraction in [0, 1], sun elevation) for a recording hour, or (None, None)
-    when the time is missing or the placeholder.
+    when the time is missing or the placeholder. `placeholder` is False for a dataset in
+    which month 1 with hour 0 is a time like any other.
 
     The elevation is taken at the middle of the hour. With the month missing, the
     fraction is the mean over the twelve months and the elevation is None.
     """
     h = _valid_hour(hour)
-    if h is None or is_placeholder_time(month, hour):
+    if h is None or placeholder and is_placeholder_time(month, hour):
         return None, None
     m = _valid_month(month)
     if m is None:
@@ -169,15 +171,15 @@ def sky_dark_fraction(sky) -> Optional[float]:
     return _ramp(value, SKY_DARK, SKY_BRIGHT)
 
 
-def clip_darkness(hour, month, country: Optional[str], sky=None) -> Tuple[float, dict]:
+def clip_darkness(hour, month, country: Optional[str], sky=None, placeholder: bool = True) -> Tuple[float, dict]:
     """Darkness score in [DAY_FLOOR, 1] for one clip and how it was obtained.
 
     Returns (score, info); info has `source` ("footage", "sun" or "unknown"),
     `dark_fraction`, `sun_elevation` and `sky_value` (None where not applicable).
     A measured sky value wins over the hour label. An unknown time without footage
-    scores DAY_FLOOR: it is not counted as dark.
+    scores DAY_FLOOR: it is not counted as dark. For `placeholder` see sun_dark_fraction.
     """
-    sun_fraction, elevation = sun_dark_fraction(country, month, hour)
+    sun_fraction, elevation = sun_dark_fraction(country, month, hour, placeholder)
     fraction = sky_dark_fraction(sky)
     if fraction is not None:
         source = "footage"

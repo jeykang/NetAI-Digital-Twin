@@ -2,6 +2,7 @@
 import argparse
 import sys
 
+from nvidia_ingestion.config import add_dataset_options, dataset_config
 from nvidia_ingestion.edge_case_scorer import run_gold_scoring
 
 
@@ -12,9 +13,11 @@ if __name__ == "__main__":
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--gold-axis", default="camera", choices=["camera", "lidar"],
                    help="Which difficulty drives the Gold views (both stored in clip_scores)")
+    add_dataset_options(p)
     args = p.parse_args()
 
     scores_df, gold_results = run_gold_scoring(
+        config=dataset_config(args.dataset, args.root),
         backend_name=args.backend,
         top_pct=args.top_pct,
         limit=args.limit,

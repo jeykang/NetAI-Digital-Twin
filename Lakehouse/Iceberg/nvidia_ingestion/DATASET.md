@@ -318,7 +318,7 @@ Canonical Bronze row counts (post-recovery + canonical reshape, 2026-04-29):
 | Canonical table | Rows | Notes |
 |-----------------|------|-------|
 | Session | 3,116 | one per chunk in clip_index (full dataset) |
-| Clip | 310,895 | one per clip |
+| Clip | 310,895 | one per clip. Builds since 2026-12-27 add `country` and `hour_of_day`, from which Gold tells how dark it was |
 | Calibration | 458,873 | per (clip_id, sensor_name) |
 | Camera | 109,171,395 | per-frame metadata across 7 cameras |
 | Lidar | 6,164,244 | per-spin metadata across 340 chunks |

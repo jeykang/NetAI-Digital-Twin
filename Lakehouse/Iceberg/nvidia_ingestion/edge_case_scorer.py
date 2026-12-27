@@ -1,5 +1,9 @@
 """
-Gold-tier edge-case scoring for Nvidia PhysicalAI dataset.
+Gold-tier edge-case scoring, for any dataset (NVIDIA's PhysicalAI by default).
+
+What a clip's score is made of: the `Clip` table of Silver, which every dataset has
+(common_tables.py), and the signal files below the dataset's folder (planning/README.md).
+The aux_* tables, which only NVIDIA's dataset has, add nothing but diagnostics.
 
 Under the redefined medallion architecture:
   Bronze = full dataset ingested as-is
@@ -35,6 +39,9 @@ Usage:
     # Metadata-only scoring (no GPU, works now)
     python -m nvidia_ingestion.edge_case_scorer --backend metadata --top-pct 10
 
+    # Another dataset, into <dataset>_gold
+    python -m nvidia_ingestion.edge_case_scorer --dataset my_dataset --root /data/my_dataset
+
     # With perception model (when available)
     python -m nvidia_ingestion.edge_case_scorer --backend bevfusion --gpu 0 --top-pct 10
 
@@ -65,8 +72,10 @@ from pyspark.sql.types import (
 )
 
 from .catalog_errors import is_absent
-from .config import NvidiaPipelineConfig, build_spark_session, create_namespaces
-from .daylight import clip_darkness, season_of
+from .config import (
+    NVIDIA, NvidiaPipelineConfig, add_dataset_options, build_spark_session, create_namespaces, dataset_config,
+)
+from .daylight import REFERENCE_POINTS, clip_darkness, season_of
 from .trino_views import CatalogViews, ViewWriter, error_line
 
 log = logging.getLogger("nvidia.gold_scorer")
@@ -296,6 +305,7 @@ def compute_scene_score(
     camera_low_conf_score: Optional[float] = None,
     month: Optional[int] = None,
     sky_value: Optional[float] = None,
+    darkness: Optional[float] = None,
 ) -> Tuple[float, dict]:
     """Compute composite difficulty for edge-case mining.
 
@@ -312,13 +322,15 @@ def compute_scene_score(
     Darkness comes from `sky_value` (measured on the clip's footage) when given,
     otherwise from the sun's elevation for `country`, `month` and `hour`; a missing
     or placeholder time without footage counts as daylight (daylight.clip_darkness).
+    A caller that has worked it out already hands it over as `darkness`.
 
     `ego_score`/`perception_score`/`planning_score` are kept in `sub` for
     diagnostics but no longer drive the composite (battery-refuted / superseded).
     `low_conf_score` ∈ [0,1] is 1 − mean_max_conf from the BEVFusion stats.
     """
     sub = {}
-    sub["time_of_day"] = _score_time_of_day(hour, month, country, sky_value)
+    sub["time_of_day"] = (_score_time_of_day(hour, month, country, sky_value)
+                          if darkness is None else darkness)
     sub["season_geography"] = _score_season_geography(season, country)
     sub["sensor_coverage"] = _score_sensor_coverage(sensor_flags)
     if ego_score is not None:
@@ -820,6 +832,7 @@ class EdgeCaseScorer:
         self.spark = spark
         self.config = config
         self.backend = backend
+        self.nvidia = config.nvidia.dataset in NVIDIA
         self.cat = config.spark_catalog_name
         self.ns_b = config.nvidia.namespace_bronze
         self.ns_s = config.nvidia.namespace_silver
@@ -909,9 +922,40 @@ class EdgeCaseScorer:
             return None
         raise RuntimeError(
             f"{self._silver(name)} not found. Gold is selected from Silver: run the "
-            f"Silver stage first (python -m nvidia_ingestion.pipeline --silver), or "
+            f"Silver stage first (python -m nvidia_ingestion.pipeline --silver{self.config.nvidia.options}), or "
             f"set NVIDIA_GOLD_ALLOW_BRONZE=1 to score unfiltered Bronze."
         ) from missing
+
+    def _clips(self) -> DataFrame:
+        """A row per clip of Silver: clip_id, and what tells how dark it was (country,
+        month, hour_of_day). NVIDIA's have a chunk and a flag for each radar as well."""
+        clips = self._layer_table("Clip")
+        chunk = F.regexp_extract("session_id", r"session_chunk_(\d+)", 1).cast("int").alias("chunk")
+        if "hour_of_day" in clips.columns:
+            month = F.substring("date", 6, 2).cast("int").alias("month")    # of YYYY-MM-DD, or XXXX-MM-01
+            clips = clips.select("clip_id", chunk, "country", month, "hour_of_day")
+        else:
+            # `Clip` was built before it had these columns, which only NVIDIA's can have been
+            when = self.spark.table(self._bronze("aux_data_collection"))
+            clips = clips.select("clip_id", chunk).join(when.select("clip_id", *(
+                c for c in ("country", "month", "hour_of_day") if c in when.columns)), "clip_id", "left")
+        if not self.nvidia:
+            return clips
+        radars = self.spark.table(self._bronze("aux_sensor_presence"))
+        return clips.join(radars.select("clip_id", *(
+            c for c in radars.columns if c.startswith("radar_") and c != "radar_config")), "clip_id", "left")
+
+    def _darkness(self, clip: dict, sky: Optional[float]) -> Tuple[float, dict]:
+        """How dark a row of _clips() is (daylight.clip_darkness)."""
+        return clip_darkness(clip.get("hour_of_day"), clip.get("month"), clip.get("country") or "Unknown", sky,
+                             placeholder=self.nvidia)
+
+    def _season(self, clip: dict, chunk_seasons: Dict[int, str]) -> str:
+        """The season of a row of _clips(). A month has the season of the northern half of
+        the world, where NVIDIA's clips and all countries with a reference point are."""
+        northern = self.nvidia or clip.get("country") in REFERENCE_POINTS
+        return (chunk_seasons.get(clip.get("chunk"))
+                or (season_of(clip.get("month")) if northern else None) or "unknown")
 
     def _ego_table(self) -> DataFrame:
         """aux_egomotion with a clip_id column. The zero-copy source has none (the
@@ -928,6 +972,8 @@ class EdgeCaseScorer:
         (a single pass over ~101M rows instead of per-clip reads). Diagnostic
         only: it does not drive the composite, so a failure here is logged."""
         ego_scores: Dict[str, float] = {}
+        if not self.nvidia:
+            return ego_scores
         try:
             ego_tbl = self._ego_table()
             if {"ax", "ay", "az", "curvature", "clip_id"} <= set(ego_tbl.columns):
@@ -980,30 +1026,9 @@ class EdgeCaseScorer:
         source = self.config.nvidia.source_path
 
         # Load chunk -> season mapping
-        chunk_seasons = _load_chunk_seasons(source)
+        chunk_seasons = _load_chunk_seasons(source) if self.nvidia else {}
 
-        # Canonical schema: Clip is the canonical clip metadata; aux_*
-        # tables hold Nvidia-specific fields not in the canonical schema
-        # (hour_of_day, month, platform_class, radar_config, sensor flags).
-        # `chunk` is no longer in canonical Clip — read it from aux_data_collection
-        # join through `selected_chunks.csv` (same chunk for all clips in a chunk
-        # dir → use clip_id↔chunk via a lookup we'll do downstream).
-        clips = self._layer_table("Clip").alias("ci")
-        data_coll = self.spark.table(self._bronze("aux_data_collection")).alias("dc")
-        sensors = self.spark.table(self._bronze("aux_sensor_presence")).alias("sp")
-        # Inject chunk by parsing it back from session_id ('session_chunk_NNNN')
-        clips = clips.withColumn(
-            "chunk",
-            F.regexp_extract(F.col("session_id"), r"session_chunk_(\d+)", 1).cast("int"),
-        )
-
-        # Join on clip_id
-        joined = (
-            clips
-            .join(data_coll, "clip_id", "left")
-            .join(sensors, "clip_id", "left")
-        )
-
+        joined = self._clips()
         if limit > 0:
             joined = joined.limit(limit)
 
@@ -1012,10 +1037,7 @@ class EdgeCaseScorer:
         total = len(rows)
         print(f"  Scoring {total:,} clips...")
 
-        # Get radar sensor column names for coverage scoring
-        radar_cols = [c for c in sensors.columns
-                      if c.startswith("radar_") and c != "radar_config"]
-
+        radar_cols = [c for c in joined.columns if c.startswith("radar_")]
         ego_scores = self._bulk_ego_scores()
 
         # Load externally-computed perception scores if the YOLO-based camera
@@ -1063,13 +1085,13 @@ class EdgeCaseScorer:
         for i, row in enumerate(rows):
             d = row.asDict()
             clip_id = d["clip_id"]
-            chunk = d.get("chunk") or 0
+            chunk = d.get("chunk")
             hour = d.get("hour_of_day")
             month = d.get("month")
             country = d.get("country") or "Unknown"
-            season = chunk_seasons.get(chunk) or season_of(month) or "unknown"
+            season = self._season(d, chunk_seasons)
             sensor_flags = {rc: bool(d.get(rc)) for rc in radar_cols}
-            sky = sky_values.get(clip_id)
+            dark, darkness = self._darkness(d, sky_values.get(clip_id))
 
             _, sub = compute_scene_score(
                 hour, season, country, sensor_flags,
@@ -1080,12 +1102,16 @@ class EdgeCaseScorer:
                 conflict_score=conflict_scores.get(clip_id),
                 low_conf_score=low_conf_scores.get(clip_id),
                 camera_low_conf_score=camera_low_conf_scores.get(clip_id),
-                month=month, sky_value=sky,
+                darkness=dark,
             )
+            if not self.nvidia:     # not known, which is not the same as an average value
+                sub["sensor_coverage"] = sub["ego_dynamics"] = None
+                if season == "unknown":
+                    sub["season_geography"] = None
             recs.append({
                 "clip_id": clip_id, "hour": hour, "month": month, "season": season,
                 "country": country, "chunk": chunk, "sub": sub,
-                "darkness": clip_darkness(hour, month, country, sky)[1],
+                "darkness": darkness,
                 "behavioral": sub["behavioral_axis"],
                 "perceptual_lidar_raw": sub["perceptual_lidar_raw"],
                 "perceptual_camera_raw": sub["perceptual_camera_raw"],
@@ -1117,6 +1143,11 @@ class EdgeCaseScorer:
             by_source[r["darkness"]["source"]] = by_source.get(r["darkness"]["source"], 0) + 1
         print("  Darkness source for the sensor-covered clips: "
               + (", ".join(f"{k}={v:,}" for k, v in sorted(by_source.items())) or "none"))
+        unlisted = {r["country"] for r in cov if r["darkness"]["source"] == "sun"} - set(REFERENCE_POINTS)
+        if unlisted:
+            print(f"  [WARN] no reference point for {', '.join(sorted(unlisted))}: there the sun was taken to stand "
+                  "as at 45 degrees north. Add one to daylight.REFERENCE_POINTS, or measure the sky on the "
+                  "footage (nvidia_ingestion.sky_brightness_runner)")
 
         # Second pass: emit BOTH difficulties = noisy-OR union (behavioral ∪ perceptual).
         scores = []
@@ -1163,14 +1194,15 @@ class EdgeCaseScorer:
         reads sensor files, and catalog-only clips (in the index, not on disk)
         have none. Everything scored here is therefore `sensor_covered`.
         """
+        if not self.nvidia:
+            raise RuntimeError(f"the backend {self.backend.name()} reads the folders of NVIDIA's dataset. "
+                               f"Score {self.config.nvidia.dataset} with --backend metadata.")
         print(f"[GOLD SCORER] Per-clip scoring with {self.backend.name()}")
 
         # Load chunk -> season mapping for scene score
         source = self.config.nvidia.source_path
         chunk_seasons = _load_chunk_seasons(source)
 
-        # Get clip metadata (canonical Clip + aux tables for Nvidia-specific fields)
-        clip_base = self._layer_table("Clip")
         sensor_ids = None
         for name in ("Camera", "Lidar"):
             table = self._layer_table(name, required=False)
@@ -1181,24 +1213,13 @@ class EdgeCaseScorer:
             raise RuntimeError(
                 f"neither {self._silver('Camera')} nor {self._silver('Lidar')} exists; "
                 f"a per-clip backend needs clips with sensor data on disk")
-        clips_df = (
-            clip_base
-            .join(sensor_ids.distinct(), "clip_id", "left_semi")
-            .withColumn(
-                "chunk",
-                F.regexp_extract(F.col("session_id"), r"session_chunk_(\d+)", 1).cast("int"),
-            )
-            .join(self.spark.table(self._bronze("aux_data_collection")), "clip_id", "left")
-            .join(self.spark.table(self._bronze("aux_sensor_presence")), "clip_id", "left")
-        )
-
+        clips_df = self._clips().join(sensor_ids.distinct(), "clip_id", "left_semi")
         if limit > 0:
             clips_df = clips_df.limit(limit)
         clip_rows = clips_df.collect()
         print(f"  Scoring {len(clip_rows):,} clips with sensor data")
 
-        radar_cols = [c for c in clips_df.columns
-                      if c.startswith("radar_") and c != "radar_config"]
+        radar_cols = [c for c in clips_df.columns if c.startswith("radar_")]
 
         # One pass each instead of a table scan or a recursive glob per clip.
         ego_scores = self._bulk_ego_scores()
@@ -1219,11 +1240,9 @@ class EdgeCaseScorer:
         for i, row in enumerate(clip_rows):
             d = row.asDict()
             clip_id = d["clip_id"]
-            chunk = d.get("chunk") or 0
             hour = d.get("hour_of_day")
-            month = d.get("month")
             country = d.get("country") or "Unknown"
-            season = chunk_seasons.get(chunk) or season_of(month) or "unknown"
+            season = self._season(d, chunk_seasons)
             sensor_flags = {rc: bool(d.get(rc)) for rc in radar_cols}
             lidar_paths = lidar_files.get(clip_id, [])
 
@@ -1244,7 +1263,7 @@ class EdgeCaseScorer:
             scene_score, scene_sub = compute_scene_score(
                 hour, season, country, sensor_flags, ego_traj,
                 ego_score=ego_scores.get(clip_id),
-                month=month, sky_value=sky_values.get(clip_id))
+                darkness=self._darkness(d, sky_values.get(clip_id))[0])
 
             # Perception score from model
             try:
@@ -1301,9 +1320,9 @@ class EdgeCaseScorer:
         return (
             f"none of the {total:,} scored clips has a traffic conflict or a perception score. Searched "
             + " and ".join(f"{d} ({len(_shard_paths(d))} parquet files)" for d in folders)
-            + ". planning/conflict_runner.py writes the first; the second holds copies of the shards that "
-              "bevfusion/run_cascade.sh writes to .perception_bevfusion. If the files are there, they are "
-              "about other clips, or a limit left out the clips they are about."
+            + f". planning/conflict_runner.py{self.config.nvidia.options} writes the first; the second holds copies "
+              "of the shards that bevfusion/run_cascade.sh writes to .perception_bevfusion. If the files are "
+              "there, they are about other clips, or a limit left out the clips they are about."
         )
 
     def build_gold_subset(self, scores_df: DataFrame, top_pct: float = 10.0,
@@ -1545,6 +1564,7 @@ def run_gold_scoring(
     """
     if config is None:
         config = NvidiaPipelineConfig()
+    dataset = config.nvidia.dataset
 
     if backend_name not in BACKENDS:
         raise ValueError(
@@ -1553,7 +1573,7 @@ def run_gold_scoring(
     backend_cls = BACKENDS[backend_name]
     backend = backend_cls(**(backend_kwargs or {}))
 
-    spark = build_spark_session(config, app_name=f"nvidia-gold-{backend_name}")
+    spark = build_spark_session(config, app_name=f"{dataset}-gold-{backend_name}")
     try:
         create_namespaces(spark, config)
         backend.setup(gpu_id=gpu_id)
@@ -1579,6 +1599,7 @@ def run_gold_scoring(
         print(f"\n{'='*60}")
         print(f"GOLD SCORING COMPLETE")
         print(f"{'='*60}")
+        print(f"  Dataset:       {dataset}")
         print(f"  Backend:       {backend_name}")
         print(f"  Clips scored:  {scores_df.count():,}")
         if stats["mean"] is not None:
@@ -1609,6 +1630,7 @@ if __name__ == "__main__":
                         help="Max clips to score (0 = all)")
     parser.add_argument("--bevfusion-config", default=None)
     parser.add_argument("--bevfusion-checkpoint", default=None)
+    add_dataset_options(parser)
     args = parser.parse_args()
 
     backend_kwargs = {}
@@ -1619,6 +1641,7 @@ if __name__ == "__main__":
         }
 
     scores_df, gold_results = run_gold_scoring(
+        config=dataset_config(args.dataset, args.root),
         backend_name=args.backend,
         gpu_id=args.gpu,
         top_pct=args.top_pct,

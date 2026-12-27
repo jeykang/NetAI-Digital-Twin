@@ -318,7 +318,7 @@ Canonical Bronze 행 수 (복구 후 + canonical 재구성, 2026-04-29):
 | Canonical 테이블 | 행 수 | 비고 |
 |----------------|------|------|
 | Session | 3,116 | clip_index의 chunk별 1개 (전체 데이터셋) |
-| Clip | 310,895 | 클립당 1개 |
+| Clip | 310,895 | 클립당 1개. 2026-12-27 이후 빌드에는 Gold가 주변 밝기를 판단하는 데 쓰는 `country`, `hour_of_day` 열이 추가됨 |
 | Calibration | 458,873 | (clip_id, sensor_name)당 1개 |
 | Camera | 109,171,395 | 7개 카메라 프레임 메타데이터 |
 | Lidar | 6,164,244 | 340개 청크의 spin 메타데이터 |

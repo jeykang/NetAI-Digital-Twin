@@ -53,16 +53,20 @@ def withdrawn(adapter):
 
 # ── what is read ─────────────────────────────────────────────────────────────────────────
 
+def from_vehicle(pose, x, y):
+    """A place in the world as seen from an ego pose: metres ahead of it, and to its left."""
+    c, s, dx, dy = math.cos(pose.yaw), math.sin(pose.yaw), x - pose.x, y - pose.y
+    return c * dx + s * dy, c * dy - s * dx
+
+
 def seen_from_vehicle(sc):
     """The boxes of a scenario.Scenario as columns: when (t), of whom (track), of which class (cls), and where, in
     metres ahead of the place of the ego pose (x) and to the left of it (y)."""
     columns = {"t": [], "track": [], "x": [], "y": [], "cls": []}
     for track, boxes in sc.agents.items():
         for b in boxes:
-            e = sc.ego_at(b.t_us)
-            c, s, dx, dy = math.cos(e.yaw), math.sin(e.yaw), b.x - e.x, b.y - e.y
-            for name, value in (("t", b.t_us), ("track", track), ("x", c * dx + s * dy), ("y", c * dy - s * dx),
-                                ("cls", b.label)):
+            x, y = from_vehicle(sc.ego_at(b.t_us), b.x, b.y)
+            for name, value in (("t", b.t_us), ("track", track), ("x", x), ("y", y), ("cls", b.label)):
                 columns[name].append(value)
     return columns
 

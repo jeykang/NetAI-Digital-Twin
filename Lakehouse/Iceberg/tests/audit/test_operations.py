@@ -167,7 +167,7 @@ def test_pipeline_provides_required_inputs_at_consumer_entry(
     spark, config = iceberg
     for path, fields in {
         "clip_index.parquet": {"chunk": [1]},
-        "metadata/data_collection.parquet": {"country": ["KR"], "month": [1]},
+        "metadata/data_collection.parquet": {"country": ["KR"], "month": [1], "hour_of_day": [9]},
         "metadata/feature_presence.parquet": {"radar_front": [True]},
         "metadata/sensor_presence.parquet": {"radar_front": [True]},
         "labels/egomotion/chunk_0/clip-A.parquet": {"timestamp": [10]},

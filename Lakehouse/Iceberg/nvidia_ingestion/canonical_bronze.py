@@ -16,6 +16,10 @@ Canonical tables (written to iceberg.nvidia_bronze.<TableName>):
     HDMap,
     Session_EgoMotion, Category, DynamicObject, Occupancy, Motion, EgoMotion
 
+Clip has two columns that the schema lacks, country and hour_of_day: Gold needs them to tell
+how dark a clip is. Any other dataset gets the same tables from its adapter
+(common_tables.py, load_common_tables.py).
+
 Strategy notes:
 - clip_id is missing on sensor parquets — extracted from filename via
   regexp_extract(input_file_name(), UUID_RE, 1).
@@ -217,6 +221,9 @@ class CanonicalBronzeBuilder:
                 ).otherwise(F.lit(None).cast(StringType())).alias("date"),
                 F.col("dc.country").alias("city"),
                 F.lit(None).cast(StringType()).alias("site"),
+                # With the month above, all that Gold needs to tell how dark it was
+                F.col("dc.country").alias("country"),
+                F.col("dc.hour_of_day").cast(IntegerType()).alias("hour_of_day"),
             )
         )
         if self.limit_clips:

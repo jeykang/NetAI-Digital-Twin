@@ -259,6 +259,31 @@ edges, and the drive a clip was cut from (`clip_info`). What it lacks stays `Non
 are missing or cannot be read belong into `Scenario.actors_missing`, because an empty list of
 actors means an empty road. `synthetic.py` is a small adapter that fills in all of them.
 
+### Gold of another dataset
+
+Gold is a top share of one dataset. So each dataset has tables of its own, `<dataset>_bronze`, `<dataset>_silver` and
+`<dataset>_gold`, with the columns of NVIDIA's. All of them are made from what the adapter hands out. `--root` names the
+dataset's folder. The signals of Gold, and the tables on their way to Bronze, are kept in there as well.
+
+```bash
+# on the host, from Lakehouse/Iceberg
+python3 planning/conflict_runner.py --dataset synthetic --root user_data/synthetic                      # needed
+python3 -m nvidia_ingestion.sky_brightness_runner --dataset synthetic --root user_data/synthetic        # with a front camera
+python3 -m nvidia_ingestion.common_tables --dataset synthetic --root user_data/synthetic                # needed
+# in the Spark container, where the same folder has another name
+docker compose exec -w /opt/spark spark-iceberg python -m nvidia_ingestion.pipeline --all \
+    --dataset synthetic --root /user_data/synthetic
+```
+
+[planning/README.md](../planning/README.md) has the other signals. What to know about the result:
+
+- **How dark a clip is** gets measured in its pictures, if the adapter names a `front_camera`. Otherwise the height of the
+  sun has to say it, and `clip_info` the country and the time on a clock there (`country`, `recorded_at`). The scorer names
+  countries that `nvidia_ingestion/daylight.py` has no reference point for: add one, or the sun stands there as at 45° N.
+- **Silver leaves out** clips without ego motion, or with a gap of more than a second in it. Which sensors a clip should
+  have, only its publisher knows. A clip without pictures, in a dataset that has some, gets no more than a warning.
+- **Lidar and radar sweeps are in no table.** An adapter hands out points, but does not say when the sweeps were.
+
 ## Closed loop
 
 In open loop a policy plans at a few moments of a recorded drive and never has to live with what it

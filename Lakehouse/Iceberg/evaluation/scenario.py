@@ -93,7 +93,10 @@ class ClipInfo:
                                         # each other, so statistics have to count drives
     split: Optional[str] = None         # the publisher's part, such as "train" or "val"
     place: Optional[str] = None
-    recorded_at: Optional[str] = None   # ISO 8601
+    # ISO 8601, in the local time of the place: "2027-03-14" or "2027-03-14T18:20:00"
+    recorded_at: Optional[str] = None
+    # Its English name. With the time it says how high the sun stood (nvidia_ingestion/daylight.py)
+    country: Optional[str] = None
 
 
 class Times(Sequence):

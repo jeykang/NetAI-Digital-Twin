@@ -3,11 +3,15 @@ Configuration for Nvidia PhysicalAI Autonomous Vehicles dataset ingestion.
 
 Extends the lakehouse config pattern with dataset-specific paths and settings
 for ingesting from NFS-mounted HuggingFace Hub zip archives.
+
+Silver and Gold are built for any dataset by the same programs. `dataset_config` has the
+settings of each: every dataset gets layers of its own.
 """
 
 from __future__ import annotations  # lazy annotations -> config importable without pyspark (CI)
 
 import os
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
 
@@ -41,9 +45,17 @@ SNAP_FULL = (
 )
 
 
+# The two names that evaluation/adapters.py has for NVIDIA's dataset
+NVIDIA = ("nvidia", "nvidia_physicalai_av")
+
+
 @dataclass
 class NvidiaConfig:
     """Nvidia PhysicalAI dataset-specific configuration."""
+
+    # Whose data this is. Tables, checks and folders that only NVIDIA's dataset has are
+    # asked for only if it is one of NVIDIA. dataset_config() sets another one.
+    dataset: str = NVIDIA[0]
 
     source_path: str = field(
         default_factory=lambda: _env("NVIDIA_SOURCE_PATH", SNAP_DEFAULT)
@@ -97,6 +109,11 @@ class NvidiaConfig:
     write_distribution_mode: str = "hash"
     overwrite_existing: bool = True
 
+    @property
+    def options(self) -> str:
+        """What a message has to add to a command, so that it is about this dataset."""
+        return "" if self.dataset in NVIDIA else f" --dataset {self.dataset} --root ..."
+
 
 @dataclass
 class NvidiaPipelineConfig:
@@ -121,6 +138,33 @@ class NvidiaPipelineConfig:
         if name.lower() == "off":
             return ""
         return name or self.spark_catalog_name
+
+
+def dataset_config(dataset: str = NVIDIA[0], root: Optional[str] = None) -> NvidiaPipelineConfig:
+    """The settings of a dataset. `root` is its folder, in which its signal files lie as well.
+
+    Each dataset has its own layers, <dataset>_bronze, <dataset>_silver and <dataset>_gold.
+    NVIDIA_NS_* and NVIDIA_SOURCE_PATH hold for NVIDIA's alone: a deployment sets them for
+    every program it starts, and they would put another dataset into NVIDIA's tables."""
+    config = NvidiaPipelineConfig()
+    if dataset in NVIDIA:
+        config.nvidia.source_path = root or config.nvidia.source_path
+        return config
+    if not re.fullmatch(r"[a-z][a-z0-9_]*", dataset):
+        raise SystemExit(f"{dataset!r} cannot be a part of a table's name: use lower-case letters, digits and _")
+    if not root:
+        raise SystemExit(f"--root has to name the folder with the files of {dataset}")
+    layers = {f"namespace_{layer}": f"{dataset}_{layer}" for layer in ("bronze", "silver", "gold")}
+    config.nvidia = NvidiaConfig(dataset=dataset, source_path=os.path.abspath(root), **layers)
+    return config
+
+
+def add_dataset_options(parser) -> None:
+    """--dataset and --root, for dataset_config()."""
+    parser.add_argument("--dataset", default=NVIDIA[0],
+                        help="the dataset, under the name of its adapter (default: %(default)s)")
+    parser.add_argument("--root", help="its folder, as this program sees it. Its signal files are read from "
+                                       "there (default: NVIDIA_SOURCE_PATH, for NVIDIA's dataset only)")
 
 
 def build_spark_session(config: NvidiaPipelineConfig, app_name: str = "nvidia-ingestion"):
@@ -192,7 +236,7 @@ def build_spark_session(config: NvidiaPipelineConfig, app_name: str = "nvidia-in
 
 
 def create_namespaces(spark, config: NvidiaPipelineConfig):
-    """Create bronze/silver/gold namespaces for the Nvidia dataset."""
+    """Create the bronze, silver and gold namespaces of the dataset."""
     catalog = config.spark_catalog_name
     for ns in [
         config.nvidia.namespace_bronze,

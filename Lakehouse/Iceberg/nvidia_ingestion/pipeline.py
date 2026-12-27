@@ -25,6 +25,10 @@ Usage:
 
     # Full pipeline with BEVFusion (GPU)
     python -m nvidia_ingestion.pipeline --all --backend bevfusion --gpu 0
+
+    # Another dataset, into <dataset>_bronze, _silver and _gold. Its Bronze comes from the files
+    # that `python -m nvidia_ingestion.common_tables` has written on the host
+    python -m nvidia_ingestion.pipeline --all --dataset my_dataset --root /data/my_dataset
 """
 
 import argparse
@@ -33,7 +37,31 @@ import time
 from dataclasses import replace
 from typing import Any, Dict
 
-from .config import DEFAULT_FUSE_ROOT, NvidiaPipelineConfig
+from .config import DEFAULT_FUSE_ROOT, NVIDIA, NvidiaPipelineConfig, add_dataset_options, dataset_config
+
+
+def _nvidia_bronze(config: NvidiaPipelineConfig, bronze_mode: str, fuse_root: str) -> Dict[str, int]:
+    """Register NVIDIA's files and build the common tables from them."""
+    from .register_bronze import run_fuse_registration, run_nfs_registration
+    from .benchmark import BenchmarkTracker
+
+    from .canonical_bronze import run_canonical_build
+    from .aux_registration import run_aux_registration
+
+    tracker = BenchmarkTracker("bronze-registration")
+    # Raw egomotion/lidar and canonical EgoMotion/Lidar must remain distinct
+    # even on a catalog that resolves identifiers case-insensitively.
+    raw_ns = config.nvidia.namespace_bronze + "_raw"
+    raw_config = replace(config, nvidia=replace(config.nvidia, namespace_bronze=raw_ns))
+    if bronze_mode == "nfs":
+        raw = run_nfs_registration(config=raw_config, tracker=tracker)
+    else:
+        raw = run_fuse_registration(config=raw_config, tracker=tracker, fuse_root=fuse_root)
+    canonical = run_canonical_build(config=config, tracker=tracker, raw_namespace=raw_ns)
+    auxiliary = run_aux_registration(config=config, tracker=tracker,
+                                     fuse_root=fuse_root if bronze_mode == "fuse" else None)
+    tracker.print_summary()
+    return {**{f"{raw_ns}.{k}": v for k, v in raw.items()}, **canonical, **auxiliary}
 
 
 def run_pipeline(
@@ -75,28 +103,12 @@ def run_pipeline(
         print(f"{'='*70}\n")
         t0 = time.time()
 
-        from .register_bronze import run_fuse_registration, run_nfs_registration
-        from .benchmark import BenchmarkTracker
-
-        from .canonical_bronze import run_canonical_build
-        from .aux_registration import run_aux_registration
-
-        tracker = BenchmarkTracker("bronze-registration")
-        # Raw egomotion/lidar and canonical EgoMotion/Lidar must remain distinct
-        # even on a catalog that resolves identifiers case-insensitively.
-        raw_ns = config.nvidia.namespace_bronze + "_raw"
-        raw_config = replace(config, nvidia=replace(config.nvidia, namespace_bronze=raw_ns))
-        if bronze_mode == "nfs":
-            bronze_results = run_nfs_registration(config=raw_config, tracker=tracker)
+        if config.nvidia.dataset in NVIDIA:
+            bronze_results = _nvidia_bronze(config, bronze_mode, fuse_root)
         else:
-            bronze_results = run_fuse_registration(
-                config=raw_config, tracker=tracker, fuse_root=fuse_root)
-        canonical = run_canonical_build(config=config, tracker=tracker, raw_namespace=raw_ns)
-        auxiliary = run_aux_registration(config=config, tracker=tracker,
-                                         fuse_root=fuse_root if bronze_mode == "fuse" else None)
-        bronze_results = {**{f"{raw_ns}.{k}": v for k, v in bronze_results.items()},
-                          **canonical, **auxiliary}
-        tracker.print_summary()
+            from .load_common_tables import run_load
+
+            bronze_results = run_load(config)
 
         elapsed = time.time() - t0
         report["stages"]["bronze"] = {
@@ -169,7 +181,7 @@ def run_pipeline(
     print(f"  TOTAL: {total_elapsed:.1f}s ({total_elapsed/60:.1f} min)")
 
     # Save report
-    report_path = "/tmp/nvidia_pipeline_report.json"
+    report_path = f"/tmp/{config.nvidia.dataset}_pipeline_report.json"
     with open(report_path, "w") as f:
         json.dump(report, f, indent=2, default=str)
     print(f"\nReport saved → {report_path}")
@@ -179,7 +191,7 @@ def run_pipeline(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Nvidia PhysicalAI medallion pipeline: Bronze → Silver → Gold"
+        description="Medallion pipeline: Bronze → Silver → Gold, for NVIDIA PhysicalAI or another dataset"
     )
     # Stage selection
     parser.add_argument("--all", action="store_true", help="Run all stages")
@@ -206,6 +218,7 @@ def main():
     parser.add_argument("--bevfusion-config", default=None)
     parser.add_argument("--bevfusion-checkpoint", default=None)
 
+    add_dataset_options(parser)
     args = parser.parse_args()
 
     # Determine stages
@@ -220,7 +233,7 @@ def main():
     if not any(stages.values()):
         parser.error("Specify at least one stage: --all, --bronze, --silver, --gold")
 
-    config = NvidiaPipelineConfig()
+    config = dataset_config(args.dataset, args.root)
 
     backend_kwargs = {}
     if args.backend == "bevfusion":

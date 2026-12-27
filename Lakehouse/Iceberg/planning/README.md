@@ -28,10 +28,11 @@ python3 planning/write_camera_gated.py          # .camera_perception/camera_gate
 One more belongs to them, `python -m nvidia_ingestion.sky_brightness_runner`: it writes `.sky/`, how dark it is in
 the pictures. Without it, Gold takes the darkness from the clip's date, hour and country.
 
-For another dataset, name it. The folder is the one its signal files go to, and Gold reads them from there:
+For another dataset, name it. The folder is the one its signal files go to, and Gold reads them from there
+(`evaluation/README.md`, "Gold of another dataset", has the steps that follow):
 
 ```bash
-python3 planning/conflict_runner.py --dataset synthetic --root /tmp/synthetic
+python3 planning/conflict_runner.py --dataset synthetic --root user_data/synthetic
 ```
 
 An adapter that serves the evaluation serves these programs too; two of them also need the name of its front camera

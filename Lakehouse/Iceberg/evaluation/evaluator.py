@@ -2,10 +2,11 @@
 """Runs a policy over scenarios and produces MF-PDMS rows.
 
 Responsibilities, deliberately narrow:
-  - pick decision times within a clip
+  - pick decision times within a clip, or take those of a suite
   - build Observations that contain NO future data
   - convert the policy's ego-frame trajectory into world poses
   - score with metrics.mf_pdms and aggregate per clip
+  - say of every case that got no score why it did not (REASONS)
 
 The no-future guarantee lives here (`_observation` truncates by timestamp), which
 is why policies receive an Observation rather than a Scenario.
@@ -15,10 +16,10 @@ from __future__ import annotations
 import math
 import os
 import time
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from metrics import Pose, mf_pdms, vehicle_headings
-from scenario import Observation, Scenario
+from scenario import Observation, Scenario, route_ahead
 
 DECISION_FRACS = (0.3, 0.5, 0.7)   # same convention as the difficulty runners
 # Horizon is configurable because policies disagree: Alpamayo emits 6.4 s at 10 Hz
@@ -46,9 +47,48 @@ EVALUATOR_VERSION = 2
 # many failures before a single clip has been scored means the policy itself is
 # broken, and the run stops with the error instead of grinding through every clip.
 ABORT_AFTER_FAILURES = 25
+SCORES = ("nc", "ttc", "ep", "hc", "ec", "mf_pdms")
+
+# Why a case has no score. Every case that was asked for ends as a score or as one of these:
+# without that, a mean over what is left says nothing about what is missing. The first part is
+# about whole clips.
+REASONS = {
+    "withdrawn": "the clip is no longer part of the dataset",
+    "load_failed": "reading the clip raised an error",
+    "no_data": "the clip has no ego motion",
+    "no_actor_labels": "the labels of the other road users are missing or cannot be read",
+    "no_actors": "the labels show no other road user",
+    "too_short": "ego motion, labels and images do not overlap long enough for a decision",
+    "clip_failed": "something outside the policy and the metrics raised an error",
+    "no_history": "no ego motion before the decision",
+    "not_covered": "ego motion or labels do not reach from the decision to the horizon",
+    "plan_failed": "the policy raised an error",
+    "no_plan": "the policy returned no plan",
+    "short_plan": "the policy returned fewer waypoints than asked for",
+    "score_failed": "the metrics cannot score the plan",
+}
+# The ones that say that the policy or the evaluation is broken, and the ones that are the
+# policy's own doing: leaving these out of a comparison would reward a policy for failing where
+# it is hard.
+ERRORS = frozenset({"clip_failed", "plan_failed", "score_failed"})
+POLICY_FAULTS = frozenset({"plan_failed", "no_plan", "short_plan", "score_failed"})
+# How far a recording may end before the horizon: the same time metrics.agent_at bridges.
+COVERAGE_SLACK_US = 200_000
 
 
-def _observation(sc: Scenario, t0_us: int) -> Optional[Observation]:
+def _images(sc: Scenario, t0_us: int) -> tuple:
+    """(reader bounded to the decision time or None, why there is none)."""
+    if sc.sensor_factory is None:
+        return None, "the dataset has no images"
+    try:
+        reader = sc.sensor_factory(sc.clip_id, t0_us)
+    except Exception as exc:
+        return None, _describe(exc)
+    return reader, None if reader is not None else "there are no images for this clip"
+
+
+def _observation(sc: Scenario, t0_us: int, horizon_s: Optional[float] = None,
+                 dt_s: Optional[float] = None, seed: Optional[int] = None) -> Optional[Observation]:
     h0 = t0_us - int(HISTORY_S * 1e6)
     ego_hist = [e for e in sc.ego if h0 <= e.t_us <= t0_us]
     if len(ego_hist) < 2:
@@ -58,17 +98,15 @@ def _observation(sc: Scenario, t0_us: int) -> Optional[Observation]:
         past = [b for b in tr if b.t_us <= t0_us]
         if past:
             agent_hist[k] = past
-    sensors = None
-    if sc.sensor_factory is not None:
-        try:
-            sensors = sc.sensor_factory(sc.clip_id, t0_us)   # bounded to the decision time
-        except Exception:
-            sensors = None
     return Observation(clip_id=sc.clip_id, dataset=sc.dataset, t0_us=t0_us,
                        ego_history=ego_hist, agent_history=agent_hist,
                        ego_length=sc.ego_length, ego_width=sc.ego_width,
                        ego_center=sc.ego_center,
-                       horizon_s=HORIZON_S, dt_s=DT_S, sensors=sensors)
+                       horizon_s=HORIZON_S if horizon_s is None else horizon_s,
+                       dt_s=DT_S if dt_s is None else dt_s, seed=seed,
+                       sensors=_images(sc, t0_us)[0], cameras=sc.cameras,
+                       route=(route_ahead(sc.route, ego_hist[-1].x, ego_hist[-1].y)
+                              if sc.route else None))
 
 
 def _to_world(obs: Observation, traj) -> List[Pose]:
@@ -103,7 +141,8 @@ def history_poses(obs: Observation) -> List[Pose]:
     return [Pose(e.t_us, e.x, e.y, e.yaw) for e in obs.ego_history]
 
 
-def decision_times(sc: Scenario, require_sensors: bool = False) -> List[int]:
+def decision_times(sc: Scenario, require_sensors: bool = False,
+                   horizon_s: Optional[float] = None) -> List[int]:
     """Decision points inside the window where the data actually supports scoring.
 
     The window is the INTERSECTION of ego, agent and (optionally) sensor coverage —
@@ -111,6 +150,9 @@ def decision_times(sc: Scenario, require_sensors: bool = False) -> List[int]:
     and video stop at ~20 s, so using the ego span put 89% of decision points in a
     region with no annotated agents, where every collision metric is trivially
     perfect. Intersecting is what makes a score mean something.
+
+    They move with the horizon and with `require_sensors`. Policies that differ in either
+    share no decision unless both are given the times of a suite (suites.py).
     """
     t_lo, t_hi = sc.span_us()
     a = sc.agent_span_us()
@@ -122,7 +164,7 @@ def decision_times(sc: Scenario, require_sensors: bool = False) -> List[int]:
         if sp is None:
             return []
         t_lo, t_hi = max(t_lo, sp[0]), min(t_hi, sp[1])
-    need = int((HORIZON_S + 0.5) * 1e6)
+    need = int(((HORIZON_S if horizon_s is None else horizon_s) + 0.5) * 1e6)
     usable = t_hi - need
     lo = t_lo + int(HISTORY_S * 1e6)
     if usable <= lo:
@@ -130,72 +172,136 @@ def decision_times(sc: Scenario, require_sensors: bool = False) -> List[int]:
     return [lo + int(f * (usable - lo)) for f in DECISION_FRACS]
 
 
-def _failure(clip_id: str, t0_us: Optional[int], stage: str, exc: BaseException) -> dict:
-    """Describe (and print) one decision or clip that could not be scored."""
-    record = {"clip_id": clip_id, "t0_us": None if t0_us is None else int(t0_us),
-              "stage": stage, "error": f"{type(exc).__name__}: {exc}"[:300]}
+def no_decision(sc: Scenario) -> Tuple[str, Optional[str]]:
+    """(reason, detail) for a clip without decision times."""
+    if sc.actors_missing:
+        return "no_actor_labels", sc.actors_missing
+    return "no_actors" if sc.agent_span_us() is None else "too_short", None
+
+
+def episode_id(clip_id: str, t0_us: int, sensors: bool) -> str:
+    """Id of a decision, the same as in nvidia_gold.episode. The last letter says whether the
+    decision times were restricted to where there are images."""
+    return f"{clip_id}:decision:{int(t0_us)}:{'s' if sensors else 'a'}"
+
+
+def _describe(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"[:300]
+
+
+def dropped_case(clip_id: str, t0_us: Optional[int], reason: str, detail: Optional[str] = None) -> dict:
+    """One case without a score, or a whole clip when there is no `t0_us`. Printed as well."""
     where = "" if t0_us is None else f" t0={int(t0_us)}"
-    print(f"  [WARN] {stage} {clip_id[:8]}{where}: {record['error'][:150]}", flush=True)
-    return record
+    name = clip_id[:8] if len(clip_id) == 36 else clip_id           # of a UUID, the start will do
+    print(f"  [WARN] {name}{where}: {REASONS[reason]}" + (f": {detail[:150]}" if detail else ""), flush=True)
+    return {"clip_id": clip_id, "t0_us": None if t0_us is None else int(t0_us),
+            "reason": reason, "detail": detail}
 
 
-def evaluate_scenario(policy, sc: Scenario, failures: Optional[list] = None) -> Optional[dict]:
+def load_clip(adapter, clip_id: str) -> Tuple[Optional[Scenario], Optional[str], Optional[str]]:
+    """(scenario, None, None), or (None, reason, detail) for a clip that nothing can be said about."""
+    try:
+        sc = adapter.load(clip_id)
+    except Exception as exc:
+        return None, "load_failed", _describe(exc)
+    if sc is None:
+        withdrawn = getattr(adapter, "blocked", frozenset)()
+        return None, "withdrawn" if clip_id in withdrawn else "no_data", None
+    if sc.actors_missing:
+        return None, "no_actor_labels", sc.actors_missing
+    return sc, None, None
+
+
+def score_decision(policy, sc: Scenario, t0_us: int, *, horizon_s: Optional[float] = None,
+                   dt_s: Optional[float] = None, seed: Optional[int] = None) -> dict:
+    """Let the policy plan at one moment and score the plan.
+
+    Returns a row whatever happens: `status` is "scored" or "dropped", and a dropped one has its
+    `reason` (REASONS). The plan stays in the row as it was returned, so that it can be scored
+    again (score_plan) when the metrics have changed, without the policy.
+    """
+    row = {"clip_id": sc.clip_id, "t0_us": int(t0_us), "status": "dropped", "reason": None,
+           "detail": None, "seed": seed, "plan": None, "plan_s": None,
+           "collision_t_us": None, "collision_track": None, **dict.fromkeys(SCORES)}
+
+    def dropped(reason, detail=None):
+        row.update(reason=reason, detail=detail)
+        return row
+
+    obs = _observation(sc, t0_us, horizon_s, dt_s, seed)
+    if obs is None:
+        return dropped("no_history")
+    end_us = t0_us + int(obs.n_steps * obs.dt_s * 1e6)
+    for what, span in (("ego motion", sc.span_us()), ("actor labels", sc.agent_span_us())):
+        if span is None or t0_us < span[0] - COVERAGE_SLACK_US or end_us > span[1] + COVERAGE_SLACK_US:
+            return dropped("not_covered", f"{what} {span} do not cover [{int(t0_us)}, {end_us}]")
+    started = time.time()
+    try:
+        plan = (policy.plan(obs, sc) if getattr(policy, "needs_scenario", False) else policy.plan(obs))
+    except Exception as exc:
+        row["plan_s"] = time.time() - started
+        return dropped("plan_failed", _describe(exc))
+    row["plan_s"] = time.time() - started
+    if plan is None:
+        blind = getattr(policy, "needs_sensors", False) and obs.sensors is None
+        return dropped("no_plan", _images(sc, t0_us)[1] if blind else None)
+    plan = list(plan)[:obs.n_steps]
+    if len(plan) < obs.n_steps:
+        return dropped("short_plan", f"{len(plan)} of {obs.n_steps} waypoints")
+    try:
+        row["plan"] = [[float(x), float(y)] for x, y in plan]
+        scores = _score(obs, sc, row["plan"])
+    except Exception as exc:
+        return dropped("score_failed", _describe(exc))
+    row.update({k: float(scores[k]) for k in SCORES}, status="scored",
+               collision_t_us=scores.get("collision_t_us"), collision_track=scores.get("collision_track"))
+    return row
+
+
+def _score(obs: Observation, sc: Scenario, plan) -> dict:
+    return mf_pdms(_to_world(obs, plan), human_future(sc, obs.t0_us, obs.n_steps, obs.dt_s),
+                   history_poses(obs), sc.agents, sc.ego_length, sc.ego_width, sc.ego_center)
+
+
+def score_plan(sc: Scenario, t0_us: int, plan, horizon_s: float, dt_s: float) -> dict:
+    """Score a stored plan (`plan` of score_decision) with the metrics as they are now."""
+    return _score(_observation(sc, t0_us, horizon_s, dt_s), sc, plan)
+
+
+def evaluate_scenario(policy, sc: Scenario, dropped: Optional[list] = None) -> Optional[dict]:
     """Mean MF-PDMS over this clip's decision times.
 
     The per-decision scores ride along under `_decisions` (one dict per scored decision point,
     keyed by the same episode_id as nvidia_gold.episode's decision windows); run_eval.py strips
     them from the per-clip row and writes them only with --per-decision.
 
-    A decision on which the policy raises, or returns something the metrics cannot score, is
-    skipped like one for which it returns None, and described in `failures` when a list is given.
+    A decision without a score is skipped. With a list as `dropped`, each one is described in it.
     """
     t_start = time.time()
-    rows, plan_s, decisions = [], [], []
-    keys = ("nc", "ttc", "ep", "hc", "ec", "mf_pdms")
     req = bool(getattr(policy, "needs_sensors", False))
-    for k_dec, t0 in enumerate(decision_times(sc, require_sensors=req)):
-        obs = _observation(sc, t0)
-        if obs is None:
-            continue
-        human = human_future(sc, t0, obs.n_steps, obs.dt_s)
-        if len(human) < obs.n_steps:
-            continue
-        _tp = time.time()
-        try:
-            traj = (policy.plan(obs, sc) if getattr(policy, "needs_scenario", False)
-                    else policy.plan(obs))
-        except Exception as exc:
-            plan_s.append(time.time() - _tp)
-            record = _failure(sc.clip_id, t0, "plan", exc)
-            if failures is not None:
-                failures.append(record)
-            continue
-        plan_s.append(time.time() - _tp)
-        if traj is None or len(traj) < obs.n_steps:
-            continue
-        try:
-            poses = _to_world(obs, list(traj)[:obs.n_steps])
-            scores = mf_pdms(poses, human, history_poses(obs), sc.agents,
-                             sc.ego_length, sc.ego_width, sc.ego_center)
-        except Exception as exc:
-            record = _failure(sc.clip_id, t0, "score", exc)
-            if failures is not None:
-                failures.append(record)
-            continue
-        rows.append(scores)
-        decisions.append({"episode_id": f"{sc.clip_id}:decision:{int(t0)}:{'s' if req else 'a'}",
-                          "t0_us": int(t0), "decision_frac": DECISION_FRACS[k_dec],
-                          **{k: float(rows[-1][k]) for k in keys}})
-    if not rows:
+    skipped = dropped if dropped is not None else []
+    times = decision_times(sc, require_sensors=req)
+    if not times:
+        skipped.append(dropped_case(sc.clip_id, None, *no_decision(sc)))
+    plan_s, decisions = 0.0, []
+    for t0, frac in zip(times, DECISION_FRACS):
+        row = score_decision(policy, sc, t0)
+        plan_s += row["plan_s"] or 0.0
+        if row["status"] == "scored":
+            decisions.append({"episode_id": episode_id(sc.clip_id, t0, req), "t0_us": row["t0_us"],
+                              "decision_frac": frac, **{k: row[k] for k in SCORES}, "plan": row["plan"]})
+        else:
+            skipped.append(dropped_case(sc.clip_id, t0, row["reason"], row["detail"]))
+    if not decisions:
         return None
-    out = {k: sum(r[k] for r in rows) / len(rows) for k in keys}
+    out = {k: sum(d[k] for d in decisions) / len(decisions) for k in SCORES}
     total = time.time() - t_start
     out.update(wall_s=round(total, 4),
-               plan_s=round(sum(plan_s), 4),
+               plan_s=round(plan_s, 4),
                # everything that is not the policy: sensor decode, label reads, metrics
-               overhead_s=round(max(0.0, total - sum(plan_s)), 4),
+               overhead_s=round(max(0.0, total - plan_s), 4),
                clip_id=sc.clip_id, dataset=sc.dataset, policy=policy.name,
-               n_decisions=len(rows), decision_ids=[d["episode_id"] for d in decisions],
+               n_decisions=len(decisions), decision_ids=[d["episode_id"] for d in decisions],
                n_tracks=len(sc.agents),
                is_oracle=bool(getattr(policy, "is_oracle", False)),
                horizon_s=HORIZON_S, dt_s=DT_S, evaluator_version=EVALUATOR_VERSION,
@@ -204,25 +310,21 @@ def evaluate_scenario(policy, sc: Scenario, failures: Optional[list] = None) -> 
 
 
 def _score_one(cid: str):
-    """(row or None, failures) for one clip. A problem confined to the clip never raises."""
+    """(row or None, dropped cases) for one clip. A problem confined to the clip never raises."""
     _t = time.time()
-    try:
-        sc = _W["adapter"].load(cid)
-    except Exception as e:
-        print(f"  [WARN] load {cid[:8]}: {str(e)[:70]}", flush=True)
-        return None, []
-    load_s = time.time() - _t
+    sc, reason, detail = load_clip(_W["adapter"], cid)
     if sc is None:
-        return None, []
-    failures: List[dict] = []
+        return None, [dropped_case(cid, None, reason, detail)]
+    load_s = time.time() - _t
+    dropped: List[dict] = []
     try:
-        row = evaluate_scenario(_W["policy"], sc, failures)
+        row = evaluate_scenario(_W["policy"], sc, dropped)
     except Exception as exc:
-        failures.append(_failure(cid, None, "clip", exc))
+        dropped.append(dropped_case(cid, None, "clip_failed", _describe(exc)))
         row = None
     if row is not None:
         row["scenario_load_s"] = round(load_s, 4)
-    return row, failures
+    return row, dropped
 
 
 _W: dict = {}
@@ -233,29 +335,31 @@ def _init_worker(adapter, policy):
 
 
 def evaluate(policy, adapter, clip_ids: Sequence[str], progress_every: int = 200,
-             workers: int = 1, on_row=None, failures: Optional[list] = None) -> List[dict]:
+             workers: int = 1, on_row=None, dropped: Optional[list] = None) -> List[dict]:
     """Score every clip. Loading is NFS-I/O-bound (~0.9 s/clip) while scoring is
     ~0.016 s/clip, so `workers` is almost pure speedup up to the mount's limit.
 
     `on_row(row)` is called in this process as soon as a clip has been scored, so the
-    caller can save results while a long run is still going. Decisions that raised are
-    skipped; each one is described in `failures` when a list is passed in. The run
-    stops only when ABORT_AFTER_FAILURES of them arrive before any clip was scored.
+    caller can save results while a long run is still going. With a list as `dropped`, every
+    clip and every decision without a score is described in it, with the reason. The run
+    stops only when ABORT_AFTER_FAILURES decisions raise before any clip was scored.
     """
     rows: List[dict] = []
-    failed = failures if failures is not None else []
+    missing = dropped if dropped is not None else []
+    raised: List[dict] = []
 
     def take(result):
-        row, errors = result
-        failed.extend(errors)
+        row, without_score = result
+        missing.extend(without_score)
+        raised.extend(d for d in without_score if d["reason"] in ERRORS)
         if row:
             rows.append(row)
             if on_row is not None:
                 on_row(row)
-        elif not rows and len(failed) >= ABORT_AFTER_FAILURES:
+        elif not rows and len(raised) >= ABORT_AFTER_FAILURES:
             raise RuntimeError(
-                f"{len(failed)} decisions failed before any clip was scored; "
-                f"the last one: {failed[-1]['stage']}: {failed[-1]['error']}")
+                f"{len(raised)} decisions failed before any clip was scored; "
+                f"the last one: {raised[-1]['reason']}: {raised[-1]['detail']}")
 
     if workers and workers > 1:
         import multiprocessing as mp

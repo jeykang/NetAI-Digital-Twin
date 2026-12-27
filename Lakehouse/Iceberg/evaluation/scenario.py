@@ -2,9 +2,9 @@
 """Dataset-agnostic scenario types and the adapter contract.
 
 This is the seam that makes the evaluation pipeline multi-dataset. Everything
-downstream (metrics, harness, policies) sees only these types; nothing downstream
+downstream (metrics, evaluators, policies) sees only these types; nothing downstream
 imports a dataset module. Supporting a new dataset means writing one adapter that
-produces `Scenario` objects — no changes to metrics or the harness.
+produces `Scenario` objects — no changes to metrics or the evaluators.
 
 Frame convention (the one thing an adapter must get right):
   All positions are in a single per-clip **world/odometry frame**, metres, with
@@ -17,6 +17,7 @@ Time is integer microseconds on a single per-clip clock.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Protocol, Sequence, Tuple
 
@@ -64,6 +65,35 @@ VRU_CLASSES = {"person", "pedestrian", "rider", "cyclist", "bicycle",
                "motorcycle", "stroller", "animal"}
 
 
+@dataclass(frozen=True)
+class Camera:
+    """One camera of a clip: its image, its lens and where it sits on the vehicle."""
+    name: str
+    width: int
+    height: int
+    fx: float                   # focal lengths and principal point in pixels
+    fy: float
+    cx: float
+    cy: float
+    # Position in the frame of the ego pose (x forward, y left, z up), and the rotation from the
+    # camera's axes (x right, y down, z into the image) to that frame, as a unit quaternion
+    # x, y, z, w.
+    position: Tuple[float, float, float]
+    rotation: Tuple[float, float, float, float]
+    model: str = "pinhole"
+    distortion: Tuple[float, ...] = ()      # coefficients of `model`, in that model's own order
+
+
+@dataclass(frozen=True)
+class ClipInfo:
+    """What a dataset says about a clip without opening it. None: it does not say."""
+    drive_id: Optional[str] = None      # the drive it was cut from. Clips of one drive resemble
+                                        # each other, so statistics have to count drives
+    split: Optional[str] = None         # the publisher's part, such as "train" or "val"
+    place: Optional[str] = None
+    recorded_at: Optional[str] = None   # ISO 8601
+
+
 @dataclass
 class Scenario:
     """One clip: ego trajectory, agent tracks, and the ego footprint."""
@@ -85,6 +115,16 @@ class Scenario:
     # often recorded at the rear axle, about 1.4 m behind the middle of a car. 0.0 is right
     # for a dataset whose poses are the middle of the vehicle.
     ego_center: float = 0.0
+    # Why `agents` is empty although the road may not have been: the labels are missing or
+    # cannot be read. None when the labels were read, whether or not they show anybody.
+    actors_missing: Optional[str] = None
+    # Where the ego was asked to drive, as (x, y) points in the world frame, from the start of
+    # the clip on and preferably beyond its end. None when the dataset does not say.
+    route: Optional[List[Tuple[float, float]]] = None
+    # Lines the ego must not cross, in the world frame. None when they are not known: then
+    # nobody can say whether a policy stayed on the road.
+    road_edges: Optional[List[List[Tuple[float, float]]]] = None
+    cameras: Dict[str, Camera] = field(default_factory=dict)
 
     def ego_at(self, t_us: int) -> Optional[EgoState]:
         if not self.ego:
@@ -116,10 +156,9 @@ class Scenario:
     def future_egoframe(self, t0_us: int, n: int, dt_s: float) -> List[Tuple[float, float]]:
         """The recorded future as a policy would return it: ego frame at t0.
 
-        Lives on Scenario (not the harness) so the oracle policy needs no closure
+        Lives on Scenario (not the evaluator) so the oracle policy needs no closure
         over an adapter — which keeps policies picklable for multiprocessing.
         """
-        import math
         e0 = self.ego_at(t0_us)
         if e0 is None:
             return [(0.0, 0.0)] * n
@@ -142,7 +181,7 @@ class Observation:
 
     Keeping the future out of the observation is the whole point of the type: a
     policy that accidentally reads ground-truth future would score ~1.0 and look
-    like a triumph. `harness` builds these by truncation, and `policies.ReplayHuman`
+    like a triumph. `evaluator` builds these by truncation, and `policies.ReplayHuman`
     is the *deliberate* oracle that bypasses it, as a calibration reference.
     """
     clip_id: str
@@ -156,6 +195,13 @@ class Observation:
     dt_s: float
     sensors: Optional["SensorReader"] = None   # None when the dataset has no sensors
     ego_center: float = 0.0                    # as in Scenario
+    # The way ahead in the world frame, starting beside the vehicle (route_ahead). None when the
+    # dataset has no route.
+    route: Optional[List[Tuple[float, float]]] = None
+    cameras: Dict[str, Camera] = field(default_factory=dict)   # as in Scenario
+    # For a policy that samples: the same seed at the same decision gives the same plan. None
+    # leaves it to the policy.
+    seed: Optional[int] = None
 
     @property
     def n_steps(self) -> int:
@@ -164,6 +210,57 @@ class Observation:
     @property
     def ego_state(self) -> EgoState:
         return self.ego_history[-1]
+
+    @property
+    def command(self) -> Optional[str]:
+        """"left", "straight" or "right", for a policy that takes no route. None without one.
+
+        The rule is the one AlpaSim's own drivers use for VaVAM and Alpamayo: how far to the
+        side the route is at its first point COMMAND_AHEAD_M or more away."""
+        if not self.route:
+            return None
+        e = self.ego_state
+        for x, y in self.route:
+            dx, dy = x - e.x, y - e.y
+            if math.hypot(dx, dy) >= COMMAND_AHEAD_M:
+                aside = math.cos(e.yaw) * dy - math.sin(e.yaw) * dx
+                return ("left" if aside > COMMAND_ASIDE_M else
+                        "right" if aside < -COMMAND_ASIDE_M else "straight")
+        return "straight"
+
+
+COMMAND_AHEAD_M = 20.0
+COMMAND_ASIDE_M = 3.0
+# What a policy gets to see of the route, the same as in AlpaSim: so many points over so many metres.
+ROUTE_POINTS, ROUTE_LENGTH_M = 20, 80.0
+
+
+def route_ahead(route: Sequence[Tuple[float, float]], x: float, y: float) -> List[Tuple[float, float]]:
+    """ROUTE_POINTS places on a route, evenly spaced over ROUTE_LENGTH_M from the one closest to
+    (x, y). Fewer where the route ends before."""
+    best = None
+    for i, ((ax, ay), (bx, by)) in enumerate(zip(route, route[1:])):
+        dx, dy = bx - ax, by - ay
+        length2 = dx * dx + dy * dy
+        f = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / length2)) if length2 else 0.0
+        near = (ax + f * dx, ay + f * dy)
+        distance = math.hypot(x - near[0], y - near[1])
+        if best is None or distance < best[0]:
+            best = (distance, i, near)
+    if best is None:
+        return list(route)
+    points, (_, i, here) = [best[2]], best
+    spacing = ROUTE_LENGTH_M / (ROUTE_POINTS - 1)
+    wanted = spacing                    # how far along the rest of the route the next point lies
+    for bx, by in route[i + 1:]:
+        length = math.hypot(bx - here[0], by - here[1])
+        while wanted <= length and len(points) < ROUTE_POINTS:
+            f = wanted / length
+            points.append((here[0] + f * (bx - here[0]), here[1] + f * (by - here[1])))
+            wanted += spacing
+        wanted -= length
+        here = (bx, by)
+    return points
 
 
 class SensorReader(Protocol):
@@ -199,6 +296,10 @@ class DatasetAdapter(Protocol):
     Required source data is deliberately minimal — agent tracks and ego poses.
     Every AV dataset has both; no maps, no sensor data, no calibration beyond the
     ego footprint. That is what keeps Tier 1 dataset-agnostic (see FEASIBILITY.md).
+
+    Whatever else the dataset has goes into the optional fields of Scenario and ClipInfo, and
+    its sheet in registry/datasets/ says so: policies are matched against that (registry.py).
+    What is missing stays None. An adapter does not make it up.
     """
 
     name: str
@@ -209,6 +310,10 @@ class DatasetAdapter(Protocol):
 
     def load(self, clip_id: str) -> Optional[Scenario]:
         """Build a Scenario, or None if the clip lacks required data."""
+        ...
+
+    def clip_info(self, clip_id: str) -> ClipInfo:
+        """Optional. The drive a clip belongs to, its part of the dataset, place and time."""
         ...
 
     def sensor_reader(self, clip_id: str, max_t_us: int) -> Optional["SensorReader"]:

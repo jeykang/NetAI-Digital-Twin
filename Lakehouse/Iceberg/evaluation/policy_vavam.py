@@ -58,6 +58,7 @@ class VaVAMPolicy:
         from vam.action_expert import load_inference_VAM
         self._torch = torch
         self.device = device
+        self.checkpoint_files = [ckpt, enc]     # provenance.weights()
 
         # torch>=2.6 defaults torch.load(weights_only=True); this checkpoint embeds
         # omegaconf config objects, so the strict unpickler rejects it. The upstream
@@ -118,8 +119,8 @@ class VaVAMPolicy:
         # ~0.03 MF-PDMS (0.632 cluster vs 0.660 local) — larger than the entire gap
         # between Alpamayo generations (0.005). Seed per decision so a score is
         # reproducible and differences mean something.
-        torch.manual_seed(0)
-        torch.cuda.manual_seed_all(0)
+        torch.manual_seed(obs.seed or 0)
+        torch.cuda.manual_seed_all(obs.seed or 0)
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
             traj = self.vam(vt, cmd, torch.bfloat16)                    # (s,1,t,a)
         P = traj[0, 0].float().cpu().numpy()                            # (6,2) @ 2 Hz

@@ -20,11 +20,17 @@ to `<out>.partial` (and again if the run is interrupted), so a job that dies aft
 hours keeps its results. It is a parquet file like the final one, named so that a glob
 for result parquets does not pick it up, and it is removed once the final one exists.
 A save that fails (a full disk, say) is reported and tried again later; the run goes on.
-A decision on which the policy raises is skipped and counted in the run metadata.
+
+Each row names the policy, its weights, the commit, the machine and the time of the run. The run
+metadata next to the results has the details, and under `dropped` every clip and every decision
+without a score, with the reason (evaluator.REASONS): clips asked for = clips scored + clips
+listed there. With --per-decision the plans are kept, so that a new version of the metrics can
+score them without running the policy again (evaluator.score_plan).
 """
 from __future__ import annotations
 
 import argparse
+import collections
 import importlib
 import json
 import os
@@ -37,6 +43,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adapters                     # noqa: E402
 import evaluator                    # noqa: E402
 import policies as P                # noqa: E402
+import provenance                   # noqa: E402
 from selection import select_clips as choose_clips  # noqa: E402
 
 
@@ -54,12 +61,13 @@ def select_clips(a, adapter):
     return choose_clips(a, adapter.list_clips if adapter is not None else None)
 
 
-def _strip(collected):
-    """Per-clip rows without the evaluator's private fields, and the per-decision rows."""
-    rows = [{k: v for k, v in r.items() if not k.startswith("_")} for r in collected]
+def _strip(collected, origin):
+    """Per-clip rows without the evaluator's private fields, and the per-decision rows. Both say
+    where they are from (`origin`)."""
+    rows = [{**{k: v for k, v in r.items() if not k.startswith("_")}, **origin} for r in collected]
     decisions = [dict(d, clip_id=r["clip_id"], policy=r["policy"], dataset=r["dataset"],
                       horizon_s=r["horizon_s"], dt_s=r["dt_s"],
-                      evaluator_version=r["evaluator_version"])
+                      evaluator_version=r["evaluator_version"], **origin)
                  for r in collected for d in r.get("_decisions", [])]
     return rows, decisions
 
@@ -147,9 +155,7 @@ def _dir_bytes(path) -> int:
 def _resources(device_hint=None) -> dict:
     """Best-effort host/GPU facts. Recorded per run so a benchmark row is reproducible
     and so cost can be compared across policies and hardware later."""
-    import platform
-    out = {"host": platform.node(), "python": platform.python_version(),
-           "cpu_count": os.cpu_count()}
+    out = provenance.machine()
     try:
         import torch
         out["torch"] = torch.__version__
@@ -205,12 +211,17 @@ def main():
     clips = select_clips(a, adapter)
     print(f"[eval] dataset={adapter.name} policy={policy.name} clips={len(clips)} "
           f"horizon={evaluator.HORIZON_S}s dt={evaluator.DT_S}s", flush=True)
+    # Read before the first clip: afterwards the files may be others than those that ran.
+    code, weights, started = provenance.code(), provenance.weights(policy), provenance.now()
+    origin = {"policy_spec": a.policy, "checkpoint_sha256": weights.get("sha256"),
+              "code_sha": code["code_sha"], "code_sha256": code["code_sha256"],
+              "machine": provenance.machine()["machine"], "evaluated_at": started}
 
     out = a.out or os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 f".results_{policy.name}.parquet")
     partial = {"rows": _partial_name(out),
                "decisions": _partial_name(a.per_decision) if a.per_decision else None}
-    collected, failures, written = [], [], set()
+    collected, dropped, written = [], [], set()
     saved = {"at": time.time(), "n": 0}
 
     def checkpoint(force: bool = False):
@@ -219,7 +230,7 @@ def main():
         if not force and time.time() - saved["at"] < a.checkpoint_s:
             return
         saved["at"] = time.time()       # also when it fails: the next try is one interval away
-        part_rows, part_decisions = _strip(collected)
+        part_rows, part_decisions = _strip(collected, origin)
         written.add(_write_rows(part_rows, partial["rows"]))
         if partial["decisions"]:
             written.add(_write_rows(part_decisions, partial["decisions"]))
@@ -237,7 +248,7 @@ def main():
     t0 = time.time()
     try:
         evaluator.evaluate(policy, adapter, clips, workers=a.workers,
-                           on_row=on_row, failures=failures)
+                           on_row=on_row, dropped=dropped)
     except BaseException:
         # whatever ended the run, the clips already scored are not lost with it
         if collected:
@@ -250,10 +261,11 @@ def main():
                       flush=True)
         raise
     el = time.time() - t0
+    reasons = collections.Counter(d["reason"] for d in dropped)
+    why = "\n".join(f"  {n} x {evaluator.REASONS[reason]}" for reason, n in reasons.most_common())
     if not collected:
-        why = f"; {len(failures)} decision(s) failed, e.g. {failures[0]['error']}" if failures else ""
-        raise SystemExit(f"[eval] no clips scored — check the adapter root / clip ids{why}")
-    rows, decisions = _strip(collected)
+        raise SystemExit(f"[eval] no clips scored — check the adapter root / clip ids\n{why}")
+    rows, decisions = _strip(collected, origin)
 
     print(f"\n===== MF-PDMS  policy={policy.name}  n={len(rows)} clips "
           f"({el/len(rows):.3f}s/clip) =====")
@@ -267,9 +279,8 @@ def main():
     print(f"  clips with an at-fault collision at some decision point: "
           f"{coll}/{len(rows)} ({coll/len(rows):.1%})")
     print("  NOTE: MF-PDMS omits DAC/DDC/TLC/LK (no map). Not comparable to EPDMS.")
-    if failures:
-        print(f"  {len(failures)} decision(s) raised an error and were skipped "
-              f"(first: {failures[0]['stage']}: {failures[0]['error'][:120]})")
+    if dropped:
+        print(f"  without a score ({len(clips) - len(rows)} of {len(clips)} clips entirely):\n{why}")
 
     # ── resource + throughput record ────────────────────────────────────────
     walls = sorted(r["wall_s"] for r in rows if "wall_s" in r)
@@ -293,9 +304,11 @@ def main():
         "policy": policy.name, "dataset": adapter.name,
         "clips_requested": len(clips), "clips_scored": len(rows),
         "decisions_scored": n_dec,
-        # decisions the policy or the metrics raised on; the first 50 are kept as evidence
-        "decisions_failed": len(failures), "failures": failures[:50],
-        "workers": a.workers, "require_sensors": bool(a.require_sensors),
+        # Every clip and decision without a score. The failed ones are those that raised an error.
+        "decisions_failed": sum(d["reason"] in evaluator.ERRORS for d in dropped),
+        "dropped_by_reason": dict(reasons), "dropped": dropped,
+        **origin, "command": sys.argv, "clip_order_seed": a.seed if a.shuffle else None,
+        "weights": weights, "workers": a.workers, "require_sensors": bool(a.require_sensors),
         "horizon_s": evaluator.HORIZON_S, "dt_s": evaluator.DT_S,
         "evaluator_version": evaluator.EVALUATOR_VERSION,
         "decision_fracs": list(evaluator.DECISION_FRACS),

@@ -55,6 +55,7 @@ class DiffusionDrivePolicy:
         import torch
         self._np, self._torch = np, torch
         self.device = device
+        self.checkpoint_files = [ckpt]           # provenance.weights()
 
         sd = torch.load(ckpt, map_location="cpu")["state_dict"]
         sd = {k.replace("agent.", ""): v for k, v in sd.items()}
@@ -121,6 +122,8 @@ class DiffusionDrivePolicy:
         feats = {"camera_feature": cam[None].to(self.device),
                  "lidar_feature": lid[None].to(self.device),
                  "status_feature": st[None].to(self.device)}
+        torch.manual_seed(obs.seed or 0)        # the diffusion head starts from random noise
+        torch.cuda.manual_seed_all(obs.seed or 0)
         with torch.no_grad():
             out = self.agent.forward(feats)
         traj = out["trajectory"] if isinstance(out, dict) else out

@@ -152,6 +152,9 @@ behind counted once it had driven far enough into the ego's box.
 ## Usage
 
 ```bash
+# without any data: 60 computed drives (synthetic.py), a few seconds on a CPU
+python run_eval.py --dataset synthetic --policy route_idm
+
 # calibrate (add --require-sensors to match a sensor model's decision points)
 python run_eval.py --policy replay_human --limit 60 --workers 8 --require-sensors
 python run_eval.py --policy stationary   --limit 60 --workers 8 --require-sensors
@@ -191,9 +194,17 @@ tried again after the next interval; the run goes on. The partial files are ordi
 Parquet, carry that suffix so a `*.parquet` glob does not pick them up, and are removed when
 the final files exist. A partial file from an earlier run that did not finish is overwritten
 by the first save of the next run with the same `--out`; a run too short to save leaves it
-and says so. A decision on which the policy or a metric raises is skipped rather than ending
-the run; the run metadata counts these in `decisions_failed` and keeps the first 50 in
-`failures`. There is no resume: a restarted run scores every clip again.
+and says so. There is no resume: a restarted run scores every clip again.
+
+A clip or a decision without a score does not end the run. The run metadata lists every one of
+them under `dropped` with the reason (`evaluator.REASONS`), so the clips asked for are the clips
+scored plus those listed. A clip whose labels are missing or cannot be read is among them and is
+not taken for one without traffic. `decisions_failed` counts the decisions on which the policy or
+the metrics raised an error.
+
+Each row names the policy, the hash of its weights, the commit and a hash of the evaluation code,
+the machine and the time of the run. `--per-decision` also keeps the plans, so that a later
+version of the metrics can score them without running the policy again (`evaluator.score_plan`).
 
 The NVIDIA adapter leaves out clips that were withdrawn from the dataset. It reads them from
 `nvidia_ingestion/withdrawn.py` and `withdrawn_clips.csv` and stops when these are not next to
@@ -217,6 +228,11 @@ vehicle is. Datasets that
 store actors in a per-timestamp rig frame (NVIDIA PhysicalAI does) must lift each
 box using the ego pose at *that box's* reference timestamp — see
 `NvidiaAdapter._agents`.
+
+Whatever else a dataset has goes into the optional fields: camera calibration, a route, road
+edges, and the drive a clip was cut from (`clip_info`). What it lacks stays `None`. Labels that
+are missing or cannot be read belong into `Scenario.actors_missing`, because an empty list of
+actors means an empty road. `synthetic.py` is a small adapter that fills in all of them.
 
 ## Serving, budgeting and the episode space (added 2026-09-21)
 
@@ -256,12 +272,15 @@ because its clips are not in the on-disk subset.
 | file | role |
 |---|---|
 | `scenario.py` | `Scenario` / `Observation` types and the `DatasetAdapter` contract |
-| `adapters.py` | `NvidiaAdapter` (rig→world lift, footprint, tracks) |
+| `adapters.py` | `NvidiaAdapter` (rig→world lift, footprint, tracks) and the list of adapters |
+| `synthetic.py` | a computed dataset: 60 short drives in five situations with known answers, for tests and CI |
+| `stand_in.py` | drawn images for it, and a policy that drives by them alone |
 | `metrics.py` | MF-PDMS sub-metrics, OBB collision, comfort |
 | `evaluator.py` (`harness.py` is a re-export shim) | decision times, no-future `Observation` construction, scoring; per-decision rows with `run_eval.py --per-decision` |
-| `policies.py` | `Policy` contract + oracle and naive baselines |
+| `policies.py` | `Policy` contract + oracle, naive baselines and two rule-based planners |
 | `policy_alpamayo.py` | Alpamayo-1.5-10B (real VLA driving model) through the same contract |
 | `run_eval.py` | CLI |
+| `provenance.py` | commit, hashes of code and weights, and the machine, as each run records them |
 | `publish.py` | optional Iceberg write (`eval.policy_runs`) |
 | `BENCHMARKS.md` | recorded scores, cost and resources per run; model-availability notes |
 | `PROVING_GROUND.md` | gap analysis and implementation plan: from these parts to one evaluation system on Gold |

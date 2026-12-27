@@ -318,6 +318,28 @@ def test_published_table_gets_the_columns_it_lacks(published):
     expect(rows == {old: [2.0], new: [None]}, f"wall_s: {rows}")
 
 
+def test_published_rows_keep_the_date_and_the_commit_of_their_run(published, capsys):
+    clip, key = {"a": 0.5}, ("run", "constant_velocity", "a")
+    made = {"evaluated_at": "2026-12-01T10:00:00Z", "code_sha": "0123abc"}
+    rows = published.publish("run", "constant_velocity", clip, "evaluated_at", **made)
+    expect(rows == {key: [made["evaluated_at"]]}, f"evaluated_at: {rows}")
+    rows = published.publish("run", "constant_velocity", clip, "code_sha", **made)
+    expect(rows == {key: [made["code_sha"]]}, f"code_sha: {rows}")
+    expect("those of now" not in capsys.readouterr().out, "says that they are made up")
+    rows = published.publish("run", "constant_velocity", clip, "evaluated_at")
+    expect(rows[key][0] > made["evaluated_at"] and "those of now" in capsys.readouterr().out, f"{rows}")
+
+
+def test_a_column_without_any_value_can_be_published(published):
+    """Spark cannot tell what type the weights of a policy have that has none."""
+    clip = {"a": 0.5}
+    published.publish("rules", "constant_velocity", clip, checkpoint_sha256=None)
+    rows = published.publish("learned", "vavam", clip, "checkpoint_sha256", checkpoint_sha256="77ff")
+    expect(rows == {("rules", "constant_velocity", "a"): [None], ("learned", "vavam", "a"): ["77ff"]}, f"{rows}")
+    rows = published.publish("rules", "constant_velocity", clip, "checkpoint_sha256", checkpoint_sha256=None)
+    expect(rows[("rules", "constant_velocity", "a")] == [None], f"{rows}")
+
+
 def test_run_ids_that_begin_alike_do_not_collide(published):
     """Of two jobs that publish at the same time, Iceberg stops the second when the smallest and
     largest run_id it noted for the files of the first could include the second's."""
@@ -423,7 +445,7 @@ def simulators(tmp_path, evaluation, monkeypatch):
     monkeypatch.setattr(rollouts, "subprocess",
                         types.SimpleNamespace(run=summarize, DEVNULL=subprocess.DEVNULL))
 
-    def drive_alpasim(run, scores, started=AFTER, model_type="harness", policy="constant_velocity"):
+    def drive_alpasim(run, scores, started=AFTER, model_type="harness", policy="constant_velocity", **columns):
         """A run with one rollout per entry of `scores`: (collision, off-road), None for no value."""
         folder = alpasim / "runs" / run
         folder.mkdir(parents=True)
@@ -433,7 +455,7 @@ def simulators(tmp_path, evaluation, monkeypatch):
             f"model:\n  model_type: {model_type}\n  checkpoint_path: {policy}\n")
         pd.DataFrame([{"clip_id": TWIN, "rollout_id": str(k), "collision_any": hit, "offroad": off,
                        "offroad_or_collision": None if hit is None else max(hit, off or 0.0),
-                       "dist_traveled_m": None if hit is None else 40.0 + k}
+                       "dist_traveled_m": None if hit is None else 40.0 + k, **columns}
                       for k, (hit, off) in enumerate(scores)]).to_parquet(folder / "per_clip.parquet")
         return folder
 
@@ -472,6 +494,25 @@ def test_scene_without_a_map_leaves_the_outcome_open(simulators):
     rows = simulators.table()
     verdicts = [(None if pd.isna(o) else o, bool(f)) for o, f in zip(rows["outcome"], rows["failed"])]
     expect(verdicts == [(None, False), ("collision", True)], f"outcome and failed: {verdicts}")
+
+
+def test_a_rollout_names_the_scene_the_seed_and_the_simulator_of_its_run(simulators, evaluation, capsys):
+    pd = pytest.importorskip("pandas")
+    import rollouts
+
+    with open(rollouts.SIM_SCENES, "a") as catalogue:
+        catalogue.write(f"clipgt-{TWIN},newest-today,2026-12-01\n")
+    seed = 2**32 - 1                                # the largest one that AlpaSim draws
+    simulators.alpasim("a-says-it", [(0.0, 0.0)], scene_uuid="the-one-it-ran", driver_seed=seed,
+                       simulator_version="0.3.0", renderer_version="26.02")
+    simulators.alpasim("b-older", [(0.0, 0.0)])
+    simulators.hugsim("pai_vavam_s2_ltf")
+    rows = simulators.table().set_index("run")
+    columns = ["episode_id", "scene_uuid", "seed", "simulator_version", "renderer_version"]
+    found = {run: [None if pd.isna(v) else v for v in rows.loc[run, columns]] for run in ("a-says-it", "b-older")}
+    expect(found == {"a-says-it": [f"{TWIN}:nurec:the-one-it-ran", "the-one-it-ran", seed, "0.3.0", "26.02"],
+                     "b-older": [f"{TWIN}:nurec:newest-today", None, None, None, None]}, f"{found}")
+    expect("1 AlpaSim rollouts do not say which scene file they ran" in capsys.readouterr().out, "the guess is silent")
 
 
 def test_hugsim_run_of_any_name_is_read(simulators):

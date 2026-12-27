@@ -150,7 +150,9 @@ def aug_windows():
 # ----------------------------------------------------------------------------- nurec scenes
 def nurec_scenes():
     if not os.path.exists(SIM_SCENES):
-        return []
+        # An empty list would look like a dataset without any scene to drive in closed loop.
+        raise SystemExit(f"[episodes] {SIM_SCENES} is missing: it lists the NuRec scenes and comes with "
+                         "AlpaSim (alpasim/README.md). Use --no-nurec to leave them out.")
     newest = {}
     for r in csv.DictReader(open(SIM_SCENES)):
         sid = r["scene_id"]

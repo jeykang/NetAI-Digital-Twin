@@ -3,10 +3,12 @@
 
 Implemented:
   NvidiaAdapter — NVIDIA PhysicalAI Autonomous Vehicles (the populated dataset).
+  SyntheticAdapter — drives that are computed, for tests and CI (synthetic.py).
 
-To add a dataset, implement `scenario.DatasetAdapter` and register it in ADAPTERS.
-You need exactly two things from the source: per-timestamp ego poses and agent
-boxes. Nothing else.
+To add a dataset, implement `scenario.DatasetAdapter`, register it in ADAPTERS and
+write its sheet (registry/datasets/). You need exactly two things from the source:
+per-timestamp ego poses and agent boxes. Everything else is optional, and decides
+which policies can run on it (registry.py).
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ from typing import Dict, FrozenSet, List, Optional, Sequence
 import pyarrow.parquet as pq
 
 from scenario import AgentBox, EgoState, Scenario
+from synthetic import SyntheticAdapter
 
 _C = "/mnt/netai-e2e/nvidia-physicalai-av-subset"
 _LOCAL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
@@ -40,6 +43,10 @@ def _yaw_from_quat(qx: float, qy: float, qz: float, qw: float) -> float:
     """Yaw about +z from a unit quaternion."""
     return math.atan2(2.0 * (qw * qz + qx * qy),
                       1.0 - 2.0 * (qy * qy + qz * qz))
+
+
+class LabelsMissing(LookupError):
+    """A clip has no usable labels of the other road users. An empty road is not that."""
 
 
 class NvidiaAdapter:
@@ -178,21 +185,25 @@ class NvidiaAdapter:
         return self._dims[ch].get(clip_id, DEFAULT_VEHICLE)
 
     # ── agents ───────────────────────────────────────────────────────────────
-    def _agents(self, clip_id: str, ego: List[EgoState]) -> Dict[str, List[AgentBox]]:
-        ch = self._chunk(clip_id)
-        if ch is None:
-            return {}
-        zp = f"{self.root}/labels/obstacle.offline/obstacle.offline.chunk_{ch}.zip"
-        if not os.path.exists(zp):
-            return {}
+    def _labels(self, clip_id: str) -> dict:
+        """The columns of the clip's label file. Raises LabelsMissing when there is none, or
+        none that can be read: a clip without labels must not pass for one without traffic."""
+        name = f"{clip_id}.obstacle.offline.parquet"
+        archive = f"{self.root}/labels/obstacle.offline/obstacle.offline.chunk_{self._chunk(clip_id)}.zip"
+        if not os.path.exists(archive):
+            raise LabelsMissing(f"there is no {archive}")
         try:
-            zf = zipfile.ZipFile(zp)
-            nm = f"{clip_id}.obstacle.offline.parquet"
-            if nm not in zf.namelist():
-                return {}
-            d = pq.read_table(io.BytesIO(zf.read(nm))).to_pydict()
-        except Exception:
-            return {}
+            with zipfile.ZipFile(archive) as zf:
+                data = zf.read(name) if name in zf.namelist() else None
+            if data is not None:
+                return pq.read_table(io.BytesIO(data)).to_pydict()
+        except Exception as error:
+            raise LabelsMissing(f"{name} in {archive} cannot be read: "
+                                f"{type(error).__name__}: {error}") from error
+        raise LabelsMissing(f"{archive} has no {name}")
+
+    def _agents(self, clip_id: str, ego: List[EgoState]) -> Dict[str, List[AgentBox]]:
+        d = self._labels(clip_id)
 
         by_t = {e.t_us: e for e in ego}
         ts_sorted = sorted(by_t)
@@ -232,11 +243,14 @@ class NvidiaAdapter:
         ego = self._ego(clip_id)
         if len(ego) < 10:
             return None
-        agents = self._agents(clip_id, ego)
+        try:
+            agents, missing = self._agents(clip_id, ego), None
+        except LabelsMissing as error:
+            agents, missing = {}, str(error)
         length, width, center = self._footprint(clip_id)
         return Scenario(clip_id=clip_id, dataset=self.name, ego=ego, agents=agents,
                         ego_length=length, ego_width=width, ego_center=center,
-                        meta={"n_tracks": len(agents)},
+                        actors_missing=missing, meta={"n_tracks": len(agents)},
                         sensor_factory=self.sensor_reader,
                         sensor_span_fn=lambda cid=clip_id: self.sensor_span(cid))
 
@@ -402,7 +416,7 @@ class NvidiaSensorReader:
         return out
 
 
-ADAPTERS = {NvidiaAdapter.name: NvidiaAdapter, "nvidia": NvidiaAdapter}
+ADAPTERS = {NvidiaAdapter.name: NvidiaAdapter, "nvidia": NvidiaAdapter, SyntheticAdapter.name: SyntheticAdapter}
 
 
 def get_adapter(name: str = "nvidia", **kw):

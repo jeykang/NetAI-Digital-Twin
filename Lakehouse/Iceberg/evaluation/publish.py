@@ -19,7 +19,8 @@ does, replaces those rows and no others. So give each part of a run that was eva
 several parts a run_id of its own; they can be published at the same time.
 `evaluator_version` says by which rules a row was scored: compare rows of one version only.
 Rows published before the evaluator wrote that column have null there, which stands for
-version 1.
+version 1. `evaluated_at` and `code_sha` are from the run itself. For result files from before
+2026-12-27, which do not have them, they are from the moment of publishing.
 """
 from __future__ import annotations
 
@@ -123,12 +124,18 @@ def main():
     import pyarrow.parquet as pq
     rows = pq.read_table(a.results).to_pylist()
     run_id = a.run_id or f"{rows[0]['policy']}-{int(time.time())}-{os.urandom(3).hex()}"
-    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    sha = _git_sha()
-    for r in rows:
+    published = {"evaluated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "code_sha": _git_sha()}
+    if any(k not in rows[0] for k in published):
+        print("[publish] the results do not say when and with which code they were made: "
+              "date and commit are those of now")
+    for i, r in enumerate(rows):
         # Pairing evidence stays in the run parquet; keep the Iceberg schema stable.
         r.pop("decision_ids", None)
-        r.update(run_id=run_id, evaluated_at=stamp, code_sha=sha)
+        rows[i] = {**published, **r, "run_id": run_id}
+    # A column in which no row has a value, the weights of a policy without any for example, has no
+    # type for Spark. Left out, it is null in the table as well.
+    empty = [k for k in rows[0] if all(r[k] is None for r in rows)]
+    rows = [{k: v for k, v in r.items() if k not in empty} for r in rows]
     print(f"[publish] {len(rows)} rows  run_id={run_id}  policy={rows[0]['policy']}")
     if a.dry_run:
         print("[publish] dry run — not writing"); return

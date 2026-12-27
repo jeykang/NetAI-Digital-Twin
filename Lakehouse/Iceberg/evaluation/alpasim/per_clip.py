@@ -14,14 +14,20 @@ without it overstates distance travelled and offroad rate.
 Metrics are read from the per-rollout `metrics.parquet` files, which is the
 same source `eval.aggregation.main` uses.
 
+Each row also says what it takes to repeat the rollout and only the log of the
+rollout (`rollout.asl`) knows: the uuid of the scene file, the version of the
+simulator and of the renderer, and the seed that the simulator gave the driver.
+
 Must run inside the alpasim uv environment:
     uv run --project repo python per_clip.py <run_dir> [-o out.parquet]
 """
 
 import argparse
+import asyncio
 import pathlib
 
 import polars as pl
+from alpasim_utils.logs import async_read_pb_log
 from eval.aggregation.modifiers import RemoveTimestepsAfterEvent
 from eval.aggregation.processing import aggregate_and_write_metrics_results_txt
 
@@ -76,6 +82,37 @@ def per_clip_scores(
     )
 
 
+async def _log_facts(log: pathlib.Path) -> dict:
+    facts = {"rollout_id": log.parent.name, "scene_uuid": None, "simulator_version": None,
+             "renderer_version": None, "driver_seed": None}
+    unread = {"rollout_metadata", "driver_session_request"}     # both at the start of the log
+    async for entry in async_read_pb_log(str(log)):
+        kind = entry.WhichOneof("log_entry")
+        if kind == "rollout_metadata":
+            versions = entry.rollout_metadata.version_ids
+            runtime, api = versions.runtime_version, versions.runtime_version.grpc_api_version
+            facts.update(
+                scene_uuid=entry.rollout_metadata.session_metadata.nre_uuid or None,
+                simulator_version=f"{runtime.version_id} (interface {api.major}.{api.minor}.{api.patch}, "
+                                  f"commit {runtime.git_hash})",
+                renderer_version=versions.sensorsim_version.version_id or None)
+        elif kind == "driver_session_request":
+            facts["driver_seed"] = entry.driver_session_request.random_seed
+        unread.discard(kind)
+        if not unread:
+            break
+    return facts
+
+
+def log_facts(run_dir: pathlib.Path) -> pl.DataFrame:
+    """One row per rollout with a log: scene file, versions and seed (see above)."""
+    logs = sorted(run_dir.glob("rollouts/**/rollout.asl"))
+    return pl.DataFrame(
+        [asyncio.run(_log_facts(log)) for log in logs],
+        schema={"rollout_id": pl.String, "scene_uuid": pl.String, "simulator_version": pl.String,
+                "renderer_version": pl.String, "driver_seed": pl.UInt64})
+
+
 def check_against_run_summary(
     run_dir: pathlib.Path, df: pl.DataFrame, tol: float = 5e-3
 ) -> list[str]:
@@ -107,7 +144,7 @@ def main() -> None:
     ap.add_argument("-o", "--out", type=pathlib.Path)
     args = ap.parse_args()
 
-    df = per_clip_scores(args.run_dir)
+    df = per_clip_scores(args.run_dir).join(log_facts(args.run_dir), on="rollout_id", how="left")
     print(df.drop("clipgt_id").to_pandas().to_string(index=False))
 
     problems = check_against_run_summary(args.run_dir, df)

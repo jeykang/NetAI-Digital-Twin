@@ -287,23 +287,23 @@ def test_policy_error_skips_the_decision_not_the_run(evaluation, monkeypatch):
         return [(2.5 * (k + 1), 0.0) for k in range(obs.n_steps)]
 
     policy = types.SimpleNamespace(name="flaky", plan=plan)
-    failures = []
-    row = evaluator.evaluate_scenario(policy, sc, failures)
+    dropped = []
+    row = evaluator.evaluate_scenario(policy, sc, dropped)
     expect(row is not None and row["n_decisions"] == 1, f"row: {row}")
     expect([d["t0_us"] for d in row["_decisions"]] == [third], "the good decision was not scored")
-    expect([(f["stage"], f["t0_us"]) for f in failures] == [("plan", first), ("score", second)],
-           f"failures: {failures}")
-    expect("outside recorded coverage" in failures[0]["error"], failures[0]["error"])
+    expect([(d["reason"], d["t0_us"]) for d in dropped] == [("plan_failed", first), ("score_failed", second)],
+           f"dropped: {dropped}")
+    expect("outside recorded coverage" in dropped[0]["detail"], dropped[0]["detail"])
 
     # across clips: bad clips are skipped, good ones arrive through on_row as they finish
     adapter = types.SimpleNamespace(load=_long_scene)
-    seen, failures = [], []
+    seen, dropped = [], []
     policy.plan = lambda obs: (_ for _ in ()).throw(RuntimeError("CUDA out of memory")) \
         if obs.clip_id.startswith("bad") else [(2.5 * (k + 1), 0.0) for k in range(obs.n_steps)]
     rows = evaluator.evaluate(policy, adapter, ["good-1", "bad-1", "good-2"],
-                              on_row=lambda r: seen.append(r["clip_id"]), failures=failures)
+                              on_row=lambda r: seen.append(r["clip_id"]), dropped=dropped)
     expect([r["clip_id"] for r in rows] == ["good-1", "good-2"] == seen, f"rows {rows}, seen {seen}")
-    expect(len(failures) == 3 and {f["clip_id"] for f in failures} == {"bad-1"}, f"{failures}")
+    expect(len(dropped) == 3 and {d["clip_id"] for d in dropped} == {"bad-1"}, f"{dropped}")
 
     # a policy that never works stops the run early, with its own error
     monkeypatch.setattr(evaluator, "ABORT_AFTER_FAILURES", 6)
@@ -356,8 +356,8 @@ def test_interrupted_run_keeps_the_clips_already_scored(tmp_path, evaluation, mo
            == ["decisions.parquet", "results.parquet", "results.runmeta.json"],
            f"files left: {sorted(p.name for p in tmp_path.iterdir())}")
     meta = json.loads((tmp_path / "results.runmeta.json").read_text())
-    expect(meta["decisions_failed"] == 3 and meta["failures"][0]["clip_id"] == "clip-1",
-           f"run metadata: {meta['decisions_failed']}, {meta['failures'][:1]}")
+    expect(meta["decisions_failed"] == 3 and {d["clip_id"] for d in meta["dropped"]} == {"clip-1"},
+           f"run metadata: {meta['decisions_failed']}, {meta['dropped']}")
     expect(meta["clips_scored"] == 4 and meta["decisions_scored"] == 12, "run metadata counts")
 
 

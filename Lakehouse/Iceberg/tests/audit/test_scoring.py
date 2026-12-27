@@ -322,11 +322,11 @@ def test_a_plan_that_is_not_finite_is_recorded_and_not_scored(evaluation, bad):
             points[3] = (20.0, bad)
         return points
 
-    failures = []
-    row = evaluator.evaluate_scenario(types.SimpleNamespace(name="probe", plan=plan), _road(), failures)
+    dropped = []
+    row = evaluator.evaluate_scenario(types.SimpleNamespace(name="probe", plan=plan), _road(), dropped)
     expect(row["n_decisions"] == 2 and row["nc"] == 1.0, f"scored as a collision: {row}")
-    expect(len(failures) == 1 and failures[0]["t0_us"] == calls[1] and "finite" in failures[0]["error"],
-           f"not on record: {failures}")
+    expect(len(dropped) == 1 and dropped[0]["t0_us"] == calls[1] and "finite" in dropped[0]["detail"],
+           f"not on record: {dropped}")
     expect(row["evaluator_version"] == evaluator.EVALUATOR_VERSION, "the row does not say what scored it")
 
 

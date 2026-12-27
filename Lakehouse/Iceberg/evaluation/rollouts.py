@@ -29,7 +29,11 @@ A rollout without the metrics a verdict needs has neither: outcome and failed ar
 failure rate counts it. In a scene without map layers AlpaSim records no off-road: a rollout
 without a collision then has no outcome, and failed only says that it did not collide.
 How each run was configured (policy, route generator, image format, camera, map layers: NVIDIA's,
-borrowed by our twin, or none) is read from the run's own files, not from its name.
+borrowed by our twin, or none) is read from the run's own files, not from its name. So are the scene
+file (`scene_uuid`), the version of simulator and renderer, and the seed that AlpaSim gave the driver
+(`seed`): per_clip.py has added them to per_clip.parquet since 2026-12-27. For a run without them the
+scene is taken to be the newest one in AlpaSim's catalogue, which the run need not have used:
+`scene_uuid` stays null there. Running per_clip.py on such a run again adds them.
 """
 from __future__ import annotations
 
@@ -130,6 +134,11 @@ def _flag(value) -> bool | None:
     return None if pd.isna(value) else bool(value)
 
 
+def _known(value):
+    """The value, or None for whatever pandas puts in the place of a missing one."""
+    return None if pd.isna(value) else value
+
+
 def alpasim_rows(uuid_of: dict) -> list[dict]:
     rows = []
     for pc in sorted(glob.glob(os.path.join(ALPA, "runs", "*", "per_clip.parquet"))):
@@ -147,14 +156,18 @@ def alpasim_rows(uuid_of: dict) -> list[dict]:
         df = pd.read_parquet(pc)
         for r in df.to_dict("records"):
             clip = r["clip_id"]
-            ep = (f"{clip}:nurec:{uuid_of[clip]}" if mode == "closedloop-nurec" and clip in uuid_of
-                  else twin_episode_id(clip, mode, twin) if twin else None)
+            scene, seed = _known(r.get("scene_uuid")), _known(r.get("driver_seed"))
+            nurec = (scene or uuid_of.get(clip)) if mode == "closedloop-nurec" else None
+            ep = f"{clip}:nurec:{nurec}" if nurec else twin_episode_id(clip, mode, twin) if twin else None
             collision, offroad = _flag(r.get("collision_any")), _flag(r.get("offroad"))
             oc = ("collision" if collision else "off-road" if offroad
                   else "clean" if collision is False and offroad is False else None)
             rows.append({"rollout_key": f"alpasim:{run}:{clip}:{r['rollout_id']}", "simulator": "alpasim",
                          "run": run, "clip_id": clip, "episode_id": ep, "serving_mode": mode, "twin": twin,
-                         "policy": policy, "rollout": str(r["rollout_id"]), "seed": None,
+                         "policy": policy, "rollout": str(r["rollout_id"]),
+                         "seed": None if seed is None else int(seed), "scene_uuid": scene,
+                         "simulator_version": _known(r.get("simulator_version")),
+                         "renderer_version": _known(r.get("renderer_version")),
                          "route_generator": route, "image_format": imgfmt, "camera": "front-wide-120-ftheta",
                          "warmup_s": 3.0, "bridge": bridge, "map_layers": map_layers,
                          "scenario_variant": None, "outcome": oc, "failed": _flag(r.get("offroad_or_collision")),
@@ -187,6 +200,7 @@ def hugsim_rows(full: dict) -> list[dict]:
                      "clip_id": clip, "episode_id": twin_episode_id(clip, "closedloop-hugsim", scene) if clip else None,
                      "serving_mode": "closedloop-hugsim", "twin": scene, "policy": policy,
                      "rollout": m.group(1) if m else "0", "seed": int(m.group(1)) if m else None,
+                     "scene_uuid": None, "simulator_version": None, "renderer_version": None,
                      "route_generator": "recorded-path", "image_format": "render", "map_layers": "none",
                      "camera": "front-100-pinhole" if "front100" in prefix else "nuscenes-front-65-pinhole",
                      "warmup_s": warmup, "bridge": None,
@@ -213,6 +227,10 @@ def main():
     df.to_parquet(a.out, index=False)
     print(f"wrote {a.out}: {len(df)} rollouts, {df['episode_id'].isna().sum()} without an episode id, "
           f"{df['failed'].isna().sum()} without a verdict")
+    guessed = (df["episode_id"].str.contains(":nurec:", na=False) & df["scene_uuid"].isna()).sum()
+    if guessed:
+        print(f"{guessed} AlpaSim rollouts do not say which scene file they ran: they are filed under the "
+              "newest one of today's catalogue. Run alpasim/per_clip.py on those runs again to find out.")
     old = df.loc[df["bridge"].notna() & (df["bridge"] != "fixed"), "bridge"].value_counts()
     if len(old):
         print("AlpaSim rollouts driven by an older policy bridge: "

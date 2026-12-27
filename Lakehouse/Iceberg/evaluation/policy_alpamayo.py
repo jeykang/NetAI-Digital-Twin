@@ -142,7 +142,7 @@ class _AlpamayoBase:
             {"tokenized_data": inp, "ego_history_xyz": xyz, "ego_history_rot": rot},
             self.device)
 
-        t.cuda.manual_seed_all(0)
+        t.cuda.manual_seed_all(obs.seed or 0)
         with t.no_grad(), t.autocast("cuda", dtype=t.bfloat16):
             pred, _, _ = self.model.sample_trajectories_from_data_with_vlm_rollout(
                 data=data, top_p=TOP_P, temperature=TEMPERATURE, num_traj_samples=1,
@@ -337,7 +337,7 @@ class Alpamayo2Policy(_AlpamayoBase):
         data = select_task_input(src, "trajectory")
         mi = self._helper.prepare_model_inputs(data, self.model.config, self.model.tokenizer)
         mi = self._helper.to_device(mi, "cuda")
-        t.cuda.manual_seed_all(0)
+        t.cuda.manual_seed_all(obs.seed or 0)
         with t.no_grad(), t.autocast("cuda", dtype=t.bfloat16):
             pred, _rot, _lp, _extra = self.model.sample_trajectories_from_data(
                 data=mi, top_p=TOP_P, temperature=TEMPERATURE, num_traj_samples=1,

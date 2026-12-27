@@ -501,7 +501,7 @@ by tests in CI.
 | open loop, reference policy | ≈0.5 s per clip (`README.md:181`) | CPU, 8 workers |
 | open loop, VaVAM | 11.6 s per clip (`nvidia_ingestion/STORAGE_SIZING.md:79`) | A10 |
 | closed loop on tracks, 12 s per drive | ≈4 core-seconds with a few other road users, ≈9 with 80; loading the clip comes on top | x86 CPU |
-| the whole gate `synthetic`: 180 drives, 360 open-loop decisions | ≈3 min on x86, ≈2 min on ARM | GitHub's machines in CI |
+| the whole gate `synthetic`: 180 drives, 360 open-loop decisions | 2 to 4 min, on x86 as on ARM | GitHub's machines in CI |
 | closed loop with images, VaVAM | 38 s per rollout (`ALPASIM.md:300`) | A10 |
 | reconstructing a scene with NuRec | 5.8 h with our pipeline (`nvidia_ingestion/STORAGE_SIZING.md:89`); 55 min with NVIDIA's ([how to reproduce][nurec-repro]) | A10; L40S |
 | Cosmos variant of 4 s, one camera | 90 min (`nvidia_ingestion/STORAGE_SIZING.md:91`) | Spark |

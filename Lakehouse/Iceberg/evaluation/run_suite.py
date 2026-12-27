@@ -210,14 +210,6 @@ def _closed_loop(suite: dict, sheet: dict, address: str, todo: List[dict], folde
             yield {**row, **cases[row["episode_id"], row["seed"]]}
 
 
-def _judged(row: dict) -> dict:
-    """The row with `failed` and `score`, which mean the same at every level. A policy fault is a failure."""
-    if row["status"] == "scored":
-        return row if "failed" in row else {**row, "failed": row["nc"] < 1.0, "score": row["mf_pdms"]}
-    fault = row["reason"] in evaluator.POLICY_FAULTS
-    return {**row, "failed": True if fault else None, "score": 0.0 if fault else None}
-
-
 def _over(row: dict) -> bool:
     return row["failed"] is not None or row["reason"] == "withdrawn"
 
@@ -383,7 +375,7 @@ def _run(suite, sheet, found, asked, identity, run_id, folder, code, about, aske
     told, faults = time.monotonic(), 0
     with contextlib.closing(made), open(os.path.join(folder, "rows.jsonl"), "a", encoding="utf-8") as out:
         for n, row in enumerate(made, 1):
-            row = {**_judged(row), "run_id": run_id, "suite": suite["name"], "dataset": suite["dataset"], "level": level,
+            row = {**evaluator.judged(row), "run_id": run_id, "suite": suite["name"], "dataset": suite["dataset"], "level": level,
                    "policy": sheet["name"], "machine": about.get("machine"), "finished_at": provenance.now()}
             row = {k: row.get(k) for k in columns(level)}
             out.write(json.dumps(row) + "\n")

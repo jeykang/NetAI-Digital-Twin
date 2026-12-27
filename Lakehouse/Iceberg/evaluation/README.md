@@ -1,11 +1,17 @@
-# evaluation — Tier 1 driving-policy evaluator over the lakehouse
+# evaluation: how well driving policies drive on clips of the lakehouse
 
 Terms follow [TERMINOLOGY.md](../TERMINOLOGY.md) (evaluator, driving policy, actors, policy bridge, rollout triage, serving mode).
 
-Open-loop / pseudo-simulation scoring of a driving policy against curated slices of
-the lakehouse. Runs on every clip we hold, needs no map, no sensor data, no
-simulator, and no NVIDIA component. See [FEASIBILITY.md](FEASIBILITY.md) for why
-this tier exists and what Tier 2 (closed-loop via AlpaSim) would add.
+| to | use |
+|---|---|
+| score a policy at recorded moments (open loop) | `run_eval.py`: [What it reports](#what-it-reports), [Usage](#usage) |
+| let it drive (closed loop) | `closed_loop.py`: [Closed loop](#closed-loop) |
+| compare policies on the same cases | `run_suite.py`: [Suites](#suites), [Runs and verdicts](#runs-and-verdicts) |
+| decide whether a new version may replace the old one | `gate.py`: [Runs and verdicts](#runs-and-verdicts) |
+
+A clip needs ego poses and actor tracks for all of this, but no map, no images and no GPU. A policy may need more.
+Closed loop runs in NVIDIA's simulator AlpaSim; open loop needs no NVIDIA component. [FEASIBILITY.md](FEASIBILITY.md) says
+why open loop came first, [PROVING_GROUND.md](PROVING_GROUND.md) what is still missing.
 
 ## What a consumer has to do
 
@@ -24,6 +30,11 @@ python run_eval.py --policy mypkg.planner:MyPlanner --workers 8
 ```
 
 No dataset knowledge, no map handling, no I/O. That is the whole contract.
+
+`obs.agent_history` still holds actors whose track has ended. Look at the time of the last box before you brake for one.
+
+Suites and gates also want a sheet for the policy, which says what it has to be given ([registry/](registry/README.md)). There
+it can run in a process and a Python version of its own (`--policy-python`), or on another machine (`--policy-at`).
 
 A **vision** model additionally reads `obs.sensors`, a history-bounded reader that
 refuses any request past the decision time or outside recorded sensor coverage, and
@@ -216,8 +227,9 @@ root; delete that file after the dataset has changed.
 
 The pipeline is multi-dataset by construction: metrics and evaluator see only
 `scenario.Scenario`, and nothing downstream imports a dataset module. Implement
-`scenario.DatasetAdapter` — `list_clips()` and `load(clip_id) -> Scenario` — and
-register it in `adapters.ADAPTERS`. Required source data is only **actor tracks and
+`scenario.DatasetAdapter` — `list_clips()`, `load(clip_id) -> Scenario` and
+`clip_info(clip_id)` — and register it in `adapters.ADAPTERS`. Suites and gates also want a
+sheet for it in `registry/datasets/`. Required source data is only **actor tracks and
 ego poses**, which every AV dataset has.
 
 The one thing an adapter must get right is the frame convention: ego poses, ego
@@ -228,6 +240,11 @@ vehicle is. Datasets that
 store actors in a per-timestamp rig frame (NVIDIA PhysicalAI does) must lift each
 box using the ego pose at *that box's* reference timestamp — see
 `NvidiaAdapter._agents`.
+
+**Boxes have to come often enough.** In open loop an actor is there for 0.2 s before and after each of
+its boxes (`metrics.agent_at`). If more than 0.4 s lie between two of them it vanishes in between, and
+nobody can run into it. For labels that are further apart, the adapter has to fill in the boxes between
+them. In closed loop AlpaSim does that itself, in a straight line.
 
 Whatever else a dataset has goes into the optional fields: camera calibration, a route, road
 edges, and the drive a clip was cut from (`clip_info`). What it lacks stays `None`. Labels that
@@ -263,6 +280,10 @@ them. Four things to know before reading a result:
   `outcome` stays empty otherwise.
 - **A drive that the simulator could not finish has no outcome.** It counts for nobody and has to be repeated.
 
+On four CPU cores, a drive takes about one second with a few other road users and just over two seconds with 80 (measured on
+computed drives, up to 240 scenes in one go). It leaves 1 to 7 MB behind, nearly all of it in `rollouts/`. These are AlpaSim's
+own logs, for its tools; nothing here reads them once the drive is scored, so they may be deleted when a run is complete.
+
 On the 60 synthetic clips, from the fourth second on for twelve seconds:
 
 | policy | clean | score | what it fails on |
@@ -283,7 +304,18 @@ policies and kept in `suites/<name>.json` together with a hash of every clip.
 ```bash
 python suites.py check                                  # suites and clips are what they were
 python suites.py build my-suite --dataset synthetic --level closed_loop_tracks --clips all
+python suites.py build gold-tracks --dataset nvidia --level closed_loop_tracks --clips gold.txt     # a clip id per line
 ```
+
+The clips of the Gold tier come from any of its views:
+
+```bash
+docker compose exec -T trino trino --output-format TSV \
+  --execute "SELECT DISTINCT clip_id FROM iceberg.nvidia_gold.camera" > gold.txt
+```
+
+`build` says what it has left out and why. It also says when the dataset does not tell which clips are from one drive, as
+NVIDIA's does not. Each clip then counts as a drive of its own, and every verdict on the suite repeats that note.
 
 | suite | level | cases |
 |---|---|---|
@@ -342,9 +374,10 @@ The verdict is `pass`, `fail` or `inconclusive`. The last is the usual one with 
 | 400 | 8 points | 93% |
 | 940 | 5 points | 98% |
 
-(Computed exactly, for two policies that differ on 30% of the drives. If they differ on 10%, 100 drives do for 72% and 150
-for 92%.) A policy that is worse by the margin passes in at most 2.5% of all tries. `gate.interval` says how that is
-achieved, and `tests/audit/test_gate.py` computes it. Clips from one drive count as one, however many there are.
+These are exact values for two policies that differ on 30% of the drives. The less they differ, the fewer drives it takes: at
+10%, an equally good policy passes in 72% of tries with 100 drives, and in 92% with 150. A policy that is worse by the margin
+passes in at most 2.5% of all tries. `gate.interval` says how that is achieved, and `tests/audit/test_gate.py` computes it.
+Clips from one drive count as one, however many there are.
 
 **In Iceberg.** `run_suite.py` and `gate.py` only write files. One job lands whatever is new in their folder:
 

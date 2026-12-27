@@ -17,6 +17,7 @@ Time is integer microseconds on a single per-clip clock.
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 import math
 from dataclasses import dataclass, field
@@ -95,6 +96,32 @@ class ClipInfo:
     recorded_at: Optional[str] = None   # ISO 8601
 
 
+class Times(Sequence):
+    """The times of a list of states or boxes, so that bisect can search in it (before Python 3.10, it takes no key)."""
+    __slots__ = ("_items",)
+
+    def __init__(self, items):
+        self._items = items
+
+    def __len__(self):
+        return len(self._items)
+
+    def __getitem__(self, i):
+        return self._items[i].t_us
+
+
+def nearest(items: Sequence, t_us: int):
+    """The one of `items` that is closest to `t_us`, or None if there are none. They are sorted by time. Of two that are
+    as close the earlier one, and of several with the same time the first one."""
+    if not items:
+        return None
+    times = Times(items)
+    i = bisect.bisect_left(times, t_us)
+    if i == len(items) or (i > 0 and t_us - times[i - 1] <= times[i] - t_us):
+        i = bisect.bisect_left(times, times[i - 1])
+    return items[i]
+
+
 @dataclass
 class Scenario:
     """One clip: ego trajectory, agent tracks, and the ego footprint."""
@@ -128,9 +155,7 @@ class Scenario:
     cameras: Dict[str, Camera] = field(default_factory=dict)
 
     def ego_at(self, t_us: int) -> Optional[EgoState]:
-        if not self.ego:
-            return None
-        return min(self.ego, key=lambda e: abs(e.t_us - t_us))
+        return nearest(self.ego, t_us)
 
     def span_us(self) -> Tuple[int, int]:
         return (self.ego[0].t_us, self.ego[-1].t_us) if self.ego else (0, 0)
@@ -189,7 +214,9 @@ class Observation:
     dataset: str
     t0_us: int
     ego_history: List[EgoState]               # up to and including t0
-    agent_history: Dict[str, List[AgentBox]]  # up to and including t0
+    # Up to and including t0. A track that has ended is still here: its last box says where somebody
+    # was, so look at its t_us before you brake for it (policies.ReactiveIDM.MAX_BOX_AGE_US).
+    agent_history: Dict[str, List[AgentBox]]
     ego_length: float
     ego_width: float
     horizon_s: float
@@ -328,7 +355,8 @@ class DatasetAdapter(Protocol):
         ...
 
     def clip_info(self, clip_id: str) -> ClipInfo:
-        """Optional. The drive a clip belongs to, its part of the dataset, place and time."""
+        """The drive a clip belongs to, its part of the dataset, place and time: ClipInfo() if the
+        dataset says none of it."""
         ...
 
     def sensor_reader(self, clip_id: str, max_t_us: int) -> Optional["SensorReader"]:

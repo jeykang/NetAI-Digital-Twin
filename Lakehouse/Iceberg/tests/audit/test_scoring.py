@@ -40,6 +40,20 @@ def _start():
     return Pose(0, 0.0, 0.0, 0.0)
 
 
+def test_the_nearest_state_is_the_one_that_a_look_at_all_of_them_finds(evaluation):
+    import random
+
+    from scenario import EgoState, nearest
+
+    expect(nearest([], 5) is None, "there is none")
+    for seed in range(200):
+        pick = random.Random(seed)
+        times = sorted(pick.randrange(60) for _ in range(pick.randrange(1, 12)))        # some of them twice
+        states = [EgoState(t, i, 0.0, 0.0, 0.0, 0.0) for i, t in enumerate(times)]
+        for t in range(-3, 64):
+            expect(nearest(states, t) is min(states, key=lambda e: abs(e.t_us - t)), f"{times} at {t}")
+
+
 @pytest.mark.parametrize("where", [3.75, 11.25, 56.25], ids=["before-the-first", "between", "last"])
 def test_contact_between_two_waypoints_counts(evaluation, where):
     from metrics import no_collision

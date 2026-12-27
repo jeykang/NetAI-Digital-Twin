@@ -86,7 +86,7 @@ jobs:
           evaluation/alpasim/install_runtime.sh "$RUNNER_TEMP/alpasim"
           echo "ALPASIM_PYTHON=$RUNNER_TEMP/alpasim/venv/bin/python" >> "$GITHUB_ENV"
       - name: pytest (closed loop)
-        run: pytest tests/audit/test_closed_loop.py tests/audit/test_run_suite.py -q -n 2
+        run: pytest tests/audit/test_closed_loop.py tests/audit/test_run_suite.py tests/audit/test_nvidia_layout.py -q -n 2
       - name: a better policy passes
         run: python evaluation/gate.py synthetic --expect pass
       - name: a worse one does not

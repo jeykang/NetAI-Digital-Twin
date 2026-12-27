@@ -15,6 +15,10 @@ What differs from the clip (AlpaSim 0.224.0, commit ALPASIM_COMMIT):
   * The path goes on after the clip, along the route. AlpaSim makes the route that it sends to a
     policy from the recorded path. Ending it with the clip would tell every policy where the recorded
     driver stopped. The points after the clip carry times at which nobody drives any more.
+  * Nobody disappears for a while. Where a track has a gap, AlpaSim moves its owner in a straight
+    line from one box to the next. In open loop, they are gone from 0.2 s after the one box until
+    0.2 s before the next (metrics.agent_at). Before its first box and after its last one, nobody is
+    there, as in open loop.
 
 The uuid of a scene follows from its content: a rollout names it, and a scene that has changed has
 another one.
@@ -70,7 +74,8 @@ def span_us(sc: Scenario) -> Tuple[int, int]:
 def _path(sc: Scenario) -> Tuple[List[tuple], int]:
     """[(t_us, x, y, yaw)] of the vehicle, and how many of them belong to span_us(). What has been
     recorded after that is the best route there is, and the route of the dataset the next best."""
-    path = [(e.t_us, e.x, e.y, e.yaw) for e in sc.ego if e.t_us <= span_us(sc)[1]]
+    until = span_us(sc)[1]
+    path = [(e.t_us, e.x, e.y, e.yaw) for e in sc.ego if e.t_us <= until]
     n, onward = len(path), 0.0
     for e in sc.ego[n:]:
         step = math.dist(path[-1][1:3], (e.x, e.y))

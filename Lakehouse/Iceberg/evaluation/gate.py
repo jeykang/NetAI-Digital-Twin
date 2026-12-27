@@ -248,7 +248,8 @@ def decide(gate: dict, *, runs: str = run_suite.RUNS, baseline: Optional[dict] =
     out = {"gate": gate["name"], "sha256": registered["sha256"], "registered_at": registered["at"], "verdict": "stopped",
            "why": None, "suite": gate["suite"], "suite_sha256": gate["suite_sha256"], "level": suite["level"],
            "baseline_policy": gate["baseline"], "candidate_policy": gate["candidate"], "seeds": gate["seeds"],
-           "runs": {}, "screen": None, "result": None, "situations": {}, "remarks": [], "earlier": [], "finished_at": None}
+           "runs": {}, "screen": None, "result": None, "situations": {},
+           "remarks": [suite["note"]] if suite.get("note") else [], "earlier": [], "finished_at": None}
 
     def drive(role: str, name: str, suite: dict, **more) -> dict:
         done = run_suite.run(suite, name, seeds=gate["seeds"], runs=runs, **{**places, **where.get(role, {}), **more})

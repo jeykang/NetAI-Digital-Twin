@@ -121,6 +121,7 @@ def test_the_five_kinds_are_what_they_say(clips):
 
 
 def test_the_adapter_keeps_to_the_contract(evaluation, clips):
+    pytest.importorskip("pyarrow")                              # adapters.py needs it
     import adapters
 
     adapter = adapters.get_adapter("synthetic")

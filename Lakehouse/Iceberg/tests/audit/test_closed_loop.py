@@ -489,8 +489,17 @@ def test_a_drive_can_be_repeated_and_does_not_depend_on_where_the_clip_lies(alpa
 
 
 PROBES = '''
+import json, pathlib
 import numpy as np
 from policies import Policy
+
+class Notes(Policy):
+    """Drives straight on and writes down whose boxes it is shown, and from when the last one is."""
+    name = "notes"
+    def plan(self, obs):
+        with open(pathlib.Path(__file__).with_name("shown.jsonl"), "a") as fh:
+            print(json.dumps([obs.t0_us, {track: boxes[-1].t_us for track, boxes in obs.agent_history.items()}]), file=fh)
+        return [(8.0 * obs.dt_s * (k + 1), 0.0) for k in range(obs.n_steps)]
 
 class Gives(Policy):
     """Drives straight on until something is wrong with it, which depends on the clip."""
@@ -516,12 +525,45 @@ class Looks(Policy):
         frames = obs.sensors.frames("camera_front", wanted)
         if len(frames) != 3:
             raise ValueError(f"{len(frames)} images")
-        import os, pathlib
         target = pathlib.Path(__file__).with_name("seen.npz")
         if not target.exists():
             np.savez(target, images=np.array(frames), t0_us=obs.t0_us, times=obs.sensors.frame_times("camera_front", wanted))
         return [(8.0 * obs.dt_s * (k + 1), 0.0) for k in range(obs.n_steps)]
 '''
+
+
+def test_the_others_are_there_while_they_have_labels(alpasim, adapter, tmp_path):
+    """In a real dataset, few tracks cover the whole clip. In synthetic.py all of them do."""
+    import closed_loop
+    from scenario import AgentBox
+
+    labelled = {"whole": [(10, 200)], "late": [(80, 200)], "early": [(10, 70)], "gap": [(10, 70), (100, 200)], "once": [(90, 90)],
+                "before": [(10, 20)], "after": [(180, 200)]}           # from one tenth of a second to another
+
+    class Partial:
+        name = "synthetic"
+
+        def load(self, clip_id):
+            sc = adapter.load("lead-05")                # beside the road, each 10 m further on, at 1 m/s
+            return dataclasses.replace(sc, clip_id=clip_id, agents={track: [
+                AgentBox(t * 100_000, track, sc.ego[0].x + 60 + 10 * n + t / 10, 12.0, 0.0, 4.5, 1.9, "car")
+                for first, last in parts for t in range(first, last + 1)] for n, (track, parts) in enumerate(labelled.items())})
+
+    (tmp_path / "probes.py").write_text(PROBES)
+    row = alpasim("probes:Notes", [_case("partial")], Partial())["partial"]
+    sc = Partial().load("partial")
+    _, boxes = closed_loop._in_clip(sc, TAKEOVER_US, str(tmp_path / row["drive"]))
+    there = {track: (b[0].t_us // 100_000, b[-1].t_us // 100_000, len(b)) for track, b in boxes.items()}
+    expect(there == {"whole": (30, 170, 141), "late": (80, 170, 91), "early": (30, 70, 41), "gap": (30, 170, 141), "once": (90, 90, 1)}, f"{there}")
+    # Where labels are missing in between, AlpaSim moves the car on in a straight line.
+    for track, found in boxes.items():
+        start = sc.agents[track][0]
+        apart = max(abs(b.x - start.x - (b.t_us - start.t_us) / 1e6) for b in found)
+        expect(apart < 2e-3, f"{track} is {apart} m from where it was or must have been")
+    shown = {t: last for t, last in map(json.loads, (tmp_path / "shown.jsonl").read_text().splitlines())}
+    expect("late" not in shown[7_900_000] and shown[8_000_000]["late"] == 8_000_000 and "after" not in shown[16_900_000], f"{shown[8_000_000]}")
+    # AlpaSim shows a policy everybody whom it has shown before, as the evaluator does in open loop. The time of the box tells.
+    expect(shown[16_900_000]["early"] == 7_000_000 and shown[16_900_000]["whole"] == 16_900_000, f"{shown[16_900_000]}")
 
 
 def test_a_policy_that_fails_ends_its_own_drive_only(alpasim, tmp_path):

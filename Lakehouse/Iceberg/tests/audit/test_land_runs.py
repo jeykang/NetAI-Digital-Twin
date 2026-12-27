@@ -79,7 +79,29 @@ def test_what_is_landed_is_what_was_run(lakehouse, three_runs, suite, driven):  
            == {"replay_human": "replay_human", "constant_velocity": "constant_velocity"}, "policies")
 
 
+def test_nothing_that_a_suite_says_is_left_behind(lakehouse, evaluation, pretend):
+    import run_suite
+    import suites
+    from nvidia_ingestion.land_runs import SUITE
+    from scenario import ClipInfo
+    from synthetic import SyntheticAdapter
+
+    class NoDrives(SyntheticAdapter):
+        def clip_info(self, clip_id):
+            return ClipInfo()
+
+    pretend()
+    for level in ("open_loop", "closed_loop_tracks"):
+        suite = suites.build(NoDrives(), level, level, CLIPS)
+        run_suite.run(suite, "replay_human", runs=lakehouse.runs)
+        unknown = set(suite) - {"name", "sha256"} - set(SUITE)
+        expect(not unknown and suite["note"] == suites.NO_DRIVES, f"eval.suite has no column for {unknown}")
+    lakehouse.land()
+    expect([r["note"] for r in lakehouse.rows("suite")] == [suites.NO_DRIVES] * 2, f"{lakehouse.rows('suite')}")
+
+
 def test_landing_a_run_again_changes_only_its_own_rows(lakehouse, three_runs, suite, driven, monkeypatch):  # noqa: F811
+    import evaluator
     import run_suite
 
     tables = ("run", "decision", "rollout", "suite", "suite_case", "policy")
@@ -93,8 +115,8 @@ def test_landing_a_run_again_changes_only_its_own_rows(lakehouse, three_runs, su
         old = three_runs[name]
         shutil.rmtree(old["folder"])
         with monkeypatch.context() as m:
-            real = run_suite._judged
-            m.setattr(run_suite, "_judged", lambda row: {**real(row), "score": 0.125})
+            real = evaluator.judged
+            m.setattr(evaluator, "judged", lambda row: {**real(row), "score": 0.125})
             m.setattr(run_suite.provenance, "now", lambda: "2027-01-01T00:00:00Z")
             new = run_suite.run(on, "constant_velocity", runs=lakehouse.runs)
         expect(new["run_id"] == old["run_id"], "test setup")

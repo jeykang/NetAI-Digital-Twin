@@ -75,6 +75,17 @@ REASONS = {
 # it is hard.
 ERRORS = frozenset({"clip_failed", "plan_failed", "bad_plan", "score_failed", "simulation_failed"})
 POLICY_FAULTS = frozenset({"plan_failed", "no_plan", "short_plan", "bad_plan"})
+
+
+def judged(row: dict) -> dict:
+    """The row of a case with `failed` and `score`, which mean the same in open and in closed loop. What the
+    policy does wrong counts as failed. If something else has kept the case from being scored, nobody can tell."""
+    if row["status"] == "scored":
+        return row if "failed" in row else {**row, "failed": row["nc"] < 1.0, "score": row["mf_pdms"]}
+    fault = row["reason"] in POLICY_FAULTS
+    return {**row, "failed": True if fault else None, "score": 0.0 if fault else None}
+
+
 # How far a recording may end before the horizon: the same time metrics.agent_at bridges.
 COVERAGE_SLACK_US = 200_000
 

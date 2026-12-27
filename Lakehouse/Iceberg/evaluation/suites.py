@@ -43,6 +43,8 @@ FOLDER = os.path.join(HERE, "suites")
 REASONS = {**evaluator.REASONS, "recorded_failure": "the recorded drive itself fails here"}     # not to take a clip
 # The longest plan of a policy with a sheet is 6.4 s, the longest history 3.5 s of images.
 HORIZON_S, HISTORY_S = 6.4, 3.5
+NO_DRIVES = ("the dataset does not say which clips are from one drive, so each counts as a drive of its own. "
+             "If some of them share a drive, a verdict is less certain than it says")
 
 
 class SuiteError(ValueError):
@@ -76,8 +78,9 @@ def _pose_before(sc: Scenario, t_us: int) -> int:
 
 
 def _decisions(sc: Scenario, suite: dict):
-    """The open-loop cases of a clip as a list, or (reason, detail)."""
-    images = bool(sc.cameras)
+    """The open-loop cases of a clip as a list, or (reason, detail). Where a clip has images, they are there
+    for every case, so that policies that need them get the same cases as those that do not."""
+    images = sc.sensor_span_us() is not None
     times = evaluator.decision_times(sc, require_sensors=images, horizon_s=suite["horizon_s"],
                                      history_s=suite["history_s"])
     if not times:
@@ -118,8 +121,10 @@ def build(adapter, name: str, level: str, clips: Sequence[str], *, title: str = 
         if isinstance(cases, tuple):
             suite["left_out"].append({"clip_id": clip_id, "reason": cases[0], "detail": cases[1]})
             continue
-        info = adapter.clip_info(clip_id)
-        suite["clips"][clip_id] = {"drive": info.drive_id or clip_id, "situation": sc.meta.get("kind"), "content": content(sc)}
+        drive = adapter.clip_info(clip_id).drive_id
+        if drive is None:
+            suite["note"] = NO_DRIVES
+        suite["clips"][clip_id] = {"drive": drive or clip_id, "situation": sc.meta.get("kind"), "content": content(sc)}
         suite["cases"] += cases
     if not suite["cases"]:
         raise SuiteError(f"none of {len(clips)} clips has a case: {suite['left_out'][:3]}")
@@ -188,9 +193,13 @@ def cases_of(suite: dict) -> List[dict]:
 def _count(suite: dict) -> str:
     left = collections.Counter(x["reason"] for x in suite["left_out"])
     drives = {c["drive"] for c in suite["clips"].values()}
-    return (f"{suite['name']}: {len(suite['cases'])} cases of {len(suite['clips'])} clips from {len(drives)} drives, "
-            f"{LEVELS[suite['level']]}, {suite['dataset']}, sha256 {suite['sha256'][:12]}" + (
-                "; left out: " + ", ".join(f"{n} x {REASONS[reason]}" for reason, n in left.most_common()) if left else ""))
+    blind = sum(suite["level"] == "open_loop" and case["episode_id"].endswith(":a") for case in suite["cases"])
+    return "\n  ".join(filter(None, [
+        f"{suite['name']}: {len(suite['cases'])} cases of {len(suite['clips'])} clips from {len(drives)} drives, "
+        f"{LEVELS[suite['level']]}, {suite['dataset']}, sha256 {suite['sha256'][:12]}" + (
+            "; left out: " + ", ".join(f"{n} x {REASONS[reason]}" for reason, n in left.most_common()) if left else ""),
+        suite.get("note"),
+        blind and f"{blind} cases have no images: a policy that needs some cannot complete a run on this suite"]))
 
 
 def main(arguments: Optional[Sequence[str]] = None):

@@ -34,3 +34,14 @@ def test_a_skip_nobody_has_allowed_is_a_failure(tmp_path, line):
     expect(passes(None), "on a developer's machine, a test may be skipped")
     expect(passes("pyspark|a_package"), "a skip that is allowed counts as failed")
     expect(not passes("pyspark") and not passes(""), "a test that is switched off goes unseen")
+
+
+def test_what_needs_alpasim_is_run_where_it_is_installed():
+    """All other jobs may skip these tests. A file that is missing here would never run, and nobody would see it."""
+    import yaml
+
+    workflow = yaml.safe_load((LAKEHOUSE.parents[1] / ".github/workflows/lakehouse-ci.yml").read_text(encoding="utf-8"))
+    run = " ".join(step.get("run", "") for step in workflow["jobs"]["proving-ground"]["steps"]).split()
+    need = {f"tests/audit/{path.name}" for path in (LAKEHOUSE / "tests/audit").glob("test_*.py")
+            if "ALPASIM_PYTHON" in path.read_text(encoding="utf-8")} - {"tests/audit/test_ci.py"}
+    expect(len(need) >= 3 and need <= set(run), f"not in the job proving-ground: {need - set(run)}")

@@ -201,6 +201,28 @@ def test_what_can_change_a_score_makes_another_run(suite, evaluation, tmp_path, 
     expect(isinstance(policies.load(sheet["code"]), policies.ReplayHuman), "the sheet is about another policy")
 
 
+def test_the_hash_of_the_code_covers_all_of_it_that_can_change_a_score(evaluation):
+    """A new module has to be put on one of the two sides."""
+    import ast
+
+    import provenance
+
+    here, seen, todo = LAKEHOUSE / "evaluation", set(), ["run_suite.py", *provenance.SCORING_CODE]
+    while todo:
+        name = todo.pop()
+        if name in seen or not (here / name).exists():
+            continue
+        seen.add(name)
+        for node in ast.walk(ast.parse((here / name).read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                todo += [f"{alias.name}.py" for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                todo.append(f"{node.module}.py")
+    # Suites and sheets have hashes of their own. run_suite.py hands out cases and writes down what comes back.
+    rest = {"provenance.py", "registry.py", "run_suite.py", "suites.py"}
+    expect(seen == {*provenance.SCORING_CODE, *rest}, f"on neither side: {seen - rest - set(provenance.SCORING_CODE)}")
+
+
 def test_failing_counts_and_what_the_evaluation_could_not_do_does_not(suite, tmp_path, monkeypatch, capsys):
     """An error of the policy is a failure. A missing image is none: the case is tried again."""
     import evaluator

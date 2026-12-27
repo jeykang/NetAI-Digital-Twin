@@ -44,7 +44,7 @@ RUN = {"run_id": "string", "suite": "string", "suite_sha256": "string", "dataset
        "plan_s": "double", "started_at": "string", "finished_at": "string", "record": "string"}
 SUITE = {"suite": "string", "suite_sha256": "string", "title": "string", "dataset": "string", "level": "string",
          "horizon_s": "double", "takeover_s": "double", "drive_s": "double", "history_s": "double", "clips": "bigint",
-         "cases": "bigint", "left_out": "string"}
+         "cases": "bigint", "left_out": "string", "note": "string"}
 SUITE_CASE = {"suite": "string", "suite_sha256": "string", "episode_id": "string", "clip_id": "string", "drive_id": "string",
               "situation": "string", "t0_us": "bigint", "takeover_us": "bigint", "clip_sha256": "string"}
 POLICY = {"policy": "string", "fingerprint": "string", "title": "string", "sheet": "string"}

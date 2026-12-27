@@ -24,7 +24,7 @@ from typing import Dict, FrozenSet, List, Optional, Sequence
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from scenario import AgentBox, EgoState, Scenario
+from scenario import AgentBox, ClipInfo, EgoState, Scenario, nearest
 from synthetic import SyntheticAdapter
 
 _C = "/mnt/netai-e2e/nvidia-physicalai-av-subset"
@@ -96,6 +96,10 @@ class NvidiaAdapter:
         return frozenset(withdrawn_clip_ids(self.root))
 
     # ── discovery ────────────────────────────────────────────────────────────
+    def clip_info(self, clip_id: str) -> ClipInfo:
+        """Nothing: the dataset does not say which clips were cut from one drive."""
+        return ClipInfo()
+
     _CLIP_CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".clip_list.json")
 
     def list_clips(self) -> Sequence[str]:
@@ -209,18 +213,12 @@ class NvidiaAdapter:
         d = self._labels(clip_id)
 
         by_t = {e.t_us: e for e in ego}
-        ts_sorted = sorted(by_t)
-
-        def ego_at(t: int) -> Optional[EgoState]:
-            if not ts_sorted:
-                return None
-            return by_t[min(ts_sorted, key=lambda x: abs(x - t))]
-
+        poses = [by_t[t] for t in sorted(by_t)]
         tracks: Dict[str, List[AgentBox]] = {}
         for i in range(len(d["timestamp_us"])):
             t = int(d["timestamp_us"][i])
             ref_t = int(d.get("reference_frame_timestamp_us", d["timestamp_us"])[i])
-            e = ego_at(ref_t)
+            e = nearest(poses, ref_t)
             if e is None:
                 continue
             ax, ay = float(d["center_x"][i]), float(d["center_y"][i])

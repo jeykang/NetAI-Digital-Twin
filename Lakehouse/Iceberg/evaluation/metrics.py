@@ -26,7 +26,7 @@ import math
 from dataclasses import dataclass
 from typing import Collection, Dict, List, Optional, Sequence
 
-from scenario import AgentBox, EgoState
+from scenario import AgentBox, Times
 
 # nuPlan/NAVSIM-derived comfort bounds. dt is 0.5 s here, so jerk is a coarse
 # finite difference — treat EC as an indicator, not a ride-quality measurement.
@@ -113,7 +113,7 @@ def agent_at(track: Sequence[AgentBox], t_us: int, win_us: int = 200_000) -> Opt
     called once per (pose, track, ttc-substep), so a linear min() dominated runtime."""
     if not track:
         return None
-    i = bisect.bisect_left(_TrackKeys(track), t_us)
+    i = bisect.bisect_left(Times(track), t_us)
     best = None
     for j in (i - 1, i, i + 1):
         if 0 <= j < len(track):
@@ -121,20 +121,6 @@ def agent_at(track: Sequence[AgentBox], t_us: int, win_us: int = 200_000) -> Opt
             if best is None or d < best[0]:
                 best = (d, track[j])
     return best[1] if best and best[0] <= win_us else None
-
-
-class _TrackKeys(Sequence):
-    """Timestamp view over a track, so bisect can search without materialising."""
-    __slots__ = ("_t",)
-
-    def __init__(self, track):
-        self._t = track
-
-    def __len__(self):
-        return len(self._t)
-
-    def __getitem__(self, i):
-        return self._t[i].t_us
 
 
 def _agent_velocity(track: Sequence[AgentBox], t_us: int) -> tuple:

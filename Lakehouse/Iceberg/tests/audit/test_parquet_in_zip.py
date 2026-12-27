@@ -45,5 +45,6 @@ def test_nobody_hands_arrow_a_python_file():
     experiments in planning/ are left as they were."""
     programs = [*LAKEHOUSE.glob("evaluation/*.py"), *LAKEHOUSE.glob("nvidia_ingestion/*.py"), *LAKEHOUSE.glob("planning/*_runner.py")]
     found = [f"{path.relative_to(LAKEHOUSE)}: {match.group()}" for path in programs for match in
-             re.finditer(r"\b(read_table|ParquetFile|ParquetDataset)\((io\.BytesIO|open|fh?|fp|handle|buf)\b", path.read_text())]
+             re.finditer(r"\b(read_table|ParquetFile|ParquetDataset)\((io\.BytesIO|open|fh?|fp|handle|buf)\b|BufferReader\((?!own\.getvalue)",
+                         path.read_text())]
     expect(len(programs) > 60 and not found, f"{found}")

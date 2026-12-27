@@ -291,6 +291,15 @@ def test_a_gate_goes_from_its_terms_to_a_verdict(written, decide):
     expect(done["remarks"] == ["route_idm: it may know the clips"] and not done["earlier"], f"{done['remarks']}")
 
 
+def test_a_verdict_repeats_what_makes_its_suite_uncertain(written, decide, monkeypatch):
+    import suites
+
+    terms, load = written(), suites.load
+    monkeypatch.setattr(suites, "load", lambda name: {**load(name), "note": suites.NO_DRIVES})
+    done, _ = decide(terms, {"constant_velocity": 0.8})
+    expect(done["verdict"] == "pass" and done["remarks"] == [suites.NO_DRIVES, "route_idm: it may know the clips"], f"{done['remarks']}")
+
+
 def test_what_is_measured_depends_on_how_often_the_baseline_fails(written, decide):
     often, _ = decide(written(), {"constant_velocity": 0.10})
     expect(often["result"]["measure"] == "failed" and often["result"]["margin"] == 0.10, f"{often['result']}")

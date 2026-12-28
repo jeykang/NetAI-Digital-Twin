@@ -81,7 +81,6 @@ class NvidiaAdapter:
         self.root = root
         self._chunk_of: Dict[str, str] = {}
         self._dims: Dict[str, dict] = {}
-        self._lenses: Dict[str, dict] = {}
         self._blocked = self._read_blocked()
 
     def blocked(self) -> FrozenSet[str]:
@@ -314,25 +313,23 @@ class NvidiaAdapter:
     def _cameras(self, clip_id: str) -> Dict[str, Camera]:
         """The cameras of the clip's vehicle, as far as their calibration is there. Places are counted from the ground
         below the rear axle."""
-        ch = self._chunk(clip_id)
-        if ch is not None and ch not in self._lenses:
-            lenses, places = (f"{self.root}/calibration/{what}/{what}.chunk_{ch}.parquet" for what in ("camera_intrinsics", "sensor_extrinsics"))
-            table = self._lenses[ch] = {}
-            if os.path.exists(lenses) and os.path.exists(places):
-                at = {(r["clip_id"], r["sensor_name"]): r for r in pq.read_table(places).to_pylist()}
-                for r in pq.read_table(lenses).to_pylist():
-                    clip, name = r["clip_id"], r["camera_name"]
-                    if (clip, name) in at:
-                        place = at[clip, name]
-                        q = [place[k] for k in ("qx", "qy", "qz", "qw")]
-                        bends = {way: [r.get(f"{short}_poly_{n}") for n in range(5)] for way, short in (("to_pixels", "fw"), ("to_angle", "bw"))}
-                        try:
-                            table.setdefault(clip, {})[name] = ftheta(
-                                name, int(r["width"]), int(r["height"]), r["cx"], r["cy"], [place[k] for k in "xyz"], [v / math.hypot(*q) for v in q],
-                                **{way: bend for way, bend in bends.items() if None not in bend})
-                        except ValueError as exc:       # then only this camera is without a calibration
-                            print(f"[adapter] {clip}: {exc}", flush=True)
-        return self._lenses.get(ch, {}).get(clip_id, {})
+        def rows(what):         # of this clip only: over the whole dataset, those of all clips would fill the memory
+            path = f"{self.root}/calibration/{what}/{what}.chunk_{self._chunk(clip_id)}.parquet"
+            return pq.read_table(path, filters=[("clip_id", "==", clip_id)]).to_pylist() if os.path.exists(path) else []
+
+        found, places = {}, {r["sensor_name"]: r for r in rows("sensor_extrinsics")}
+        for r in rows("camera_intrinsics"):
+            name, place = r["camera_name"], places.get(r["camera_name"])
+            if place is None:
+                continue
+            q = [place[k] for k in ("qx", "qy", "qz", "qw")]
+            bends = {way: [r.get(f"{short}_poly_{n}") for n in range(5)] for way, short in (("to_pixels", "fw"), ("to_angle", "bw"))}
+            try:
+                found[name] = ftheta(name, int(r["width"]), int(r["height"]), r["cx"], r["cy"], [place[k] for k in "xyz"], [v / math.hypot(*q) for v in q],
+                                     **{way: bend for way, bend in bends.items() if None not in bend})
+            except ValueError as exc:       # then only this camera is without a calibration
+                print(f"[adapter] {clip_id}: {exc}", flush=True)
+        return found
 
     def sensor_span(self, clip_id: str, camera: str = front_camera):
         """(first, last) camera timestamp for a clip, from the .timestamps sidecar."""

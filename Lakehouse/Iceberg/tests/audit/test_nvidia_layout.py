@@ -104,7 +104,7 @@ def test_the_cameras_are_those_of_the_calibration_files(files, capsys):
     adapter, _, _ = files
     first, second, third = list(CLIPS)[:3]
     expect(adapter.load(first).cameras == {}, "there are no files with a calibration yet")
-    adapter, usual = type(adapter)(), registry.camera_set("nvidia")
+    usual = registry.camera_set("nvidia")
 
     def lens(clip, name, row):
         if clip == second and name == "camera_front_wide_120fov":           # only the way back, from pixels to the angle
@@ -118,7 +118,7 @@ def test_the_cameras_are_those_of_the_calibration_files(files, capsys):
             return {k: v for k, v in row.items() if "poly" not in k}
         return None if clip == third and name == "camera_front_wide_120fov" else row
 
-    nvidia_files.write_calibration(adapter.root, CLIPS, usual, lens)
+    nvidia_files.write_calibration(adapter.root, CLIPS, usual, lens, lambda clip, name, row: None if (clip, name) == (third, "camera_rear_tele_30fov") else row)
     seen = np.array([[0.2, 0.1, 1.0], [-1.0, 0.3, 1.0], [0.0, -0.2, 1.0]])
     for name, camera in adapter.load(first).cameras.items():
         want = usual[name]
@@ -131,7 +131,8 @@ def test_the_cameras_are_those_of_the_calibration_files(files, capsys):
     expect(set(usual) - set(other) == {"camera_rear_tele_30fov"} and "the polynomial of its lens turns back within the image" in capsys.readouterr().out, f"{list(other)}")
     at = cameras.pixels(other["camera_front_wide_120fov"], np.array([[0.5, 0.0, 1.0]]))[0]
     expect(math.dist(at, (usual["camera_front_wide_120fov"].cx + 450.0, usual["camera_front_wide_120fov"].cy)) < 2.0, f"{at}")
-    expect(set(usual) - set(adapter.load(third).cameras) == {"camera_front_wide_120fov", "camera_front_tele_30fov"}, "two are missing in the files")
+    expect(set(usual) - set(adapter.load(third).cameras) == {"camera_front_wide_120fov", "camera_front_tele_30fov", "camera_rear_tele_30fov"},
+           "two have no lens in the files, and one has no place")
 
 
 def test_a_policy_with_a_camera_of_its_own_drives_by_their_videos(files, tmp_path, monkeypatch):

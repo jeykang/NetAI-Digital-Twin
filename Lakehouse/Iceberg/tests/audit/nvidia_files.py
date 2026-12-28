@@ -81,8 +81,8 @@ def write_lidar(root, clips):
                    os.path.join(folders[1], "sensor_extrinsics.chunk_0001.parquet"))
 
 
-def write_calibration(root, clips, cameras, lens=lambda clip, camera, row: row):
-    """The lenses and places of {name: Camera} on the vehicles of all clips. `lens` may change a row, or leave it out with None."""
+def write_calibration(root, clips, cameras, lens=lambda clip, camera, row: row, place=lambda clip, camera, row: row):
+    """The lenses and places of {name: Camera} on the vehicles of all clips. `lens` and `place` may change a row, or leave it out with None."""
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -92,7 +92,8 @@ def write_calibration(root, clips, cameras, lens=lambda clip, camera, row: row):
             row = {"clip_id": clip, "camera_name": name, "width": float(c.width), "height": float(c.height), "cx": c.cx, "cy": c.cy,
                    **{f"fw_poly_{n}": v for n, v in enumerate([0.0, c.fx, *(c.fx * k for k in c.distortion[:3])])}}
             lenses.append(lens(clip, name, row))
-            places.append({"clip_id": clip, "sensor_name": name, **dict(zip(("qx", "qy", "qz", "qw"), c.rotation)), **dict(zip("xyz", c.position))})
+            row = {"clip_id": clip, "sensor_name": name, **dict(zip(("qx", "qy", "qz", "qw"), c.rotation)), **dict(zip("xyz", c.position))}
+            places.append(place(clip, name, row))
     for what, rows in (("camera_intrinsics", lenses), ("sensor_extrinsics", places)):
         folder = os.path.join(root, "calibration", what)
         os.makedirs(folder, exist_ok=True)

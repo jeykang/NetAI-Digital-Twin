@@ -383,6 +383,9 @@ dataset that were fetched before 28 December 2026 lack it. This adds it without 
 python cluster/fetch_slice_local.py --manifest cluster/slice_manifest_nurec.json --out .av_slice_nurec --calibration-only
 ```
 
+The cameras are part of what a suite holds on to. So one that was made from NVIDIA's data before then is refused as changed:
+build it again under another name.
+
 **What it has been tried on:**
 
 - **Drawings** of 15 computed drives, for which the right view is known, with five cameras of nuPlan and NVIDIA (225 images). On an

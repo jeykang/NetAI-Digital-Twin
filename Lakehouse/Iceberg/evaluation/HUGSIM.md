@@ -77,10 +77,11 @@ below).
   background collision in HUGSIM, where every non-road Gaussian is an obstacle; in AlpaSim
   it is off-road, since scenery has no collision geometry there. Compare *where* and *when*
   a policy fails (distance driven, sim time), not the metric names.
-- The camera a policy gets is part of the simulator setup. AlpaSim feeds VaVAM the 120°
-  f-theta front-wide image, as NVIDIA configured it. HUGSIM renders pinhole views from a
-  rig file, and the nuScenes rig's 65° front camera changed VaVAM's behaviour on our clip
-  (below).
+- The camera a policy gets is part of the simulator setup. By its published settings, AlpaSim 0.134.0
+  gives VaVAM the view of nuPlan's front camera, which is 72° wide. (Corrected 2026-12-28: this used to say
+  NVIDIA's 120° f-theta image. See [below](#same-policy-same-clip-vavam-in-alpasim-and-hugsim-2026-10-01).)
+  HUGSIM renders pinhole views from a rig file, and the nuScenes rig's 65° front camera changed VaVAM's
+  behaviour on our clip (below).
 - Research code (a few dozen commits, a competition release); no aarch64 or CUDA 12+ build.
 - Reconstruction quality is below NuRec's on the one clip measured: 26.4 dB held-out PSNR
   with LiDAR seeding (25.5 without) against NuRec's 29.5, with different splits and
@@ -230,6 +231,22 @@ whose NCore store still has its decoded camera streams).
 
 ## Same policy, same clip: VaVAM in AlpaSim and HUGSIM (2026-10-01)
 
+> **Correction (2026-12-28): in AlpaSim, VaVAM most likely had another camera than this page says.**
+> The page takes it for NVIDIA's 120° f-theta camera. AlpaSim 0.134.0, which these runs used, puts nuPlan's
+> front camera in its place, under the same name: 1545 px focal length for 1920 px, with distortion, which
+> sees 72° ([settings](https://github.com/NVlabs/alpasim/blob/68709245a5dc0f2eda4f8cb2c3aa8cbdfa913043/src/wizard/configs/driver/vavam_configs.yaml), on which the drivers `vavam` and
+> `harness` build). [The runtime](https://github.com/NVlabs/alpasim/blob/68709245a5dc0f2eda4f8cb2c3aa8cbdfa913043/src/runtime/alpasim_runtime/camera_catalog.py)
+> asks the renderer for that lens. Up to version 0.111.0, the one published before, it was NVIDIA's.
+>
+> *To confirm it:* `generated-user-config-0.yaml` in the folder of a run says it under `extra_cameras`. An
+> `opencv_pinhole` with 1545 px is nuPlan's lens.
+>
+> *What it changes:* HUGSIM's 100° view was then compared with a 72° one. So the inputs were not comparable,
+> and with its 65° view, which is the closer one, HUGSIM gives another outcome than AlpaSim. That "the
+> camera matters more than the simulator" holds within HUGSIM (65° against 100°), but not for the two
+> simulators. The [nine clips](#the-nine-twin-clips-in-hugsim-2026-10-06-running) were also driven with 100°.
+> For a repetition, `cameras.py` can turn HUGSIM's images into what nuPlan's camera would show.
+
 **The clip.** ac73935a is a one-lane work zone on a winding mountain road. A temporary
 signal ("STOP HERE ON RED") stands before an excavator, a portable toilet and barrels that
 close the right lane. The recorded driver waits ~6.5 s at red, passes the work zone in the
@@ -275,12 +292,13 @@ box-centre height for the scenario. `ac73935a-rec-02.yaml` replays the same four
 in their own appearance; they render soft from behind, a view no training camera had. A second rig,
 `configs/pai_camera_front100.yaml`, keeps the nuScenes rig but widens CAM_FRONT to a
 100° pinhole. That is the widest view the reconstruction was trained on, and the closest
-pinhole stand-in for the 120° f-theta image AlpaSim gives VaVAM.
+pinhole stand-in for the 120° f-theta image AlpaSim gives VaVAM (which it most likely did not: see the
+correction above).
 
 | simulator · scene · front camera | scenario | policy | outcome | distance driven, sim time |
 |---|---|---|---|---|
-| AlpaSim · NVIDIA's NuRec scene · 120° f-theta | recorded route + traffic | VaVAM, 3 rollouts (original, exact repeat, PNG images) | passes the work zone in the opposing lane; first off-road on the left bend | **37.6 / 38.4 / 42.7 m**; 9.0–9.5 s |
-| AlpaSim · our NuRec twin · 120° f-theta | same | VaVAM, 1 rollout | same; first off-road on the bend | 60.1 m; 11.5 s |
+| AlpaSim · NVIDIA's NuRec scene · 120° f-theta (most likely 72°, see the correction) | recorded route + traffic | VaVAM, 3 rollouts (original, exact repeat, PNG images) | passes the work zone in the opposing lane; first off-road on the left bend | **37.6 / 38.4 / 42.7 m**; 9.0–9.5 s |
+| AlpaSim · our NuRec twin · 120° f-theta (most likely 72°) | same | VaVAM, 1 rollout | same; first off-road on the bend | 60.1 m; 11.5 s |
 | HUGSIM · our HUGS reconstruction · 100° pinhole | rec-00 | VaVAM, 5 seeds | passes the work zone in the opposing lane; runs wide on the left bend into the barrier (collision; DAC falls to 0.62–0.67), 5/5 | **37.0–37.9 m** (4 seeds), 46.1 m (1); 5.25–6.0 s |
 | HUGSIM · same · 65° pinhole (nuScenes rig) | rec-00 | VaVAM, 5 seeds | holds the closed right lane; collision with the work-zone equipment, 5/5 | 20.9–22.2 m; 4.25–4.5 s |
 | HUGSIM · same · 65° | rec-01 | VaVAM, seed 0 | as rec-00 | 21.3 m; 4.25 s |
@@ -295,7 +313,8 @@ times. Front views at matched distances:
 `nurec/out/figures/vavam_alpasim_vs_hugsim_ac73935a.jpg`.
 
 What this shows, on one clip:
-- **With comparable inputs, the two simulators fail VaVAM at the same place.** HUGSIM with
+- **With comparable inputs, the two simulators fail VaVAM at the same place.** (The inputs were most likely not
+  comparable: see the correction above.) HUGSIM with
   a 100° front view puts the failure at 37–38 m in four of five seeds. AlpaSim on NVIDIA's
   scene puts it at 37.6–42.7 m over three rollouts. The scenes were reconstructed by
   different methods (HUGS from rectified views and monocular depth; NuRec from the full
@@ -408,7 +427,8 @@ sequence, logs and per-step timings in `runs/twin_queue/`):
    appearance (`configs/pai/<short>_lidar-rec-02.yaml`; on ac73935a it reproduces the hand-made
    `ac73935a-rec-02.yaml`, plus track 19, a 1.1 s passing car the hand-made file left out);
 6. VaVAM with seeds 0–4 on the 100° front view (`configs/pai_camera_front100.yaml`, the closest
-   pinhole stand-in for AlpaSim's 120° f-theta image), and constant velocity;
+   pinhole stand-in for AlpaSim's 120° f-theta image; most likely it was 72°, see the correction above),
+   and constant velocity;
 7. cleanup of what the same run created (temporary NCore store, checkpoints, depth, masks).
 
 **Comparison.** `rollouts.py` collects every AlpaSim and HUGSIM rollout into one table keyed by

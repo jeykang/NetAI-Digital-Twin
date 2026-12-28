@@ -42,22 +42,22 @@ POLICY = {
         "images": (IMAGES, None),
         "cameras": ({"*": {"looks": (LOOKS, NEEDED), "view_deg": ((*NUMBER, None), NEEDED),
                            "images": (int, NEEDED), "every_s": (NUMBER, NEEDED)}}, {}),
-        "lidar": (bool, False), "tracks": (bool, False), "route": (bool, False), "map": (bool, False),
-        "text": (bool, False), "recording": (bool, False)}, NEEDED),
+        "motion": (bool, False), "lidar": (bool, False), "tracks": (bool, False), "route": (bool, False),
+        "map": (bool, False), "text": (bool, False), "recording": (bool, False)}, NEEDED),
     "adapted": ([str], []),
     "returns": ({"horizon_s": ((*NUMBER, None), NEEDED), "step_s": ((*NUMBER, None), NEEDED)}, NEEDED),
     "closed_loop": ({"horizon_s": (NUMBER, NEEDED), "step_s": (NUMBER, NEEDED)}, None),
     "seeded": ((bool, None), None),
     "runs_on": ({"gpu_gb": ((*NUMBER, None), None), "python": (TEXT, None), "torch": (TEXT, None),
                  "arm": (TEXT, None)}, {}),
-    "trained_on": ([str], []), "seen": ({"*": str}, {}), "licence": (LICENCE, {}),
+    "trained_on": ([str], []), "seen": ({"*": str}, {}), "waived": ({"*": str}, {}), "licence": (LICENCE, {}),
     "sources": ([str], []), "notes": (TEXT, None)}
 DATASET = {
     "name": (str, NEEDED), "title": (str, NEEDED), "images": (IMAGES, None),
     "cameras": ({"*": {"looks": (LOOKS, NEEDED), "view_deg": (NUMBER, NEEDED), "width": (int, NEEDED),
                        "height": (int, NEEDED), "hz": (NUMBER, NEEDED)}}, {}),
     "lidar": (bool, False), "tracks": (bool, False), "route": (bool, False), "road_edges": (bool, False),
-    "map": (bool, False), "text": (bool, False), "renderer": (TEXT, None),
+    "map": (bool, False), "text": (bool, False), "renderer": (TEXT, None), "waived": ({"*": str}, {}),
     "licence": ({"name": (TEXT, None), "until": ((datetime.date, None), None)}, NEEDED),
     "sources": ([str], []), "notes": (TEXT, None)}
 # What a policy with a sheet that leaves it open is asked for in closed loop.

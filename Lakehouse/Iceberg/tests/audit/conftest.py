@@ -14,6 +14,15 @@ def evaluation(monkeypatch):
     monkeypatch.syspath_prepend(str(LAKEHOUSE / "evaluation"))
 
 
+@pytest.fixture(scope="session", autouse=True)
+def input_checks(tmp_path_factory):
+    """One place for the results of the input check (evaluation/check_inputs.py): every run asks for them, and most of the runs
+    here are about the same clips and policies."""
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("EVAL_CHECKS", str(tmp_path_factory.mktemp("checks")))
+        yield
+
+
 @pytest.fixture(scope="session")
 def local_spark(tmp_path_factory):
     sql = pytest.importorskip("pyspark.sql")

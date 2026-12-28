@@ -19,27 +19,27 @@ statements against each other, and asks the same for the mistakes that are easil
   own box        nobody is inside the ego, not even the ego itself
   classes        whoever walks counts as a vulnerable road user
   future         a sensor reader refuses what comes after the decision
-  cameras        size, rate and colours of the images as in the sheet
+  cameras        images can be read, with the size and at the rate of the sheet
   calibration    the road moves through the images as the ego's motion and the camera's calibration say
   timing         and does so at the time that the images are said to be of
   boxes seen     drawn boxes fill the ones that are projected into the image. Of photographs it saves pictures with
                  the boxes in them, for a person to look at
-  ground         the road lies at height zero in the lidar's cloud, and level
+  clouds         clouds of the lidar can be read, as points with x, y and z
+  ground         the road lies in them at height zero, and level
   lidar          the points of a vehicle lie in its box
   route          the recorded driver followed it, in its direction
   road edges     and did not cross them
 
 It has been tried on recordings of two public datasets with other sensors and conventions, Argoverse 2 and KITTI. With
 the right adapter nothing fails. Of 40 mistakes that were built into it one after the other, all were rejected on the
-first and 38 on the second: there, a camera that sits 0.33 m too low and images that are half a second old are "not
-measured" (README.md, "Input check").
+first and 39 on the second: there, images that are half a second old are "not measured" (README.md, "Input check").
 """
 from __future__ import annotations
 
 import collections
 import hashlib
 import math
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Collection, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 
@@ -52,6 +52,7 @@ CLIPS = 12                      # how many are looked at
 MOMENTS = 3                     # in each of them, for the sensors
 NEAR_M = 40.0                   # boxes further away are not placed well enough to say whether something stands
 STILL_M = 0.4                   # how far the places of something that stands may scatter
+LEVEL_DEG = 2.0                 # how far the road may lean in a cloud. In right ones of Argoverse 2 and KITTI it was up to 1.0
 OTHER_WAY = np.array([1.0, -1.0])       # y to the right
 
 
@@ -69,7 +70,7 @@ def _speed(d: Drive) -> dict:
 
     return {PROMISED: fits(d.v),
             "it were given in the vehicle's frame": fits(turned(d.yaw, d.v)),
-            "it had been turned out of the world's frame": fits(turned(-d.yaw, d.v)),
+            "it had been turned by the ego's heading once too often": fits(turned(-d.yaw, d.v)),
             "y pointed to the right": fits(d.v * OTHER_WAY),
             "x and y were exchanged": fits(d.v[:, ::-1]),
             "it were in km/h": fits(d.v / 3.6)}
@@ -195,8 +196,6 @@ def _standing(d: Drive) -> dict:
         "they had been placed with the ego's pose of 0.5 s later": lambda s, xy: d.placed(s, d.seen(s + 0.5, xy))}
     stands = {reading: [] for reading in readings}
     for s, xy, _, _ in d.tracks.values():
-        inside = (s >= d.s[0]) & (s <= d.s[-1])
-        s, xy = s[inside], xy[inside]
         if len(s) < FEW:
             continue
         for reading, move in readings.items():
@@ -318,11 +317,31 @@ def _road_edges(d: Drive) -> Optional[dict]:
 
 # ── sensors ──────────────────────────────────────────────────────────────────────────────
 
+class _Absent(Exception):
+    """A clip has nothing of what is asked for."""
+
+
+def _of_each(drives: Dict[str, Drive], ask: Callable) -> Tuple[Dict[str, object], Dict[str, str]]:
+    """({clip: ask(clip, drive)}, {clip: why it could not be read}), without the clips that have nothing (_Absent). A file
+    that is broken is a problem of its clip and no reason to look at no other."""
+    got, broken = {}, {}
+    for clip, d in drives.items():
+        try:
+            got[clip] = ask(clip, d)
+        except _Absent:
+            pass
+        except ImportError:
+            raise
+        except Exception as error:
+            broken[clip] = f"{type(error).__name__}: {error}"[:300]
+    return got, broken
+
+
 def _problems(check: str, claim: str, found: Dict[str, Optional[str]], clips: int) -> dict:
     """The answer where every clip has either a problem or none. One bad clip among many is a remark."""
     wrong = {clip: text for clip, text in found.items() if text}
     if not found:
-        return finding(check, NOT_MEASURED, f"nothing to look at in {clips} clips")
+        return finding(check, NOT_MEASURED, f"none of {clips} clips has any. Others may, and can be named (--clips)")
     if not wrong:
         return finding(check, PASSED, f"{claim} in {len(found)} clips")
     example = f"{next(iter(wrong))}: {next(iter(wrong.values()))}"
@@ -369,15 +388,15 @@ def _future(adapter, clip: str, d: Drive, sheet: dict) -> Optional[str]:
 
 
 def _camera(adapter, clip: str, d: Drive, name: str, form: dict) -> Optional[str]:
-    """What is not as the sheet says about a camera in a clip. LookupError when the clip has no images of it."""
+    """What is not as the sheet says about a camera in a clip."""
     t = d.moments(MOMENTS)[MOMENTS // 2]
     reader, every = adapter.sensor_reader(clip, t), 1e6 / form["hz"]
-    if reader is None or name not in reader.available():
-        raise LookupError(name)
+    if name not in reader.available():
+        raise _Absent
     back = [int(t - k * every / 3) for k in range(24)][::-1]
     times = list(reader.frame_times(name, back))
     if not times:
-        raise LookupError(name)
+        raise _Absent
     if any(a > b for a, b in zip(times, back)):
         return f"{name} gives images from after the time that was asked for"
     gap = np.median(np.diff(sorted(set(times)))) if len(set(times)) > 1 else math.inf
@@ -385,8 +404,11 @@ def _camera(adapter, clip: str, d: Drive, name: str, form: dict) -> Optional[str
         return f"{name} has an image every {gap / 1e6:.3g} s, the sheet says {every / 1e6:.3g} s"
     if t - times[-1] > 1.5 * every:
         return f"the last image of {name} is {(t - times[-1]) / 1e6:.2g} s old"
-    first, last = reader.frames(name, [back[0], back[-1]])
-    for image in (first, last):
+    images = list(reader.frames(name, [back[0], back[-1]]))
+    if len(images) != 2:
+        return f"{name} says when its images were taken, and gives {len(images)} of 2"
+    first, last = images
+    for image in images:
         if np.asarray(image).dtype != np.uint8 or np.shape(image) != (form["height"], form["width"], 3):
             return (f"{name} gives {np.asarray(image).dtype} images of {' x '.join(map(str, np.shape(image)))}, the sheet says "
                     f"uint8 of {form['height']} x {form['width']} x 3")
@@ -401,36 +423,39 @@ def _camera(adapter, clip: str, d: Drive, name: str, form: dict) -> Optional[str
 
 # ── lidar ────────────────────────────────────────────────────────────────────────────────
 
-def _road_height(cloud: np.ndarray) -> Tuple[Optional[float], float]:
-    """Where the road lies in a cloud, and how far it tilts from end to end or side to side, in metres. The road is
-    the layer with the most points near the vehicle."""
-    heights = {}
-    for end, x in (("ahead", 1), ("behind", -1)):
-        for side, y in (("left", 1), ("right", -1)):
-            z = cloud[(cloud[:, 0] * x > 4) & (cloud[:, 0] * x < 15) & (cloud[:, 1] * y > 0) & (cloud[:, 1] * y < 6)
-                      & (np.abs(cloud[:, 2]) < 4), 2]
-            if len(z) >= 50:
-                n, bins = np.histogram(z, np.arange(-4.0, 4.01, 0.1))
+def _road(cloud: np.ndarray) -> Optional[Tuple[float, float, float]]:
+    """Where the road lies in a cloud: its height, and by how many degrees it rises to the front and to the left. None if
+    there is none. The road is the layer with the most points, looked for ahead and behind on both sides."""
+    layers = {}
+    for x in (1, -1):
+        for y in (1, -1):
+            p = cloud[(cloud[:, 0] * x > 4) & (cloud[:, 0] * x < 15) & (cloud[:, 1] * y > 0) & (cloud[:, 1] * y < 6) & (np.abs(cloud[:, 2]) < 4)]
+            if len(p) >= 50:
+                n, bins = np.histogram(p[:, 2], np.arange(-4.0, 4.01, 0.1))
                 k = int((n[:-1] + n[1:]).argmax())
-                heights[end, side] = float(np.median(z[(z >= bins[k]) & (z < bins[k + 2])]))
-    if not heights:
-        return None, 0.0
-    tilt = max((abs(np.mean([h for k, h in heights.items() if k[n] == a]) - np.mean([h for k, h in heights.items() if k[n] == b]))
-                for n, a, b in ((0, "ahead", "behind"), (1, "left", "right"))), default=0.0) if len(heights) == 4 else 0.0
-    return float(np.median(list(heights.values()))), float(tilt)
+                layers[x, y] = np.median(p[(p[:, 2] >= bins[k]) & (p[:, 2] < bins[k + 2])], 0)
+    if not layers:
+        return None
+    rises = [0.0, 0.0]
+    if len(layers) == 4:
+        for axis in (0, 1):
+            one, other = (np.mean([p for place, p in layers.items() if place[axis] == side], 0) for side in (1, -1))
+            rises[axis] = math.degrees(math.atan2(one[2] - other[2], one[axis] - other[axis]))
+    return float(np.median([p[2] for p in layers.values()])), rises[0], rises[1]
 
 
-def _ground(heights: List[Tuple[float, float]]) -> dict:
-    if not heights:
+def _ground(roads: List[Tuple[float, float, float]]) -> dict:
+    if not roads:
         return finding("ground", NOT_MEASURED, "no lidar cloud with a road in it")
-    height, tilt = (float(np.median([h[k] for h in heights])) for k in (0, 1))
-    text = f"the road lies {abs(height):.2f} m {'below' if height < 0 else 'above'} zero in {len(heights)} clouds"
+    height, front, left = (float(np.median([road[k] for road in roads])) for k in range(3))
+    text = f"the road lies {abs(height):.2f} m {'below' if height < 0 else 'above'} zero in {len(roads)} clouds"
     if abs(height) > 0.2:
         why = (". Is the cloud still in the frame of the sensor on the roof?" if -3.0 < height < -1.0 else
                ". Is the pose at the height of the axle, or of another sensor?" if abs(height) < 1.0 else "")
         return finding("ground", FAILED, text + why)
-    if tilt > 0.4:
-        return finding("ground", FAILED, f"{text}, but it rises by {tilt:.1f} m from one end or side of the vehicle to the other")
+    rise, to = max((abs(front), "front" if front > 0 else "rear"), (abs(left), "left" if left > 0 else "right"))
+    if rise > LEVEL_DEG:
+        return finding("ground", FAILED, f"{text}, but it rises by {rise:.1f} degrees to the {to} of the vehicle")
     return finding("ground", PASSED, text)
 
 
@@ -488,9 +513,10 @@ OF_THE_OTHERS = (
     ("moving", "vehicles go where their boxes point", "tracks", _moving, {}))
 
 
-def chosen(adapter, n: int) -> List[str]:
-    """`n` clips, always the same ones and from all over the dataset, whatever the order of their names means."""
-    return sorted(adapter.list_clips(), key=lambda clip: hashlib.sha256(clip.encode()).hexdigest())[:n]
+def chosen(clips: Iterable[str], n: int) -> List[str]:
+    """The ones to look at first: always the same, and from all over, whatever the order of their names means. There are three
+    times as many as are needed, because some may have been withdrawn or lack what is asked about."""
+    return sorted(clips, key=lambda clip: hashlib.sha256(clip.encode()).hexdigest())[:3 * n]
 
 
 def _car(drives: Dict[str, Drive]) -> Optional[str]:
@@ -500,28 +526,43 @@ def _car(drives: Dict[str, Drive]) -> Optional[str]:
     return called.most_common(1)[0][0] if called else None
 
 
-def check(adapter, sheet: dict, clips: Optional[Sequence[str]] = None, n: int = CLIPS, folder: Optional[str] = None) -> dict:
-    """{"clips": those that were looked at, "car": what they call a car, "findings": [...]}. `folder` gets the pictures."""
-    named = list(clips) if clips else chosen(adapter, 3 * n)
+def check(adapter, sheet: dict, clips: Optional[Iterable[str]] = None, n: int = CLIPS, sensors: Optional[Collection[str]] = None,
+          folder: Optional[str] = None) -> dict:
+    """{"clips": those that were looked at, "car": what they call a car, "findings": [...]}. It looks at `n` of `clips`, or of all
+    clips of the dataset, and at all of its sensors, or at those cameras and that "lidar" that are named in `sensors`.
+    `folder` gets the pictures."""
+    if sensors is not None:
+        sheet = {**sheet, "cameras": {k: c for k, c in sheet["cameras"].items() if k in sensors}, "lidar": sheet["lidar"] and "lidar" in sensors}
+    named = chosen(adapter.list_clips() if clips is None else clips, n)
     drives: Dict[str, Drive] = {}
+    others: Dict[str, Drive] = {}               # without images, which is no reason to look at the sensors of fewer clips
+    why = ""
     for clip in named:
-        if len(drives) == (len(named) if clips else n):
+        if len(drives) == n:
             break
-        sc = adapter.load(clip)
+        try:
+            sc = adapter.load(clip)
+        except Exception as error:              # one bad clip is no reason not to look at the others
+            why = f". The last one: {type(error).__name__}: {error}"[:300]
+            continue
         if sc is not None and len(sc.ego) > 10 and not (sheet["tracks"] and sc.actors_missing):
-            drives[clip] = Drive(sc)
+            blind = (sheet["cameras"] or sheet["lidar"]) and sc.sensor_span_fn is not None and sc.sensor_span_us() is None
+            (others if blind else drives)[clip] = Drive(sc)
+    drives.update(list(others.items())[:n - len(drives)])
     if not drives:
-        return {"clips": [], "car": None, "findings": [finding("clips", FAILED, f"none of {len(named)} clips has " + (
-            "ego motion and labels of the others" if sheet["tracks"] else "ego motion"))]}
+        return {"clips": [], "car": None, "findings": [finding("clips", FAILED, "the adapter finds none. Is the dataset where it looks?" if not named else (
+            f"none of {len(named)} clips has " + ("ego motion and labels of the others" if sheet["tracks"] else "ego motion") + why))]}
     found = [_problems("clock", "poses, boxes and sensors have one clock", {c: _clock(d) for c, d in drives.items()}, len(drives))]
     if found[0]["answer"] == FAILED:            # nothing can be compared with anything then
         return {"clips": list(drives), "car": None, "findings": found}
     for name, claim, cases, ask, how in OF_THE_EGO:
-        found.append(settle(name, claim, cases, {clip: ask(d) for clip, d in drives.items()}, **how))
-        if name == "acceleration" and not any(d.a.any() for d in drives.values()):
-            found[-1] = finding(name, FAILED, "it is zero throughout")
-        if name == "attitude" and all((d.q == (0.0, 0.0, 0.0, 1.0)).all() for d in drives.values()):
-            found[-1] = finding(name, FAILED, "qx, qy, qz and qw are left at their defaults")
+        answer = settle(name, claim, cases, {clip: ask(d) for clip, d in drives.items()}, **how)
+        if answer["answer"] == FAILED:          # nobody has given them. If nothing moves or turns, that is right
+            if name == "acceleration" and not any(d.a.any() for d in drives.values()):
+                answer = finding(name, FAILED, "it is zero throughout")
+            if name == "attitude" and all((d.q == (0.0, 0.0, 0.0, 1.0)).all() for d in drives.values()):
+                answer = finding(name, FAILED, "qx, qy, qz and qw are left at their defaults")
+        found.append(answer)
     found.append(_origin(drives))
     if sheet["tracks"]:
         found += [settle(name, claim, cases, {clip: ask(d) for clip, d in drives.items()}, **how) for name, claim, cases, ask, how in OF_THE_OTHERS]
@@ -530,7 +571,7 @@ def check(adapter, sheet: dict, clips: Optional[Sequence[str]] = None, n: int = 
         found.append(finding("tracks", FAILED, "the adapter gives some, although the sheet says that there are none"))
     else:
         found += [finding(name, NOT_APPLICABLE, "the dataset has no tracks") for name in ("standing", "moving", "own box", "classes")]
-    found += _sensors(adapter, sheet, drives, folder)
+    found += _sensors(adapter, sheet, drives, folder, "the dataset has none" if sensors is None else "not asked for")
     for key, name, claim, ask in (("route", "route", "the ego drives along its route", _route),
                                   ("road_edges", "road edges", "the ego stays within the road edges", _road_edges)):
         given = [d for d in drives.values() if getattr(d.sc, key)]
@@ -541,25 +582,28 @@ def check(adapter, sheet: dict, clips: Optional[Sequence[str]] = None, n: int = 
             found.append(finding(name, FAILED, f"the sheet says that there are some, and none of {len(drives)} clips has any"))
         else:
             found.append(settle(name, claim, "moments", {clip: ask(d) for clip, d in drives.items()}))
-    return {"clips": list(drives), "car": _car(drives), "findings": in_order(found, AFTER)}
+    return {"clips": list(drives), "car": _car(drives), "findings": in_order(found, AFTER, sheet["waived"])}
 
 
-def _sensors(adapter, sheet: dict, drives: Dict[str, Drive], folder: Optional[str]) -> List[dict]:
+def _sensors(adapter, sheet: dict, drives: Dict[str, Drive], folder: Optional[str], none: str) -> List[dict]:
     found, cameras = [], sheet["cameras"]
     timed = {clip: d for clip, d in drives.items() if d.moments(MOMENTS)}
     if not cameras and not sheet["lidar"]:
-        return [finding(name, NOT_APPLICABLE, "the dataset has no sensors") for name in ("future", "cameras", "ground", "lidar")]
-    readers = {clip: d for clip, d in timed.items() if adapter.sensor_reader(clip, d.moments(MOMENTS)[0]) is not None}
+        return [finding(name, NOT_APPLICABLE, none) for name in ("future", "cameras", "clouds", "ground", "lidar")]
+    there, broken = _of_each(timed, lambda clip, d: adapter.sensor_reader(clip, d.moments(MOMENTS)[0]) is not None)
+    readers = {clip: timed[clip] for clip, has in there.items() if has}
     if not readers:
-        return [finding("sensors", FAILED, f"the sheet says that there are some, and none of {len(drives)} clips has a reader")]
+        return [finding("sensors", FAILED, f"the sheet says that there are some, and none of {len(drives)} clips has a reader" + "".join(
+            f". {clip}: {error}" for clip, error in list(broken.items())[:1]))]
     try:
         found.append(_problems("future", "nothing from after the decision is handed out",
                                {clip: _future(adapter, clip, d, sheet) for clip, d in readers.items()}, len(drives)))
-        found += _cameras(adapter, sheet, readers, folder) if cameras else [finding("cameras", NOT_APPLICABLE, "the dataset has none")]
+        found += _cameras(adapter, sheet, readers, folder) if cameras else [finding("cameras", NOT_APPLICABLE, none)]
+        found += _lidar(adapter, readers, sheet["tracks"]) if sheet["lidar"] else [
+            finding(name, NOT_APPLICABLE, none) for name in ("clouds", "ground", "lidar")]
     except ImportError as error:
-        found.append(finding("cameras", NOT_MEASURED, f"{error}: images need a Python with it"))
-    return found + (_lidar(adapter, readers, sheet["tracks"]) if sheet["lidar"] else
-                    [finding(name, NOT_APPLICABLE, "the dataset has no lidar") for name in ("ground", "lidar")])
+        found.append(finding("sensors", NOT_MEASURED, f"{error}: they need a Python with it"))
+    return found
 
 
 def _cameras(adapter, sheet: dict, drives: Dict[str, Drive], folder: Optional[str]) -> List[dict]:
@@ -567,21 +611,19 @@ def _cameras(adapter, sheet: dict, drives: Dict[str, Drive], folder: Optional[st
 
     found = []
     for name, form in sheet["cameras"].items():
-        problems, there = {}, {}
-        for clip, d in drives.items():
-            try:
-                problems[clip] = _camera(adapter, clip, d, name, form)
-                there[clip] = d
-            except LookupError:
-                pass
-        found.append(_problems(f"camera {name}", "images are as the sheet says", problems, len(drives)))
+        problems, broken = _of_each(drives, lambda clip, d: _camera(adapter, clip, d, name, form))
+        there = {clip: drives[clip] for clip, problem in problems.items() if problem is None}
+        calibrated = {clip: d for clip, d in there.items() if name in d.sc.cameras}
+        strange = {d.sc.cameras[name].model for d in calibrated.values()} - {*check_images.LENSES}
+        pairs, unread = _of_each({} if strange else calibrated, lambda clip, d: (d, check_images.pairs_of(adapter, clip, d, name, form["hz"])))
+        found.append(_problems(f"camera {name}", "images are as the sheet says", {**problems, **broken, **unread}, len(drives)))
         if not there or found[-1]["answer"] == FAILED:
             continue
-        calibrated = {clip: d for clip, d in there.items() if name in d.sc.cameras}
-        if not calibrated:
-            found.append(finding(f"calibration of {name}", NOT_MEASURED, "the adapter gives none"))
+        if not calibrated or strange:
+            found.append(finding(f"calibration of {name}", NOT_MEASURED, "the adapter gives none" if not strange else
+                                 f"nothing here can look through a lens of the model {', '.join(map(repr, sorted(strange)))}"))
             continue
-        clips = [(d, check_images.pairs_of(adapter, clip, d, name, form["hz"])) for clip, d in calibrated.items()]
+        clips = list(pairs.values())
         if sheet["images"] == "drawings" and sheet["tracks"]:
             found.append(check_images.drawn(name, clips))
             continue
@@ -592,22 +634,36 @@ def _cameras(adapter, sheet: dict, drives: Dict[str, Drive], folder: Optional[st
     return found
 
 
-def _lidar(adapter, drives: Dict[str, Drive], tracks: bool) -> List[dict]:
-    heights, full = [], {}
-    for clip, d in drives.items():
-        parts = []
-        for t in d.moments(MOMENTS):
-            cloud = adapter.sensor_reader(clip, t).lidar(t)
-            if cloud is None or not len(cloud):
-                continue
+def _clouds(adapter, clip: str, d: Drive) -> List[Tuple[int, np.ndarray]]:
+    """[(time of the decision, last cloud before it)]"""
+    out = []
+    for t in d.moments(MOMENTS):
+        cloud = adapter.sensor_reader(clip, t).lidar(t)
+        if cloud is not None and len(cloud):
             cloud = np.asarray(cloud, float)
             if cloud.ndim != 2 or cloud.shape[1] != 3 or not np.isfinite(cloud).all():
-                return [finding("ground", FAILED, f"{clip}: a cloud of the shape {cloud.shape} with numbers that are none")]
-            road, tilt = _road_height(cloud)
-            if road is not None:
-                heights.append((road, tilt))
-                parts.append(_in_boxes(d, t, cloud, road))
+                raise ValueError(f"a cloud is an array of {' x '.join(map(str, cloud.shape))}" + (
+                    "" if np.isfinite(cloud).all() else " with values that are no numbers") + ", not of points with x, y and z")
+            out.append((t, cloud))
+    if not out:
+        raise _Absent
+    return out
+
+
+def _lidar(adapter, drives: Dict[str, Drive], tracks: bool) -> List[dict]:
+    clouds, broken = _of_each(drives, lambda clip, d: _clouds(adapter, clip, d))
+    found = _problems("clouds", "clouds can be read", {**dict.fromkeys(clouds), **broken}, len(drives))
+    if not clouds or found["answer"] == FAILED:
+        return [found]
+    roads, full = [], {}
+    for clip, taken in clouds.items():
+        d, parts = drives[clip], []
+        for t, cloud in taken:
+            road = _road(cloud)
+            if road:
+                roads.append(road)
+                parts.append(_in_boxes(d, t, cloud, road[0]))
         if parts:
             full[clip] = {reading: np.concatenate([p[reading] for p in parts]) for reading in parts[0]}
-    return [_ground(heights), settle("lidar", "the points of a vehicle fill its box", "vehicles", full, some=True) if tracks else
+    return [found, _ground(roads), settle("lidar", "the points of a vehicle fill its box", "vehicles", full, some=True) if tracks else
             finding("lidar", NOT_APPLICABLE, "the dataset has no tracks that its points could be compared with")]

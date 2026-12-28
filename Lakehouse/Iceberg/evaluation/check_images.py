@@ -30,6 +30,7 @@ from scenario import VRU_CLASSES, Camera
 FOUND = 0.2                     # share of the pieces of the road that have to be found again
 PIECES = 40                     # fewer say nothing
 SHIFTS = 0.004                  # so far, in widths of the image, a wrong clock has to move the road to be noticed
+LENSES = ("pinhole", "fisheye")         # what `project` can do, with the coefficients in the order of protocol.py
 
 # A camera for the projection: rotation from its axes to the vehicle's as a matrix, position, lens, and how many times
 # larger the images are than the lens says.
@@ -138,14 +139,15 @@ def _shift(d: Drive, view: View, s1: float, s2: float) -> float:
 
 
 def pairs_of(adapter, clip: str, d: Drive, name: str, hz: float, n: int = 6, changing: int = 2) -> List[tuple]:
-    """(time, image, time, image) between which the vehicle has gone about a metre, at `n` moments. In `changing` of
-    them its motion changes most, as `timing` needs it."""
+    """(time, image, time, image) between which the vehicle has gone about a metre, at `n` moments. A camera that takes
+    only two images a second gives two that follow on each other, further apart. At `changing` of the moments the motion
+    changes most, as `timing` needs it."""
     view, moments = _view(d.sc.cameras[name]), []
     for t in d.moments(40):
         s = (t - d.start) / 1e6
         speed = length(np.subtract(*d.pose(np.array([s, s - 0.5]))[0])) / 0.5
         if speed > 2.5:
-            step = float(np.clip(1.2 / speed, 1 / hz, 0.25))
+            step = max(1 / hz, min(1.2 / speed, 0.25))
             moments.append((_shift(d, view, s - step, s), t, int(t - 1e6 * step)))
     most = sorted(moments, reverse=True)[:changing]
     rest = [m for m in moments if m not in most]
@@ -154,7 +156,7 @@ def pairs_of(adapter, clip: str, d: Drive, name: str, hz: float, n: int = 6, cha
     for _, t, before in sorted(chosen, key=lambda m: m[1]):
         reader = adapter.sensor_reader(clip, t)
         times = [(x - d.start) / 1e6 for x in reader.frame_times(name, [before, t])]
-        if len(times) == 2 and 0.4 < length(np.subtract(*d.pose(np.array(times))[0])) < 3.0:
+        if len(times) == 2 and 0.4 < length(np.subtract(*d.pose(np.array(times))[0])) and times[1] - times[0] < max(0.4, 1.5 / hz):
             images = reader.frames(name, [before, t])
             out.append((times[0], np.asarray(images[0]), times[1], np.asarray(images[1])))
     return out
@@ -213,7 +215,9 @@ def _best(check: str, right: np.ndarray, others: Dict[str, np.ndarray], images: 
     for reading in ranked[:1]:
         if share(others[reading]) >= FOUND and beats(others[reading], right):
             return finding(check, FAILED, f"{text}. It would be {share(others[reading]):.0%} if {reading}", reading)
-    if fits < FOUND or n < PIECES:
+    if n < PIECES:
+        return finding(check, NOT_MEASURED, f"only {n} pieces of the road in {len(right)} {images}: too little to tell")
+    if fits < FOUND:
         return finding(check, NOT_MEASURED, f"only {text}: too little to tell")
     for reading in ranked:
         if not beats(right, others[reading]):

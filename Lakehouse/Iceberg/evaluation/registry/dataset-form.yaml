@@ -18,6 +18,7 @@ route: false                    # where the driver was asked to go
 road_edges: false               # needed to say whether a policy left the road
 map: false                      # lanes and traffic lights
 renderer: null                  # what can draw its scenes from any place. null: nothing yet
+waived: {}                      # question of the input check that it fails -> why it may be used all the same
 
 licence:
   name: null

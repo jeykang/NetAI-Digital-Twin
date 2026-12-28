@@ -73,6 +73,23 @@ def test_a_suite_of_them_is_scored_like_the_same_moments_of_the_original(files, 
             expect(abs(row["score"] - real["mf_pdms"]) < 0.02, f"{policy}, {CLIPS[row['clip_id']]} at {row['t0_us']}: {row['score']}, not {real['mf_pdms']}")
 
 
+def test_the_adapter_of_june_stops_a_run(files, tmp_path, monkeypatch):
+    """With its velocities, a suite can be built and scored like any other, and every score is wrong."""
+    import adapters
+    import run_suite
+    import suites
+
+    june = nvidia_files.june(type(files[0]))
+    monkeypatch.setitem(adapters.ADAPTERS, june.name, june)
+    suite = suites.build(june(), "june", "open_loop", list(CLIPS))
+    with pytest.raises(RuntimeError) as end:
+        run_suite.run(suite, "constant_velocity", runs=str(tmp_path / "runs"))
+    said = str(end.value)
+    expect("nvidia_physicalai_av has not passed the input check, so nothing is scored" in said, said)
+    expect("if it had been turned by the ego's heading once too often" in said and "if it were given in the world's frame" in said, said)
+    expect(not list((tmp_path / "runs").glob("june--*")), "it is scored all the same")
+
+
 def test_where_there_are_images_every_case_has_some(files, monkeypatch):
     """NVIDIA's adapter gives no calibration, so only the reader tells that there are images."""
     import suites

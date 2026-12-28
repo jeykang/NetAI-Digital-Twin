@@ -3,6 +3,7 @@
 They have the traits of the real files that have caused trouble: ego motion at 100 Hz that goes on for two minutes
 after the labels, a road that climbs, boxes in the frame of the vehicle and at times of their own, tracks that begin
 and end somewhere in the clip, and a clock that starts at zero."""
+import dataclasses
 import io
 import math
 import os
@@ -31,6 +32,23 @@ def _ego_motion(sc):
     for k in range(1, ONWARD_S * 100):
         rows.append((e.t_us + k * 10_000, e.x + c * speed * k / 100, e.y + s * speed * k / 100, e.yaw, c * speed, s * speed, 0.0, 0.0))
     return rows
+
+
+def june(adapter, wrong=("velocity", "acceleration")):
+    """NVIDIA's adapter with its conversions as they were until 57098d6. The dataset records velocity and acceleration in
+    the world frame."""
+    class June(adapter):
+        def _ego(self, clip_id):
+            out = []
+            for e in super()._ego(clip_id):
+                c, s = math.cos(e.yaw), math.sin(e.yaw)
+                if "velocity" in wrong:             # turned as if it were in the vehicle's frame
+                    e = dataclasses.replace(e, vx=c * e.vx - s * e.vy, vy=s * e.vx + c * e.vy)
+                if "acceleration" in wrong:         # not turned at all
+                    e = dataclasses.replace(e, ax=c * e.ax - s * e.ay, ay=s * e.ax + c * e.ay)
+                out.append(e)
+            return out
+    return June
 
 
 def write_lidar(root, clips):

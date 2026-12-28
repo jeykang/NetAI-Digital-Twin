@@ -17,6 +17,9 @@ policy's code, sheet and weights, horizon and seeds, and the versions of evaluat
 what is missing, and only reports one that is complete. After a change in any of these it starts another
 run. To repeat a run from the start, delete its folder.
 
+Nothing is scored before dataset and policy have passed the input check (check_inputs.py). Its answers are part of
+run.json.
+
 A case is over when it has a score, or when the policy itself has failed in it: an error or no usable plan
 counts as failed, with the score 0, because leaving it out would reward it. A clip that the dataset has withdrawn is
 left out. Whatever else keeps a case from being scored (`reason`) says nothing about the policy: the case is tried
@@ -37,6 +40,7 @@ import sys
 import time
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
+import check_inputs
 import closed_loop
 import evaluator
 import policies
@@ -316,9 +320,16 @@ def run(suite: dict, policy: str, *, seeds: int = 1, horizon_s: Optional[float] 
         seeds = 1                       # it draws no numbers: every seed would give the same
     simulator = None if level == "open_loop" else _alpasim_version(alpasim_python)
     os.makedirs(runs, exist_ok=True)
+    data, needs = registry.dataset(suite["dataset"]), sheet["needs"]
+    dataset = check_inputs.dataset(
+        get_adapter(suite["dataset"]), data, runs=runs, clips={clip: c["content"] for clip, c in suite["clips"].items()},
+        sensors=[*needs["cameras"], *(["lidar"] if needs["lidar"] else [])])
+    checks = {"dataset": check_inputs.insist(dataset, data)}
     log = os.path.join(runs, f".policy-{os.getpid()}-{policy}.log")
     try:
         with _policy(sheet, level, asked, python=policy_python, at=policy_at, log=log) as (asker, address, about):
+            checks["policy"] = check_inputs.insist(
+                check_inputs.policy(asker, sheet, asked, about, data, dataset["car"], runs=runs, log=log), sheet)
             code, weights = provenance.code(), about.get("weights") or {}
             identity = {"suite": suite["sha256"], "policy": registry.fingerprint(sheet), "weights": weights.get("sha256"),
                         "asked": asked, "seeds": seeds, "code": [code["code_sha256"], about.get("code_sha256")],
@@ -331,7 +342,7 @@ def run(suite: dict, policy: str, *, seeds: int = 1, horizon_s: Optional[float] 
             with _alone(folder):
                 if os.path.exists(log):
                     _keep_log(log, os.path.join(folder, "policy.log"))
-                return _run(suite, sheet, found, asked, identity, run_id, folder, code, about, asker, address, level, seeds,
+                return _run(suite, sheet, found, checks, asked, identity, run_id, folder, code, about, asker, address, level, seeds,
                             workers=workers, parallel=parallel, python=alpasim_python)
     finally:
         if os.path.exists(log):
@@ -345,7 +356,7 @@ def _keep_log(log: str, kept: str):
     os.replace(log, kept)
 
 
-def _run(suite, sheet, found, asked, identity, run_id, folder, code, about, asker, address, level, seeds, *, workers,
+def _run(suite, sheet, found, checks, asked, identity, run_id, folder, code, about, asker, address, level, seeds, *, workers,
          parallel, python) -> dict:
     cases = [{**case, "seed": seed, "policy_seed": derive_seed(seed, case["episode_id"]),
               "drive_id": suite["clips"][case["clip_id"]]["drive"], "situation": suite["clips"][case["clip_id"]]["situation"]}
@@ -365,7 +376,8 @@ def _run(suite, sheet, found, asked, identity, run_id, folder, code, about, aske
     record = {
         "run_id": run_id, "complete": False, "suite": suite["name"], "suite_sha256": suite["sha256"], "level": level,
         "dataset": suite["dataset"], "policy": sheet["name"], "policy_title": sheet["title"], "sheet": sheet,
-        "fingerprint": identity["policy"], "adapted": found["reasons"], "remarks": found["remarks"],
+        "fingerprint": identity["policy"], "adapted": found["reasons"],
+        "remarks": [*found["remarks"], *checks["policy"]["remarks"]], "checks": checks,
         "weights": about.get("weights") or {}, **asked, "history_s": suite["history_s"], "drive_s": suite.get("drive_s"),
         "seeds": seeds, "registration": identity["registration"], "evaluator_version": identity["evaluator"],
         "code_sha": code["code_sha"], "code_sha256": code["code_sha256"], "policy_code_sha256": about.get("code_sha256"),
@@ -433,7 +445,7 @@ def report(results: Sequence[dict]):
             ("withdrawn from the dataset", r["withdrawn"]),
             *((evaluator.REASONS[k] + " (to be repeated)", n) for k, n in r["missing"].items())) if n]
         print(f"\n{r['policy']}: {', '.join(said)}; {'complete' if r['complete'] else 'INCOMPLETE'}\n  {r['folder']}")
-        for line in [*(f"adapted: {x}" for x in r["adapted"]), *(f"note: {x}" for x in r["remarks"])]:
+        for line in [*(f"adapted: {x}" for x in r["adapted"]), *(f"note: {x}" for x in (*r["remarks"], *r["checks"]["dataset"]["remarks"]))]:
             print(f"  {line}")
     print(f"\n{table(results)}")
 

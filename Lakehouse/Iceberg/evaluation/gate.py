@@ -254,7 +254,7 @@ def decide(gate: dict, *, runs: str = run_suite.RUNS, baseline: Optional[dict] =
     def drive(role: str, name: str, suite: dict, **more) -> dict:
         done = run_suite.run(suite, name, seeds=gate["seeds"], runs=runs, **{**places, **where.get(role, {}), **more})
         out["runs"][role] = done["run_id"]
-        out["remarks"] += [r for r in (f"{name}: {x}" for x in done["remarks"]) if r not in out["remarks"]]
+        out["remarks"] += [r for r in (*(f"{name}: {x}" for x in done["remarks"]), *done["checks"]["dataset"]["remarks"]) if r not in out["remarks"]]
         if not done["complete"]:
             raise _Stop(f"the run of {name} on {suite['name']} is incomplete ({done['missing']}). Start the gate again "
                         "to repeat what is missing. If a case never gets through, its clip has to be left out, in another suite")

@@ -1,7 +1,7 @@
 # The proving ground on Gold: gap analysis and implementation plan
 
-2026-12-26. Updated on 2026-12-27: the first of three [milestones](#milestones) is built, and Gold works with any
-dataset.
+2026-12-26. Updated on 2026-12-27: the first of three [milestones](#milestones) is built, Gold works with any
+dataset, and no score is made before dataset and policy have passed an input check.
 
 The long-term goal is one system that evaluates driving policies (each in its turn the system
 under test, SUT) on Gold-tier data, open loop and closed loop, and feeds what they get wrong back
@@ -59,9 +59,9 @@ Five findings set the order of work:
 The order that follows: close the old dataset (0), make results comparable (A), accept any dataset
 (B) and any policy (C), run a suite with one command that ends in a verdict (D), drive in closed loop
 (E), send failures back (F). A is done, B up to the new dataset itself, and the part of C to E that the
-first milestone needs. **What can be built next without a dataset or a GPU:** C3, C5, D4 and F4. C4 and
-C6 need the Spark. The rest waits for the first of three [open questions](#open-questions): which dataset
-comes next.
+first milestone needs, with the input check (C3). **What can be built next without a dataset or a GPU:** C5, D4
+and F4. C4 and C6 need the Spark. The rest waits for the first of three [open questions](#open-questions): which
+dataset comes next.
 
 ## What "done" means
 
@@ -127,6 +127,11 @@ python suites.py build control-tracks --release $R --level closed_loop_tracks --
 python run_suite.py --suite gold-tracks --policy constant_velocity,reactive_idm
 python run_suite.py --suite control-tracks --policy constant_velocity,reactive_idm
 ```
+
+Each run begins with the [input check](README.md#input-check) of NVIDIA's adapter, which looks at 12 clips. So far the
+adapter has passed it on computed files in NVIDIA's layout, not on the dataset itself, so try it before anything else:
+`python check_inputs.py --dataset nvidia`. If something fails, nothing is scored until the adapter is repaired or the
+sheet says why it may fail.
 
 The drives of 0.4, 12,696 at most, take ≈4 hours on four x86 cores with little traffic and ≈8 with 80 road
 users per clip, and leave up to 90 GB of logs, which may be deleted. Loading the clips comes on top. All of
@@ -262,8 +267,8 @@ dataset, because a threshold holds for one dataset only: Gold is a top share of 
 is never edited.
 
 A suite is a frozen list of cases, each a clip and a moment, with a hash of the list and of every clip.
-The runner refuses a list or a clip that does not match. `suites.py` makes the first four of these from a
-release ([how](README.md#suites-of-gold)):
+The runner refuses a list or a clip that does not match. `suites.py` makes these from a release
+([how](README.md#suites-of-gold)):
 
 | suite | cases | used for |
 |---|---|---|
@@ -271,7 +276,6 @@ release ([how](README.md#suites-of-gold)):
 | `control-closed` | as many random scenes | is Gold harder? |
 | `gold-open` | all Gold clips outside the policies' training data | the open-loop screen |
 | `discovery` | the rest of Gold, chosen by triage | finding failures, never a verdict |
-| `conformance` | synthetic scenes and a few clips checked by hand | does the policy get the right inputs? |
 
 - Two policies are compared only on cases that neither was trained on. That takes a list of those clips. For its
   Alpamayo models NVIDIA publishes one: 28,317 of 306,150 clips are for testing ([dataset card][pai]).
@@ -315,17 +319,22 @@ cameras and records how much of the expected view they cover. Two versions of on
 compared fairly that way. Between different policies the comparison only says which one drives better
 with these cameras, and the scorecard says so.
 
-**Prove the inputs.** Nothing is scored before both sides have passed the conformance test.
+**Prove the inputs ✓.** Nothing is scored before both sides have passed the input check
+([how](README.md#input-check)). It asks every question for the usual mistakes as well, so that an answer
+which the data cannot give is "not measured" and no pass.
 
-- *Dataset, once per adapter:* the ground lies at height zero, lidar points fall inside the tracked
-  boxes, boxes projected into the images cover the vehicles, and the reported speed matches the poses
-  at the same moment.
-- *Policy, once per checkpoint:* on its authors' own sample it plans the same through the server as in
-  their code. Turning the world axes changes nothing. At a junction the plan follows the command, left
-  for left. A policy on tracks stops behind a braking car. The same seed gives the same plan. Time per
-  plan and peak memory are measured on the machine that will run it.
+- *Dataset:* the reported speed matches the poses at the same moment, what stands stays in its place, lidar
+  points fall inside the tracked boxes, the ground lies at height zero, and the road moves through the images as
+  the calibration says. Whether boxes projected into photographs cover the vehicles, a person sees in saved
+  pictures.
+- *Policy:* turning the world axes changes nothing. Every input that its sheet names reaches it. It goes on with the
+  speed that it has now. At a junction the plan follows the command, left for left. A policy on tracks plans a
+  shorter way behind a slower car, and not for the same car elsewhere. The same seed gives the same plan. On an
+  example of its authors it plans the same through the server as in their code. Time per plan and peak memory are
+  measured on the machine that runs it.
 
-These checks would have caught the errors of June.
+Put back on purpose, the errors of June are rejected. **Still to be shown:** no trained network has gone through the check
+yet, and no policy has an example of its authors. Both come with C4.
 
 **Choose the machine.** On the Spark, VaVAM and Alpamayo come first. DiffusionDrive is the next
 candidate for a port, since it needs no compiled extensions (`planning/diffusiondrive/Dockerfile:7`);
@@ -440,7 +449,7 @@ by tests in CI.
 | B3 ✓ | The scorer reads the common tables only (`nvidia_ingestion/edge_case_scorer.py:919`, `:992`); table names without a dataset in them | Gold is built from the synthetic dataset, locally | – |
 | B4 ✓ | Gold releases: tag and two tables; an existing name is refused; `suites.py` takes clips and moments from a release (`nvidia_ingestion/release_gold.py`) | after a new scoring run the old release still returns its clips | – |
 | B5 ✓ | `suites.py` builds, freezes and exports suites; decisions at the suite's times | two policies with different horizons share every decision point | – |
-| B6 | The new dataset: its adapter, the lidar detector connected to it (`bevfusion/runner.py`), a run of both detectors, first Gold release | the adapter passes its conformance test; every clip has a score or a reason | the dataset; a GPU for the detectors |
+| B6 | The new dataset: its adapter, the lidar detector connected to it (`bevfusion/runner.py`), a run of both detectors, first Gold release | the adapter passes the input check; every clip has a score or a reason | the dataset; a GPU for the detectors |
 
 ### C. Accept any policy
 
@@ -448,10 +457,10 @@ by tests in CI.
 |---|---|---|---|
 | C1 ✓ | Policy sheets, dataset sheets, and the generated table of what runs where (`registry.py`) | every existing policy has a sheet; an unregistered one is refused | – |
 | C2 ✓ | The policy server, and the open-loop evaluator as its client | the reference policies score the same through the server as in process | – |
-| C3 | The conformance test | it rejects the wrong inputs of June when they are put back on purpose | – |
-| C4 | Our bridge on AlpaSim 0.224.0, with the driving command (`alpasim/plugin/alpasim_harness/harness_model.py`); VaVAM and one Alpamayo version on the Spark | both pass the conformance test there | the Spark |
+| C3 ✓ | The input check of dataset adapters and policies; runner and gate ask for it (`check_inputs.py`) | it rejects the wrong inputs of June when they are put back on purpose | – |
+| C4 | Our bridge on AlpaSim 0.224.0, with the driving command (`alpasim/plugin/alpasim_harness/harness_model.py`); VaVAM and one Alpamayo version on the Spark, each with an example of its authors | both pass the input check there | the Spark |
 | C5 | Re-projection to a policy's cameras, with the covered share recorded | images projected there and back match where they overlap | – |
-| C6 | Bridges in this order: NAVSIM with a port of DiffusionDrive, HUGSIM's clients, CARLA leaderboard, nuPlan if there is a map | one policy per family passes the conformance test | the Spark, or an x86 GPU for policies that are not ported |
+| C6 | Bridges in this order: NAVSIM with a port of DiffusionDrive, HUGSIM's clients, CARLA leaderboard, nuPlan if there is a map | one policy per family passes the input check | the Spark, or an x86 GPU for policies that are not ported |
 
 ### D. One command, one record, one verdict
 
@@ -488,8 +497,8 @@ by tests in CI.
    and on tracks, stores the full record and ends in a verdict. Took A, B1, B5, C1, C2, D1 to D3 and E1,
    but no dataset and no GPU.
 2. **On the new dataset.** Its first Gold release, and learned policies of three families scored open loop,
-   each past its conformance test. Policies on tracks get verdicts. Needs B6, C3 to C6 and E2; B2 to B4 are
-   done.
+   each past the input check. Policies on tracks get verdicts. Needs B6, C4 to C6 and E2; B2 to B4 and C3
+   are done.
 3. **With images.** The first closed-loop verdict on a camera policy, and the answer to whether Gold is
    harder than random. Needs E3 to E5.
 

@@ -11,8 +11,11 @@ needs:
     camera_rear_tele_30fov: {looks: rear, view_deg: 30, images: 4, every_s: 0.1}
     camera_rear_right_70fov: {looks: rear right, view_deg: 70, images: 4, every_s: 0.1}
     camera_front_tele_30fov: {looks: front, view_deg: 30, images: 4, every_s: 0.1}
+  motion: true
 returns: {horizon_s: 6.4, step_s: 0.1}
 seeded: true
+waived:
+  input camera_rear_tele_30fov: Its package wants the images of all seven cameras and drives by six, without this one
 runs_on: {gpu_gb: 76, torch: "2.8", arm: not tried here; AlpaSim's ARM image includes it}
 trained_on: [NVIDIA's own recordings]
 seen:
@@ -21,4 +24,5 @@ licence: {code: Apache-2.0, weights: OpenMDW-1.1}
 sources:
   - https://huggingface.co/nvidia/Alpamayo2-Super
   - https://github.com/NVlabs/alpasim/blob/main/src/driver/pyproject.toml
+  - https://github.com/NVlabs/alpamayo2/blob/main/src/alpamayo2_super/input_profiles.py
 notes: Memory is NVIDIA's figure for an H100. In 8 bit it is another policy and needs a sheet of its own.

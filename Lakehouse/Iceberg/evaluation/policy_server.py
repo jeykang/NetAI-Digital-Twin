@@ -26,6 +26,7 @@ import os
 import sys
 import threading
 import time
+import traceback
 from concurrent import futures
 from typing import Dict, List, Optional, Sequence
 
@@ -260,7 +261,7 @@ class PolicyServer(wire.driver_grpc.EgodriverServiceServicer):
         return wire.common.Empty()                              # no policy here takes text yet
 
     def get_version(self, request, context):
-        return wire.common.VersionId(version_id=self.policy.name, git_hash=json.dumps(self.about))
+        return wire.common.VersionId(version_id=self.policy.name, git_hash=json.dumps({**self.about, "memory": provenance.memory()}))
 
     def drive(self, request, context):
         session = self._session(request, context)
@@ -292,6 +293,7 @@ class PolicyServer(wire.driver_grpc.EgodriverServiceServicer):
             with self._planning:
                 plan = self.policy.plan(observation, *future)
         except Exception as error:
+            traceback.print_exc()                               # for whoever has to repair it (policy.log)
             raise Fault("plan_failed", f"{type(error).__name__}: {error}"[:300]) from error
         if plan is None:
             raise Fault("no_plan")

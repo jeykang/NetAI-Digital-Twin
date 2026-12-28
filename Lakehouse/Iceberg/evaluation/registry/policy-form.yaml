@@ -13,6 +13,7 @@ needs:                          # leave out what the policy does not use
       view_deg: 100             # horizontal field of view. null: not known
       images: 4                 # how many, the newest from the moment of the decision
       every_s: 0.5              # time between two of them
+  motion: false                 # how the vehicle itself has moved: poses, speed, acceleration
   lidar: false                  # the points of the last sweep
   tracks: false                 # position, heading, size and class of the other road users
   route: false                  # points along the way, 80 m ahead
@@ -39,6 +40,7 @@ runs_on:                        # as far as it is known
 
 trained_on: []                  # datasets; the comparison leaves out clips a policy may know
 seen: {}                        # dataset in registry/datasets/ -> what the policy may know of it
+waived: {}                      # question of the input check that it fails -> why it may run all the same
 licence:
   code: null
   weights: null

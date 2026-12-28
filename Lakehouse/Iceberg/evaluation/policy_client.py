@@ -39,6 +39,12 @@ class RemotePolicy(Policy):
     `images`: (camera, number of images, seconds between them) for each camera that the policy looks
     at. The protocol has no way to ask for an image, so all of them are sent along."""
 
+    # Where the vehicle is in the frame of the session, and its heading there. In AlpaSim it is not at the
+    # start of that frame, so a policy that takes the one for the other goes wrong only there. The input
+    # check moves it to find that out before (check_policy.py).
+    start: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    plan_s: Optional[float] = None              # what the last plan took, as the server has measured it
+
     def __init__(self, name: str, address: str, images: Sequence[Tuple[str, int, float]] = ()):
         self.name, self.address, self.images = name, address, tuple(images)
         self.needs_sensors = bool(self.images)
@@ -73,8 +79,8 @@ class RemotePolicy(Policy):
         try:
             # The protocol counts time from zero up. A dataset may count from the middle of a clip.
             first = min([obs.ego_history[0].t_us, *(boxes[0].t_us for boxes in obs.agent_history.values())])
-            later = max(0, -first)
-            opening, messages = _opening(obs, key), [*_told(obs, later), *self._seen(obs, later)]
+            later, local = max(0, -first), self._frame(obs)
+            opening, messages = _opening(obs, key), [*_told(obs, later, local), *self._seen(obs, later)]
         except NoPlan:
             raise
         except Exception as error:              # nobody has asked the policy yet, so it is not to blame
@@ -90,11 +96,17 @@ class RemotePolicy(Policy):
                 session_uuid=key, time_now_us=now_us, time_query_us=now_us + round(obs.dt_s * 1e6)))
         finally:
             self._ask("close_session", wire.driver.DriveSessionCloseRequest(session_uuid=key))
+        said = _said(answer)
+        self.plan_s = said["plan_s"] if isinstance(said.get("plan_s"), (int, float)) else None
         if answer.terminate_session:
-            told = answer.debug_info.unstructured_debug_info
-            said = json.loads(told) if told else {}
             raise NoPlan(said.get(wire.DETAIL, "the policy ended the session"), said.get(wire.FAULT, "plan_failed"))
-        return _points(answer.trajectory.poses, now_us, obs)
+        return _points(answer.trajectory.poses, now_us, obs, Frame((*self.start[:2], 0.0), heading(self.start[2])))
+
+    def _frame(self, obs: Observation) -> Frame:
+        """The frame of the session, in the world."""
+        now, (x, y, yaw) = obs.ego_state, self.start
+        turn = heading(now.yaw - yaw)
+        return Frame(Frame((now.x, now.y, now.z), turn).out([(-x, -y, 0.0)])[0], turn)
 
     def _seen(self, obs: Observation, later: int):
         """The images of the cameras in `self.images`, without loss: the policy gets the same pixels
@@ -120,14 +132,23 @@ class RemotePolicy(Policy):
                         image_bytes=data.tobytes()))
 
 
-def _points(poses, now_us: int, obs: Observation) -> List[Tuple[float, float]]:
-    """The plan at the times that were asked for, as far as the answer reaches. The frame of the
-    session is the one of the vehicle now."""
+def _said(answer) -> dict:
+    """What the server says beside the plan. One that is not ours may put anything there."""
+    try:
+        said = json.loads(answer.debug_info.unstructured_debug_info or b"{}")
+    except ValueError:
+        return {}
+    return said if isinstance(said, dict) else {}
+
+
+def _points(poses, now_us: int, obs: Observation, vehicle: Frame) -> List[Tuple[float, float]]:
+    """The plan at the times that were asked for, as far as the answer reaches, seen from the vehicle.
+    `vehicle` is its frame in the one of the session."""
     times = [int(p.timestamp_us) for p in poses]
     wanted = [now_us + round((k + 1) * obs.dt_s * 1e6) for k in range(obs.n_steps)]
     wanted = [t for t in wanted if times and t <= times[-1]]
     x, y = (np.interp(wanted, times, [getattr(p.pose.vec, axis) for p in poses]) for axis in "xy")
-    return [(float(a), float(b)) for a, b in zip(x, y)]
+    return [(float(a), float(b)) for a, b, _ in vehicle.into(np.column_stack([x, y, np.zeros(len(wanted))]))]
 
 
 def _opening(obs: Observation, key: str):
@@ -147,10 +168,10 @@ def _attitude(e) -> tuple:
     return q if abs(np.remainder(yaw_of(q) - e.yaw + np.pi, 2 * np.pi) - np.pi) < 1e-3 else heading(e.yaw)
 
 
-def _told(obs: Observation, later: int):
-    """The messages that say where the vehicle, the others and the route are."""
+def _told(obs: Observation, later: int, local: Frame):
+    """The messages that say where the vehicle, the others and the route are. `local` is the frame of the
+    session, in the world."""
     now = obs.ego_state
-    local = Frame((now.x, now.y, now.z), heading(now.yaw))      # the frame of the session, in the world
     motion = wire.driver.RolloutEgoTrajectory()
     for e in obs.ego_history:
         q = _attitude(e)

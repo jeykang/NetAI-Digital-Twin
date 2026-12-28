@@ -256,7 +256,7 @@ class Runs:
                 for k, c in enumerate(suite["cases"])]
         return {"run_id": f"{suite['name']}--{policy}--{self.version if registration else 0}", "complete": policy not in self.incomplete,
                 "missing": {"simulation_failed": 2}, "rows": rows, "policy": policy, "adapted": registry.policy(policy)["adapted"],
-                "remarks": ["it may know the clips"] if policy == "route_idm" else []}
+                "remarks": ["it may know the clips"] if policy == "route_idm" else [], "checks": {"dataset": {"remarks": []}}}
 
 
 @pytest.fixture

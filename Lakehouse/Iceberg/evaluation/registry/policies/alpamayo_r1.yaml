@@ -8,6 +8,7 @@ needs:
     camera_front_wide_120fov: {looks: front, view_deg: 120, images: 4, every_s: 0.1}
     camera_cross_right_120fov: {looks: front right, view_deg: 120, images: 4, every_s: 0.1}
     camera_front_tele_30fov: {looks: front, view_deg: 30, images: 4, every_s: 0.1}
+  motion: true
 returns: {horizon_s: 6.4, step_s: 0.1}
 seeded: true
 runs_on: {gpu_gb: 26, torch: "2.8", arm: not tried here; AlpaSim's ARM image includes it}

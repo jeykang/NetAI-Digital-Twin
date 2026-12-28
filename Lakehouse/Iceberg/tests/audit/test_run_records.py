@@ -251,6 +251,23 @@ def test_hugging_face_files_are_not_read_again(tmp_path, evaluation, monkeypatch
     expect(provenance.tree_hash([str(tmp_path / "snapshot")]) == expected, "cache and copy differ")
 
 
+def test_the_memory_is_what_the_process_has_taken(evaluation, monkeypatch):
+    import provenance
+
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    with open("/proc/self/status") as fh:
+        most_kb = next(int(line.split()[1]) for line in fh if line.startswith("VmHWM"))
+    said = provenance.memory()
+    expect(list(said) == ["ram_gb"] and abs(said["ram_gb"] - 1.024 * most_kb / 1e6) < 0.05, f"{said} and {most_kb} kB")
+
+    cuda = types.SimpleNamespace(is_available=lambda: True, device_count=lambda: 2, max_memory_reserved=lambda gpu: (3e9, 1.5e9)[gpu])
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=cuda))
+    expect(provenance.memory()["gpu_gb"] == 4.5, f"of both GPUs: {provenance.memory()}")
+    cuda.max_memory_reserved = lambda gpu: 1 / 0
+    said = provenance.memory()
+    expect("gpu_gb" not in said and said["problem"].startswith("ZeroDivisionError") and said["ram_gb"], f"{said}")
+
+
 def test_the_commit_says_when_the_code_was_changed(tmp_path, evaluation, monkeypatch):
     import provenance
 

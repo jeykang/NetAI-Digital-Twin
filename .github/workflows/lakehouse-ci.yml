@@ -32,11 +32,11 @@ jobs:
         with: { python-version: "3.12" }
       # For the chart tests in tests/audit/test_deployment.py: they render the chart and check what it ships.
       - uses: azure/setup-helm@v4
-      - run: pip install ruff -r tests/requirements.txt
+      - run: pip install ruff pytest-xdist -r tests/requirements.txt
       - name: ruff (errors-only, per ruff.toml)
         run: ruff check .
       - name: pytest (no Spark, no live services)
-        run: pytest tests/ -q
+        run: pytest tests/ -q -n 4
 
   spark-test:
     runs-on: ubuntu-latest

@@ -5,5 +5,6 @@ needs:
   images: drawings
   cameras:
     camera_front: {looks: front, view_deg: 90, images: 1, every_s: 0.1}
+  motion: true
 returns: {horizon_s: null, step_s: null}
 notes: Tests the way of an image to a policy. When it takes a bend, the images are right.

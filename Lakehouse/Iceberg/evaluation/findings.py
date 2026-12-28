@@ -12,7 +12,7 @@ tell whether its velocities are in the vehicle's frame or in the world's. So the
 """
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence
+from typing import Collection, Dict, List, Optional, Sequence
 
 PASSED, FAILED, NOT_MEASURED, NOT_APPLICABLE = "passed", "failed", "not measured", "does not apply"
 
@@ -61,13 +61,19 @@ def settle(check: str, claim: str, cases: str, clips: Dict[str, Optional[dict]],
     return finding(check, PASSED, text + (f". Not in {wrong[0]}" if wrong else ""))
 
 
-def in_order(findings: List[dict], after: Dict[str, Sequence[str]]) -> List[dict]:
+def covers(waiver: str, check: str) -> bool:
+    """Whether a waiver of a sheet is about this question. "input" is about all questions that begin with this word."""
+    return check == waiver or check.startswith(waiver + " ")
+
+
+def in_order(findings: List[dict], after: Dict[str, Sequence[str]], waived: Collection[str] = ()) -> List[dict]:
     """The findings, without failures that only follow from another one: a cloud cannot lie in boxes that are in the
     wrong place. `after` names the questions that have to be settled before one, by the first word of each. Of two that
-    need each other, the one that can name the mistake stands."""
+    need each other, the one that can name the mistake stands. What is `waived` fails for good, so nothing waits for it:
+    it would hide every failure to come."""
     failing: Dict[str, dict] = {}
     for f in findings:
-        if f["answer"] == FAILED:
+        if f["answer"] == FAILED and not any(covers(waiver, f["check"]) for waiver in waived):
             failing.setdefault(f["check"].split()[0], f)
     place = {name: (f["mistake"] is None, k) for k, (name, f) in enumerate(failing.items())}
 

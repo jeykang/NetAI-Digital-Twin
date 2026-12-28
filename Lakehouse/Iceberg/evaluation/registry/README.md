@@ -21,6 +21,11 @@ send to somebody who wants a policy evaluated. **A new dataset**: write the adap
 (`../scenario.py`, `DatasetAdapter`) and copy [dataset-form.yaml](dataset-form.yaml). Then write the table below
 anew with `python registry.py table`; a test compares it with the sheets.
 
+**What a sheet says is tested.** Nothing is scored before dataset and policy have passed the
+[input check](../README.md#input-check): the adapter has to supply what its sheet promises, and the plans of the policy have to
+depend on everything that its sheet names and on nothing else. What fails there and is right all the same goes under
+`waived`, by the name of the question and with the reason, which every result then repeats.
+
 Licences and training data are copied from the sources that each sheet names, as of 27 December 2026. They are
 no legal advice.
 

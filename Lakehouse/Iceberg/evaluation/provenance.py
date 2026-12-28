@@ -14,6 +14,7 @@ import os
 import platform
 import re
 import subprocess
+import sys
 import time
 from typing import Iterable, Optional
 
@@ -119,6 +120,20 @@ def machine() -> dict:
     return {"machine": " + ".join([platform.machine(), *sorted(set(gpus))]), "host": platform.node(),
             "arch": platform.machine(), "cpu": cpu, "gpus": gpus, "cpu_count": os.cpu_count(),
             "system": platform.platform(), "python": platform.python_version()}
+
+
+def memory() -> dict:
+    """The most memory that this process has taken so far, in GB. What PyTorch has reserved on the GPUs counts as
+    theirs; on a machine where processor and GPU share it, both are parts of the same."""
+    import resource
+
+    most, torch = {"ram_gb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6, 2)}, sys.modules.get("torch")
+    try:
+        if torch and torch.cuda.is_available():
+            most["gpu_gb"] = round(sum(torch.cuda.max_memory_reserved(i) for i in range(torch.cuda.device_count())) / 1e9, 2)
+    except Exception as error:              # says nothing about the policy
+        most["problem"] = f"{type(error).__name__}: {error}"[:200]
+    return most
 
 
 def now() -> str:

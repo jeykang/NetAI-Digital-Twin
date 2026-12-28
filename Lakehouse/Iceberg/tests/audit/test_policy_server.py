@@ -221,11 +221,21 @@ def test_what_goes_wrong_before_the_policy_is_asked_does_not_count_against_it(as
     monkeypatch.setitem(sys.modules, "cv2", None)               # as if it were not installed
     expect(row()["status"] == "scored", "a policy that gets no images needs OpenCV")
     blind = row([("camera_front", 1, 0.1)])
-    monkeypatch.setattr(policy_client, "_told", lambda obs, later: 1 / 0)
+    monkeypatch.setattr(policy_client, "_told", lambda obs, later, local: 1 / 0)
     broken = row()
     expect(blind["reason"] == "clip_failed" and "cv2" in blind["detail"], f"{blind}")
     expect(broken["reason"] == "clip_failed" and broken["detail"] == "ZeroDivisionError: division by zero", f"{broken}")
     expect("clip_failed" not in evaluator.POLICY_FAULTS, "it counts against the policy")
+
+
+@pytest.mark.parametrize("said, understood", [(b"", {}), (b"ready", {}), (b"[1, 2]", {}), (b"7", {}), (b'{"plan_s": 0.5}', {"plan_s": 0.5})])
+def test_a_server_that_is_not_ours_may_say_anything_beside_the_plan(evaluation, said, understood):
+    import policy_client
+    import protocol as wire
+
+    answer = wire.driver.DriveResponse()
+    answer.debug_info.unstructured_debug_info = said
+    expect(policy_client._said(answer) == understood, f"{said} is taken for {policy_client._said(answer)}")
 
 
 def test_a_lost_server_stops_the_run_and_its_own_error_does_not_count_against_the_policy(ask, monkeypatch):

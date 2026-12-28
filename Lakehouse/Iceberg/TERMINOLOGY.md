@@ -33,6 +33,7 @@ in a paper, expand it once in a terminology box, not a footnote.
 | the format a validator consumes, into which Gold is materialised | **serving mode** — NVIDIA mode (NuRec/NCore), open-loop mode, … ; the act is **serving** (진열) | compatibility mode, validator mode | 호환 모드로 진열 (professor, 2026-09-16) |
 | the curation tiers | **Bronze / Silver / Gold**, "medallion" (금은동) | — | unchanged |
 | Gold as one scoring run left it, kept under a name (`nvidia_ingestion/release_gold.py`) | **Gold release** | snapshot (Iceberg's word; every write makes one) | datasets and software are released, too |
+| what a dataset adapter and a driving policy have to pass before anything is scored (`evaluation/check_inputs.py`) | **input check** (in Korean, 입력 적합성 검사) | conformance test, validation | says what is looked at; "conformance" suggests a standard, and "validation" is what the proving ground does to driving policies |
 | the reconstructed scene | **twin** — "neural twin (NuRec)", "OpenUSD twin" | — | |
 | storage tiers | **accumulation** (축적) vs **serving** (진열) | — | professor, 2026-09-16 |
 | evaluation regimes | **open-loop** / **closed-loop**, expanded on first use | — | standard |
@@ -64,4 +65,5 @@ Renamed on 2026-10-06: `harness.py` → `evaluator.py` (`harness.py` stays as a 
 
 검증장 proving ground · 진열 serving (tier / mode) · 축적 accumulation (tier) · 금은동
 medallion tiers · 호환 모드 serving mode · 에피소드 episode · 시나리오 scenario class ·
-주행 정책 driving policy · 교통 참여자 traffic participants / actors · Gold 릴리스 Gold release.
+주행 정책 driving policy · 교통 참여자 traffic participants / actors · Gold 릴리스 Gold release ·
+입력 적합성 검사 input check.

@@ -66,9 +66,11 @@ def fake_drives(calls=None, broken=frozenset(), faults=frozenset()):
 
 @pytest.fixture
 def pretend(evaluation, monkeypatch):
-    """A closed loop without AlpaSim and without a policy server: pretend(calls, broken, faults)."""
+    """A closed loop without AlpaSim and without a policy server: pretend(calls, broken, faults). There is nobody to ask, so
+    the policy does not go through the input check."""
     import contextlib
 
+    import check_inputs
     import closed_loop
     import run_suite
 
@@ -82,6 +84,9 @@ def pretend(evaluation, monkeypatch):
         else:
             yield None, sheet["name"], {"name": sheet["name"], "machine": "test"}
 
+    check = check_inputs.policy
+    monkeypatch.setattr(check_inputs, "policy", lambda asker, sheet, *what, **how: check(asker, sheet, *what, **how) if asker else {
+        "kind": "policy", "name": sheet["name"], "findings": [], "made_at": "", "folder": ""})
     monkeypatch.setattr(run_suite, "_policy", policy)
     monkeypatch.setattr(run_suite, "_alpasim_version", lambda python: "none")
     return lambda *how, **more: monkeypatch.setattr(closed_loop, "drives", fake_drives(*how, **more))
@@ -218,8 +223,10 @@ def test_the_hash_of_the_code_covers_all_of_it_that_can_change_a_score(evaluatio
                 todo += [f"{alias.name}.py" for alias in node.names]
             elif isinstance(node, ast.ImportFrom):
                 todo.append(f"{node.module}.py")
-    # Suites and sheets have hashes of their own. run_suite.py hands out cases and writes down what comes back.
-    rest = {"provenance.py", "registry.py", "run_suite.py", "suites.py"}
+    # Suites and sheets have hashes of their own. run_suite.py hands out cases and writes down what comes back. The input check
+    # says whether anything is scored, and not how high.
+    rest = {"provenance.py", "registry.py", "run_suite.py", "suites.py", "check_inputs.py", "check_dataset.py", "check_images.py",
+            "check_policy.py", "drive.py", "findings.py"}
     expect(seen == {*provenance.SCORING_CODE, *rest}, f"on neither side: {seen - rest - set(provenance.SCORING_CODE)}")
 
 
@@ -433,5 +440,7 @@ def test_a_suite_is_driven_in_alpasim(driven, tmp_path, monkeypatch):
     monkeypatch.setattr(run_suite, "SCENES_AT_ONCE", 3)
     done = run_suite.run(driven, "constant_velocity", runs=str(tmp_path))
     expect(done["complete"] and done["summary"]["outcomes"] == {"collision": 3, "off-road": 1, "clean": 1}, f"{done['summary']}")
+    answers = done["checks"]["policy"]["answers"]
+    expect(answers["speed"] == "passed" and {*answers.values()} == {"passed", "does not apply"}, f"the server that AlpaSim asks has not been checked: {answers}")
     expect(done["simulator_version"].startswith("alpasim_runtime ") and done["rows"][0]["simulator_version"] == done["simulator_version"], "version")
     expect(all(os.path.exists(os.path.join(done["folder"], r[k])) for r in done["rows"] for k in ("drive", "log")), "the logs are elsewhere")

@@ -7,6 +7,7 @@ needs:
     cam_l0: {looks: front left, view_deg: null, images: 1, every_s: 0.5}
     cam_f0: {looks: front, view_deg: null, images: 1, every_s: 0.5}
     cam_r0: {looks: front right, view_deg: null, images: 1, every_s: 0.5}
+  motion: true
 returns: {horizon_s: 4.0, step_s: 0.5}
 trained_on: [nuPlan (NAVSIM)]
 licence: {code: Apache-2.0, weights: Apache-2.0}

@@ -1,5 +1,5 @@
 name: constant_turn_rate
 title: keeps its speed and its turn rate
 code: policies:ConstantTurnRate
-needs: {}
+needs: {motion: true}
 returns: {horizon_s: null, step_s: null}

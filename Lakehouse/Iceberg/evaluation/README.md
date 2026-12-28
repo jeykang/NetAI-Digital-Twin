@@ -6,6 +6,7 @@ Terms follow [TERMINOLOGY.md](../TERMINOLOGY.md) (evaluator, driving policy, act
 |---|---|
 | score a policy at recorded moments (open loop) | `run_eval.py`: [What it reports](#what-it-reports), [Usage](#usage) |
 | let it drive (closed loop) | `closed_loop.py`: [Closed loop](#closed-loop) |
+| find out whether a new adapter or a new policy gets its inputs right | `check_inputs.py`: [Input check](#input-check) |
 | compare policies on the same cases, for example on Gold | `run_suite.py`: [Suites](#suites), [Runs and verdicts](#runs-and-verdicts) |
 | decide whether a new version may replace the old one | `gate.py`: [Runs and verdicts](#runs-and-verdicts) |
 
@@ -43,6 +44,7 @@ No dataset knowledge, no map handling, no I/O. That is the whole contract.
 
 Suites and gates also want a sheet for the policy, which says what it has to be given ([registry/](registry/README.md)). There
 it can run in a process and a Python version of its own (`--policy-python`), or on another machine (`--policy-at`).
+They score nothing before it has passed the [input check](#input-check).
 
 A **vision** model additionally reads `obs.sensors`, a history-bounded reader that
 refuses any request past the decision time or outside recorded sensor coverage, and
@@ -247,7 +249,7 @@ NVIDIA PhysicalAI, `Scenario.ego_center` has to say how far ahead of it the midd
 vehicle is. Datasets that
 store actors in a per-timestamp rig frame (NVIDIA PhysicalAI does) must lift each
 box using the ego pose at *that box's* reference timestamp — see
-`NvidiaAdapter._agents`.
+`NvidiaAdapter._agents`. Whether all of that is right, the [input check](#input-check) says.
 
 **Boxes have to come often enough.** In open loop an actor is there for 0.2 s before and after each of
 its boxes (`metrics.agent_at`). If more than 0.4 s lie between two of them it vanishes in between, and
@@ -333,6 +335,90 @@ On the 60 synthetic clips, from the fourth second on for twelve seconds:
 | `stationary` | 0 | 0.000 | makes no progress |
 
 [alpasim/](alpasim/README.md) is the older way into AlpaSim, with NVIDIA's reconstructed scenes and renderer.
+
+## Input check
+
+A wrong frame, unit or clock raises no error, it only makes scores worse. Until December 2026 the adapter for NVIDIA's dataset turned
+velocities once too often, and two experiments in June gave their policies the speed of another moment. No program complained. So
+`run_suite.py` and `gate.py` score nothing before the dataset's adapter and the policy have passed this check. They start it
+themselves, for the clips of the suite and the sensors that the policy uses. While you write an adapter or connect a policy,
+start it alone:
+
+```bash
+python check_inputs.py --dataset synthetic                      # the adapter, with all of its sensors
+python check_inputs.py --dataset synthetic --policy route_idm   # and the policy, with the cameras of this dataset
+```
+
+With the old adapter, a run now ends like this:
+
+```text
+nvidia_physicalai_av has not passed the input check, so nothing is scored:
+  speed: the velocity fits the way driven in 0% of 1376 half seconds. It would in 100% if it had been turned by the ego's heading once too often
+  acceleration: the acceleration bends the way as it was driven in 0% of 42 seconds in which the velocity changes. It would in 95% if it were given in the world's frame
+```
+
+**A dataset is compared with itself** (`check_dataset.py`), because an adapter says most things more than once. The velocity is
+also the change of position. A parked car keeps its place while the ego drives past it. The road lies at the height of the wheels,
+the points of a car lie in its box, and the road moves through the images as motion and calibration say.
+
+**A policy is asked for plans in small computed scenes** (`check_policy.py`), through the same server and code as in a run. One
+thing is changed at a time: the place and direction in the world, an image, the speed, the route, a car ahead. The plan has to
+change with everything that its sheet names, and with nothing else. Left has to be left. The check also measures the time per plan
+and the memory.
+
+| answer | means |
+|---|---|
+| passed | it is as promised, and the usual mistakes would have shown |
+| failed | it is not, and nothing is scored. The text names the mistake that would explain it, if one does |
+| not measured | this material cannot tell. If all drives go straight to the east, no velocity says which frame it is in |
+| does not apply | the sheet does not promise it |
+
+- **What could not be measured is no pass.** Every run repeats it in its remarks, and so does the verdict of a gate.
+- **Results are kept** in `../user_data/runs/checks/`, and used until the code, the sheet, the weights, the clips or something else
+  that can change an answer is another one. What has failed, or lacked a package, is looked at again each time. Two changes go unnoticed and need
+  `--again`: images or clouds that were replaced while the clips kept their names, and a module that the adapter only imports.
+- **What the policy said itself** is in `policy.log` beside the result, with the line at which it failed, if it did.
+- **Look at the pictures.** Whether the boxes fit on photographs, a person has to say: next to `check.json` are images with the boxes
+  drawn in them. They belong to the dataset, and its licence holds for them.
+- **Some things fail and are right.** Alpamayo 2 wants the images of seven cameras and drives by six of them. Such a question is
+  named in the sheet under `waived`, with the reason. Every run repeats that as well.
+- **`run_eval.py` and `closed_loop.py` do not ask for it.** Whoever uses them alone starts the check by hand.
+
+### An example of the authors
+
+Images in the wrong order, size or colours reach a policy as well, and no plan looks wrong for it. Only the plan that its authors' own
+code makes of the same input tells. So for a learned policy, run their demo, and keep what it was given and what it planned:
+
+```python
+import registry
+from check_policy import SAMPLES, Stills, write_sample
+from scenario import EgoState, Observation
+
+# As many images as the sheet says (height x width x 3, RGB), and at least the pose at the decision (frames as in scenario.py).
+# The last one of each is from the moment of the decision, t0_us.
+images = [(t_us, image), ...]
+motion = [EgoState(t_us, x, y, yaw, vx, vy), ...]
+given = Observation(clip_id="demo", dataset="", t0_us=t0_us, ego_history=motion, agent_history={}, ego_length=4.9, ego_width=1.9,
+                    ego_center=1.4, horizon_s=3.0, dt_s=0.5, sensors=Stills({"camera_front_wide_120fov": images}))
+# plan: what their code made of it, as (metres ahead, metres to the left) every dt_s
+write_sample(f"{SAMPLES}/vavam/demo", registry.policy("vavam"), given, plan, "their demo, at commit 1234567")
+```
+
+From then on the check asks the policy the same and compares the plans (`within_m`, 0.1 m unless said otherwise). `SAMPLES` is
+`../user_data/samples/`, which is not part of the repository. No policy has an example yet. Until it has, `sample` is "not measured".
+
+### What it has been tried on
+
+- **Dataset side, real recordings:** 40 mistakes, built into right adapters one after the other. On Argoverse 2 all were rejected, on
+  KITTI 39. There, images that are half a second old are "not measured". With the right adapters nothing fails.
+- **Dataset side, a computed recording** whose truth is known (`tests/audit/recording.py`), with every change of the code: more than
+  80 mistakes have to be rejected by name, and what is only unusual has to pass, such as a vehicle that waits, or poses with gaps.
+- **NVIDIA's adapter** has been tried on computed files in NVIDIA's layout, not on the dataset itself. It gives no camera calibration,
+  so how its images fit is "not measured".
+- **Policy side:** the policies of this repository, and the code that prepares the input of Alpamayo 1.5, Alpamayo 2, VaVAM and
+  DiffusionDrive, with a small stand-in for the network. The errors of June were put back into it and are rejected. No trained
+  network has gone through it yet. The scenes are drawings: a network that knows only photographs may plan nothing sensible in them.
+  Then `speed`, `command` and `tracks` are "not measured", and only an example of its authors shows whether it reads its input right.
 
 ## Suites
 
@@ -530,6 +616,8 @@ because its clips are not in the on-disk subset.
 | `stand_in.py` | drawn images for it, as an adapter's images and as AlpaSim's renderer, and a policy that drives by them alone |
 | `registry.py`, `registry/` | a sheet for every policy and dataset, and the table of what runs where |
 | `suites.py`, `suites/` | fixed lists of cases, also from a Gold release, so that all policies are measured at the same moments |
+| `check_inputs.py`, `check_dataset.py`, `check_images.py`, `check_policy.py` | the input check: the program, and what it asks of an adapter, its cameras and a policy |
+| `findings.py`, `drive.py` | how an answer is found, and a clip as arrays for it |
 | `run_suite.py` | runs policies on a suite, continues what was stopped, keeps the full record |
 | `gate.py`, `gates/` | compares a candidate with a baseline on terms that were registered before, and gives the verdict |
 | `policy_server.py`, `policy_client.py` | a policy in a process and Python of its own, behind AlpaSim's driver protocol |

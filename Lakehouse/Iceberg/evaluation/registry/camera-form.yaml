@@ -1,0 +1,27 @@
+# The cameras of a dataset, or those that a policy was trained with: their lenses, and where they sit on the vehicle. With this
+# the images of one can be converted to what the other would show. For a dataset, `python registry.py cameras --dataset ...`
+# fills it in. If the vehicles are not all alike, take one that is like most of them: every clip is converted with its own
+# calibration, and this one says beforehand how much of a view is covered.
+
+name: my_cameras                # what `camera_set` in a sheet says
+title: whose cameras they are
+above_road_m: 0.0               # how high above the road the place is that positions are counted from. 0: on the road
+
+cameras:
+  camera_front:
+    width: 1920
+    height: 1080
+    model: pinhole              # pinhole, fisheye or ftheta
+    fx: 1000.0                  # focal lengths and principal point, in pixels. The middle of the first pixel is (0, 0)
+    fy: 1000.0
+    cx: 960.0
+    cy: 540.0
+    distortion: []              # pinhole: k1 to k6, p1, p2, s1 to s4, as in OpenCV's rational model. fisheye: k1 to k4, as in
+                                # OpenCV, and the largest angle in radians. ftheta: c1, c2, ... for a lens that shows what lies
+                                # at an angle a to its axis, in radians, fx a (1 + c1 a + c2 a^2 + ...) pixels from the middle
+    position: [1.6, 0.0, 1.5]   # in metres: ahead of the rear axle, to the left, up
+    rotation: [-0.5, 0.5, -0.5, 0.5]    # quaternion x, y, z, w, from the camera's axes (x right, y down, z into the image)
+                                # to the vehicle's (x ahead, y left, z up)
+licence: null                   # of the numbers. That of a dataset may forbid to pass its calibration on
+sources: []
+notes: null

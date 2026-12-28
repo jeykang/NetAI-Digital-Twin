@@ -14,7 +14,7 @@ np = pytest.importorskip("numpy")
 pytest.importorskip("cv2")
 pytest.importorskip("yaml")
 
-RULES = ("stationary", "constant_velocity", "constant_turn_rate", "reactive_idm", "route_idm", "image_follower")
+RULES = ("stationary", "constant_velocity", "constant_turn_rate", "reactive_idm", "route_idm", "image_follower", "image_follower_nuplan")
 replace = dataclasses.replace
 
 
@@ -24,7 +24,8 @@ def _check(policy, sheet, dataset="synthetic", **more):
 
     sheet = {**(registry.policy(sheet) if isinstance(sheet, str) else sheet)}
     asked = {k: sheet["returns"][k] or usual for k, usual in (("horizon_s", 4.0), ("step_s", 0.5))}
-    return check_policy.check(policy, sheet, asked, **{"cameras": registry.dataset(dataset)["cameras"], "sample": "/nowhere", **more})
+    return check_policy.check(policy, sheet, asked, **{
+        "cameras": check_policy.cameras_of(sheet, registry.dataset(dataset)), "sample": "/nowhere", **more})
 
 
 def _failed(out):
@@ -253,15 +254,32 @@ def test_the_first_plan_does_not_count_for_the_time(evaluation):
 # ── the wrappers of learned policies ─────────────────────────────────────────────────────
 
 
-SMALL = {"width": 320, "height": 180}
-
-
 def _cameras(name):
-    """Those of NVIDIA's dataset. A wrapper that cuts or scales images needs them in full size."""
+    """What it sees through in a run on NVIDIA's dataset. Only a wrapper that cuts or scales images needs them in full size."""
+    import check_policy
     import registry
 
-    there = registry.dataset("nvidia_physicalai_av")["cameras"]
-    return there if name in ("diffusiondrive", "vavam") else {k: {**c, **SMALL} for k, c in there.items()}
+    def smaller(c, times=6):
+        return replace(c, width=c.width // times, height=c.height // times, fx=c.fx / times, fy=c.fy / times,
+                       cx=(c.cx + 0.5) / times - 0.5, cy=(c.cy + 0.5) / times - 0.5)
+
+    there = check_policy.cameras_of(registry.policy(name), registry.dataset("nvidia_physicalai_av"))
+    return there if name in ("diffusiondrive", "vavam") else {k: (smaller(c), hz) for k, (c, hz) in there.items()}
+
+
+def test_a_policy_sees_the_scenes_as_in_a_run(evaluation):
+    """Through its own cameras if it has any. Of converted images there are as many as of the slowest camera they are made from,
+    and of simulated ones ten a second."""
+    import check_policy
+    import registry
+
+    sheet, data, own = registry.policy("diffusiondrive"), registry.dataset("nvidia"), registry.camera_set("nuplan")
+    data["cameras"]["camera_cross_left_120fov"]["hz"] = 12
+    there = check_policy.cameras_of(sheet, data, registry.match(sheet, data, "open_loop")["converted"])
+    expect(there == {"cam_l0": (own["cam_l0"], 12), "cam_f0": (own["cam_f0"], 30), "cam_r0": (own["cam_r0"], 30)}, f"{there}")
+    expect(check_policy.cameras_of(sheet, data) == {name: (own[name], 10) for name in there}, "in a simulator")
+    there = check_policy.cameras_of(registry.policy("alpamayo_1_5"), data)
+    expect(there["camera_cross_left_120fov"] == (registry.camera_set("nvidia")["camera_cross_left_120fov"], 12), f"{there}")
 
 
 WRAPPERS = {"diffusiondrive": networks.diffusiondrive, "vavam": networks.vavam, "alpamayo_1_5": networks.alpamayo,
@@ -339,7 +357,7 @@ def test_images_that_a_wrapper_leaves_out_are_noticed(evaluation, monkeypatch):
     right = policy.enc
     policy.enc = lambda images: right(np.repeat(images[-1:], len(images), 0))
     failed = _failed(_check(policy, "vavam", cameras=_cameras("vavam")))
-    expect(list(failed) == ["input camera_front_wide_120fov 3.5 s back"], f"{failed}")
+    expect(list(failed) == ["input cam_f0 3.5 s back"], f"{failed}")
     policy = networks.alpamayo(monkeypatch)
     images = policy._images
     policy._images = lambda obs: (lambda frames, cameras: (np.concatenate([frames[:8], frames[4:8], frames[12:]]), cameras))(*images(obs))
@@ -469,7 +487,8 @@ def test_the_scenes_pass_the_check_of_a_dataset(evaluation):
 
     sheet = {**registry.policy("route_idm"), "needs": {**registry.policy("route_idm")["needs"], "lidar": True, "cameras": {"camera_front": {}}}}
     dataset = {**registry.dataset("synthetic"), "lidar": True, "road_edges": False, "route": False}
-    ask = check_policy.Asker(None, sheet, {"horizon_s": 4.0, "step_s": 0.5}, dataset["cameras"], "automobile")
+    cameras = {name: (camera, 10) for name, camera in registry.camera_set("synthetic").items()}
+    ask = check_policy.Asker(None, sheet, {"horizon_s": 4.0, "step_s": 0.5}, cameras, "automobile")
     cars = (check_policy.CAR_AHEAD, (24.0, 3.5, 0.0), (14.0, -4.5, 0.0), (32.0, 3.5, -7.0))
     worlds = {f"{speed}-{change}-{bend}": check_policy.World(speed, change, bend, cars)
               for speed, change, bend in ((8.0, 0.0, 0.0), (7.0, -1.0, 0.02), (9.0, 2.0, -0.03), (12.0, -3.0, 0.01), (6.0, 1.5, 0.05), (10.0, -2.5, -0.02))}

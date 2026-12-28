@@ -40,6 +40,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 import provenance
+import registry
 from findings import FAILED, NOT_APPLICABLE, NOT_MEASURED, PASSED, PROMISED, finding, in_order, settle
 from frames import Frame, heading, turned
 from policies import NoPlan
@@ -49,8 +50,7 @@ from synthetic import CAR, CENTER, FRONT, LANE_M, LENGTH, SHOULDER_M, WIDTH, Roa
 SAME_M = 0.1                    # plans that are nowhere further apart are the same one
 NOTHING_M = 1e-6                # and these have not even noticed what was changed
 SEEDS = 6                       # so many pairs of plans tell a different plan from a different throw of the dice
-POSES_HZ, SWEEPS_HZ = 10, 10
-LOOKS_DEG = {"front": 0, "front left": 60, "front right": -60, "rear": 180, "rear left": 130, "rear right": -130}
+POSES_HZ, SWEEPS_HZ, SIMULATED_HZ = 10, 10, 10       # the last one is of the images in closed loop
 CROSSING_M, CORNER_M = 6.0, 8.0     # to the crossing road, and the radius of the turn into it
 SAMPLES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "user_data", "samples")
 
@@ -161,9 +161,19 @@ SPEEDS = (World(4.0), World(8.0), World(12.0), World(8.0, -3.0), World(5.0, -3.5
 
 # ── what the sensors see in it ───────────────────────────────────────────────────────────
 
+def cameras_of(sheet: dict, data: dict, converted: Optional[Dict[str, dict]] = None) -> Dict[str, Tuple[Camera, float]]:
+    """{name: (camera, images a second)}: what the policy sees through in a run on the dataset with the sheet `data`. If its images are
+    `converted` (registry.match), there are as many as of the slowest camera that they are made from."""
+    described = sheet["needs"]["camera_set"] or data["camera_set"]
+    known, there = registry.camera_set(described) if described else {}, data["cameras"]
+    return {name: (known.get(name) or camera_of(name, there[name]),
+                   min((there[source]["hz"] for source in ([part["camera"] for part in converted[name]["from"]] if converted else [name])
+                        if source in there), default=SIMULATED_HZ)) for name in sheet["needs"]["cameras"]}
+
+
 def camera_of(name: str, form: dict) -> Camera:
     """A camera of a dataset's sheet. Where it sits on the vehicle, the sheet does not say."""
-    turn = math.radians(LOOKS_DEG[form["looks"]])
+    turn = math.radians(registry.LOOKS_DEG[form["looks"]])
     f = form["width"] / 2 / math.tan(math.radians(min(form["view_deg"], 150.0)) / 2)
     return Camera(name, form["width"], form["height"], f, f, form["width"] / 2, form["height"] / 2,
                   (0.3 + 1.3 * math.cos(turn), 0.8 * math.sin(turn), 1.5), turned(heading(turn), FRONT.rotation))
@@ -241,12 +251,12 @@ class Shown:
 class Asker:
     """Puts scenes to a policy as the evaluator would, and remembers the plans."""
 
-    def __init__(self, policy, sheet: dict, asked: dict, cameras: Dict[str, dict], car: str):
-        """`policy` is one of this process or a policy_client.RemotePolicy. `cameras` are the forms of the dataset's
-        cameras, `car` is what it calls a car."""
+    def __init__(self, policy, sheet: dict, asked: dict, cameras: Dict[str, Tuple[Camera, float]], car: str):
+        """`policy` is one of this process or a policy_client.RemotePolicy. `cameras` are as from cameras_of(), `car` is
+        what the dataset calls a car."""
         self.policy, self.sheet, self.asked, self.car = policy, sheet, asked, car
         named = {name: cameras[name] for name in sheet["needs"]["cameras"]}
-        self.cameras, self.hz = {n: camera_of(n, c) for n, c in named.items()}, {n: c["hz"] for n, c in named.items()}
+        self.cameras, self.hz = {n: camera for n, (camera, _) in named.items()}, {n: hz for n, (_, hz) in named.items()}
         self.learned = bool(sheet["trained_on"])
         self.took: List[float] = []
         self.why: Optional[str] = None          # there was no plan the last time
@@ -609,10 +619,10 @@ AFTER = {"axes": ("seed",), "input": ("seed", "axes"), "sheet": ("seed", "axes")
          "sample": (*_READ, "speed", "command", "tracks")}
 
 
-def check(policy, sheet: dict, asked: dict, *, cameras: Optional[Dict[str, dict]] = None, car: str = CAR[2],
+def check(policy, sheet: dict, asked: dict, *, cameras: Optional[Dict[str, Tuple[Camera, float]]] = None, car: str = CAR[2],
           sample: Optional[str] = None) -> dict:
-    """{"findings": [...], "measured": {...}}. `policy` has plan(observation). `asked` is the length of its plans,
-    `cameras` those of the dataset's sheet, `car` what the dataset calls a car and `sample` the folder of its authors' examples."""
+    """{"findings": [...], "measured": {...}}. `policy` has plan(observation). `asked` is the length of its plans, `cameras` are as
+    from cameras_of(), `car` is what the dataset calls a car and `sample` the folder of its authors' examples."""
     if sheet["needs"]["recording"]:
         return {"findings": [finding("plans", NOT_APPLICABLE, "it returns the recorded drive")], "measured": {}}
     ask = Asker(policy, sheet, asked, cameras or {}, car)

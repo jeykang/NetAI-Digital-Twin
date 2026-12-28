@@ -299,13 +299,16 @@ def test_what_a_policy_needs_comes_from_its_sheet(evaluation):
     import closed_loop
     import registry
 
-    sheet = registry.policy("route_idm")
-    expect(closed_loop.settings(sheet) == {"warmup_s": 2.0, "cameras": (), "send_recording": False}, "not the usual")
-    expect(closed_loop.settings(registry.policy("replay_human"))["send_recording"], "it needs the recording")
+    sheet, data = registry.policy("route_idm"), registry.dataset("synthetic")
+    expect(closed_loop.settings(sheet, data) == {"warmup_s": 2.0, "cameras": (), "camera_set": None, "send_recording": False}, "not the usual")
+    expect(closed_loop.settings(registry.policy("replay_human"), data)["send_recording"], "it needs the recording")
+    for name, cameras, its_own in (("image_follower", ("camera_front",), None), ("image_follower_nuplan", ("cam_f0",), "nuplan")):
+        got = closed_loop.settings(registry.policy(name), data)
+        expect((got["cameras"], got["camera_set"]) == (cameras, its_own), f"{name}: {got}")
     camera = {"looks": "front", "view_deg": 90, "every_s": 0.5}
     for n, warmup_s in ((1, 2.0), (5, 2.0), (6, 2.5), (8, 3.5)):
         eyes = {**sheet, "needs": {**sheet["needs"], "cameras": {"a": {**camera, "images": n}, "b": {**camera, "images": 1}}}}
-        got = closed_loop.settings(eyes)
+        got = closed_loop.settings(eyes, data)
         expect(got["cameras"] == ("a", "b") and got["warmup_s"] == warmup_s, f"{n} images: {got}")
 
 
@@ -589,6 +592,10 @@ def test_images_of_the_drive_reach_the_policy(alpasim, adapter, tmp_path):
     rows = alpasim("stand_in:ImageFollower", [_case(c) for c in ("bend-01", "bend-02", "standing-01")], cameras=("camera_front",))
     expect(all(r["outcome"] == "clean" and r["renderer_version"].startswith("stand_in") for r in rows.values()),
            f"{ {c: r['outcome'] for c, r in rows.items()} }")
+    # One that only knows nuPlan's front camera gets that one on the simulated vehicle. With the camera of the clip it leaves the road.
+    for own, clean in (({"cameras": ("cam_f0",), "camera_set": "nuplan"}, True), ({"cameras": ("camera_front",)}, False)):
+        rows = alpasim("stand_in:NuplanFollower", [_case(c) for c in ("bend-01", "bend-02")], **own)
+        expect(all((r["outcome"] == "clean") == clean for r in rows.values()), f"{own}: { {c: r['outcome'] for c, r in rows.items()} }")
 
 
 def test_nothing_drives_on_when_the_evaluator_is_gone(alpasim, tmp_path):

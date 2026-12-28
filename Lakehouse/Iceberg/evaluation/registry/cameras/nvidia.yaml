@@ -1,0 +1,40 @@
+name: nvidia
+title: the seven cameras of NVIDIA's recording vehicles
+above_road_m: 0.0
+cameras:
+  camera_front_wide_120fov:
+    {width: 1920, height: 1080, model: ftheta, fx: 944.659, fy: 944.659, cx: 954.206, cy: 757.154,
+     distortion: [0.000725314291, 0.00704381468, -0.0426394472, 0.0163441289],
+     position: [2.264681, 0.02618375, 1.500057], rotation: [-0.492594, 0.4980721, -0.5044788, 0.5047539]}
+  camera_front_tele_30fov:
+    {width: 1920, height: 1080, model: ftheta, fx: 3675.75, fy: 3675.75, cx: 978.444, cy: 597.666,
+     distortion: [0.0486390457, -0.105396966, -0.0031116815, 0.00490558736],
+     position: [2.214747, 0.001131, 1.479122], rotation: [0.4951242, -0.493813, 0.5072961, -0.5036382]}
+  camera_cross_left_120fov:
+    {width: 1920, height: 1080, model: ftheta, fx: 938.616, fy: 938.616, cx: 964.863, cy: 744.439,
+     distortion: [0.00438188548, -0.0117196635, -0.0175710362, 0.00505029331],
+     position: [1.327272, 0.8489759, 1.334282], rotation: [-0.6749692, 0.01900897, -0.02903044, 0.7370295]}
+  camera_cross_right_120fov:
+    {width: 1920, height: 1080, model: ftheta, fx: 936.992, fy: 936.992, cx: 958.41, cy: 744.298,
+     distortion: [0.00308957612, -0.00697416135, -0.0235081924, 0.00765585415],
+     position: [1.298143, -0.7262125, 1.334315], rotation: [0.02651002, -0.6813288, 0.7310798, -0.02471024]}
+  camera_rear_left_70fov:
+    {width: 1920, height: 1080, model: ftheta, fx: 1571.279, fy: 1571.279, cx: 933.829, cy: 557.207,
+     distortion: [0.0617252237, -0.162548117, 0.096002052, 0.062360318],
+     position: [2.157691, 1.018746, 1.150014], rotation: [-0.5704559, -0.4019842, 0.4070162, 0.5893442]}
+  camera_rear_right_70fov:
+    {width: 1920, height: 1080, model: ftheta, fx: 1564.083, fy: 1564.083, cx: 968.899, cy: 553.866,
+     distortion: [0.0645336702, -0.168839612, 0.0956962767, 0.0642560091],
+     position: [2.171326, -0.863705, 1.116008], rotation: [-0.395617, -0.5722287, 0.5917842, 0.407226]}
+  camera_rear_tele_30fov:
+    {width: 1920, height: 1080, model: ftheta, fx: 3680.577, fy: 3680.577, cx: 1032.453, cy: 514.071,
+     distortion: [-0.0500850268, 0.781930014, -3.30630351, 4.39010746],
+     position: [-0.9, 0.0, 1.5], rotation: [-0.5, -0.5, 0.5, 0.5]}
+licence: Apache-2.0 for both files that the numbers are from
+sources:
+  - https://github.com/nv-tlabs/Cosmos-Drive-Dreams/blob/main/cosmos-drive-dreams-toolkits/assets/default_ftheta_intrinsic.tar
+  - https://github.com/NVIDIA/NuRec/blob/main/skills/nurec/references/rig-json/rig.json
+notes: >-
+  One vehicle that stands for many. The lenses are the ones that NVIDIA gives as its default, the places those of its
+  sample vehicle hyperion_8.1_l. No place is published for camera_rear_tele_30fov: this one is assumed, in the middle of the
+  rear end and looking straight back. The numbers of single vehicles come with NVIDIA's dataset and may not be passed on.

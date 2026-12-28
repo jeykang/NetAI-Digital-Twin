@@ -26,12 +26,13 @@ The exit code is 0 if nothing has failed, and 1 otherwise.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import shutil
 import sys
 import tempfile
-from typing import Collection, Iterable, List, Optional, Sequence, Tuple
+from typing import Collection, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import check_dataset
 import check_policy
@@ -91,15 +92,16 @@ def dataset(adapter, sheet: dict, *, runs: str, clips: Optional[Iterable[str]] =
     return _kept(runs, "dataset", sheet, identity, again, lambda folder: check_dataset.check(adapter, sheet, named, n, sensors, folder))
 
 
-def policy(asker, sheet: dict, asked: dict, about: dict, data: dict, car: Optional[str], *, runs: str, again: bool = False,
-           log: Optional[str] = None) -> dict:
-    """The result for a policy. `asker` answers for it (run_suite._policy), and `about` is what it says of itself. `data` is
-    the sheet of the dataset, and `car` what that calls a car. The folder gets a copy of `log`, the file its server writes."""
-    cameras, car = {name: data["cameras"][name] for name in sheet["needs"]["cameras"]}, car or CAR[2]
+def policy(asker, sheet: dict, asked: dict, about: dict, cameras: Dict[str, tuple], car: Optional[str], *, runs: str,
+           again: bool = False, log: Optional[str] = None) -> dict:
+    """The result for a policy. `asker` answers for it (run_suite._policy), and `about` is what it says of itself. `cameras`
+    are what it sees through (check_policy.cameras_of), and `car` is what the dataset calls a car. The folder gets a copy of
+    `log`, the file its server writes."""
+    car = car or CAR[2]
     weights, examples = about.get("weights") or {}, os.path.join(check_policy.SAMPLES, sheet["name"])
     identity = {"policy": registry.fingerprint(sheet), "seeded": sheet["seeded"], "learned": bool(sheet["trained_on"]), "asked": asked,
                 "weights": weights.get("sha256") or weights.get("problem"), "code": [provenance.code()["code_sha256"], about.get("code_sha256")],
-                "cameras": cameras, "car": car, "examples": provenance.tree_hash([examples]) if os.path.isdir(examples) else None,
+                "cameras": {name: [dataclasses.asdict(camera), hz] for name, (camera, hz) in cameras.items()}, "car": car, "examples": provenance.tree_hash([examples]) if os.path.isdir(examples) else None,
                 "machine": about.get("machine")}
 
     def ask(folder):
@@ -197,7 +199,8 @@ def main(arguments: Optional[Sequence[str]] = None):
             with tempfile.TemporaryDirectory(prefix="input-check-") as made:
                 log = os.path.join(made, LOG)
                 with run_suite._policy(sheet, level, asked, python=a.policy_python, at=a.policy_at, log=log) as (asker, _, about):
-                    fine.append(report(policy(asker, sheet, asked, about, data, result["car"], runs=a.runs, again=a.again, log=log), sheet))
+                    fine.append(report(policy(asker, sheet, asked, about, check_policy.cameras_of(sheet, data, found["converted"]),
+                                              result["car"], runs=a.runs, again=a.again, log=log), sheet))
     except (RuntimeError, registry.SheetError) as error:
         sys.exit(f"\n{error}")
     sys.exit(0 if all(fine) else 1)

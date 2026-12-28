@@ -43,11 +43,21 @@ import adapters                     # noqa: E402
 import evaluator                    # noqa: E402
 import policies as P                # noqa: E402
 import provenance                   # noqa: E402
+import registry                     # noqa: E402
 from selection import select_clips as choose_clips  # noqa: E402
 
 
 def load_policy(spec: str, adapter):
-    return P.load(spec)
+    """The policy. If the sheets of policy and dataset say that it knows other cameras, it gets the images converted. Without
+    sheets it takes those of the dataset as they are."""
+    policy = P.load(spec)
+    if policy.name not in registry.names("policies") or adapter.name not in registry.names("datasets"):
+        return policy
+    sheet = registry.policy(policy.name)
+    found = registry.match(sheet, registry.dataset(adapter.name), "open_loop")
+    for text in found["reasons"]:
+        print(f"[eval] {policy.name} {found['answer']}: {text}", flush=True)
+    return registry.with_own_cameras(policy, sheet, found["converted"])
 
 
 def select_clips(a, adapter):

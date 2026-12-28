@@ -450,11 +450,41 @@ def test_a_camera_survives_the_way_and_an_unknown_lens_is_refused(evaluation):
     for camera in (Camera("a", 1920, 1080, 960.0, 961.0, 950.0, 541.0, **where),
                    Camera("b", 640, 360, 320.0, 321.0, 319.0, 181.0, **where, distortion=(0.1, -0.05, 0.01)),
                    Camera("c", 640, 360, 320.0, 321.0, 319.0, 181.0, **where, distortion=(0.1, 0, 0, 0, 0, 0, 0.001, 0.002)),
-                   Camera("d", 1920, 1080, 500.0, 501.0, 950.0, 541.0, **where, model="fisheye", distortion=(0.1, 0.2, 0.3, 0.4, 1.5))):
+                   Camera("d", 1920, 1080, 500.0, 501.0, 950.0, 541.0, **where, model="fisheye", distortion=(0.1, 0.2, 0.3, 0.4, 1.5)),
+                   Camera("f", 1920, 1080, 944.0, 944.0, 954.0, 757.0, **where, model="ftheta", distortion=(0.0007, 0.007, -0.043, 0.016)),
+                   Camera("g", 1920, 1080, 472.0, 944.0, 477.0, 757.0, **where, model="ftheta", distortion=(0.0007, 0.007, -0.043, 0.016)),
+                   Camera("h", 1920, 1080, 944.0, 944.0, 954.0, 757.0, **where, model="ftheta")):
         got = protocol.camera_of(protocol.camera_message(camera))
-        expect(got == camera, f"{got} is not {camera}")
+        expect(got == dataclasses.replace(camera, distortion=got.distortion) and got.distortion == pytest.approx(camera.distortion), f"{got} is not {camera}")
     with pytest.raises(ValueError, match="kannala"):
         protocol.camera_message(Camera("e", 1, 1, 1, 1, 1, 1, **where, model="kannala"))
+
+
+def test_a_simulator_may_describe_nvidias_lens_in_other_ways(evaluation):
+    """AlpaSim's messages have a polynomial for each direction, and a matrix for images that were stretched or skewed."""
+    import cameras
+    import protocol
+    from scenario import Camera
+
+    camera = Camera("f", 1920, 1080, 944.0, 944.0, 954.0, 757.0, (1.5, 0.25, 1.25), (-0.5, 0.5, -0.5, 0.5), "ftheta", (0.0007, 0.007, -0.043, 0.016))
+    seen = np.array([[0.4, 0.2, 1.0], [-0.9, 0.1, 1.0], [0.0, -0.3, 1.0]])
+    angle = np.linspace(0.0, 1.4, 500)
+    far = np.linalg.norm(cameras.pixels(camera, np.stack([np.sin(angle), 0 * angle, np.cos(angle)], 1)) - (camera.cx, camera.cy), axis=1)
+    powers = range(1, 6)
+    back = np.linalg.lstsq(np.stack([(far / 1000) ** n for n in powers], 1), angle, rcond=None)[0] / [1000.0 ** n for n in powers]
+    message = protocol.camera_message(camera)
+    lens = message.intrinsics.ftheta_param
+    lens.reference_poly = lens.PIXELDIST_TO_ANGLE
+    lens.pixeldist_to_angle_poly.extend([0.0, *back])
+    lens.angle_to_pixeldist_poly[1] = 7.0                       # the one that does not count
+    got = protocol.camera_of(message)
+    expect(np.abs(cameras.pixels(got, seen) - cameras.pixels(camera, seen)).max() < 1.0, f"{got}")
+    message = protocol.camera_message(camera)
+    message.intrinsics.ftheta_param.linear_cde.linear_c = 0.0   # not said
+    expect(protocol.camera_of(message).fx == 944.0, "without the matrix, nothing is stretched")
+    message.intrinsics.ftheta_param.linear_cde.linear_d = 0.01
+    got = protocol.camera_of(message)
+    expect(math.isnan(got.fx) and np.isnan(cameras.pixels(got, seen)).any(1).all(), "a skewed image is taken for one that is not")
 
 
 def test_the_messages_are_the_ones_of_alpasim(evaluation):

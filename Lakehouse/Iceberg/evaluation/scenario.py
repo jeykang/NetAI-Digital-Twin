@@ -69,7 +69,8 @@ VRU_CLASSES = {"person", "pedestrian", "rider", "cyclist", "bicycle",
 
 @dataclass(frozen=True)
 class Camera:
-    """One camera of a clip: its image, its lens and where it sits on the vehicle."""
+    """One camera: its image, its lens and where it sits on the vehicle. cameras.py says where in the image a thing
+    appears, and makes the images of one camera out of those of others."""
     name: str
     width: int
     height: int
@@ -77,13 +78,17 @@ class Camera:
     fy: float
     cx: float
     cy: float
-    # Position in the frame of the ego pose (x forward, y left, z up), and the rotation from the
-    # camera's axes (x right, y down, z into the image) to that frame, as a unit quaternion
-    # x, y, z, w.
+    # Position in the frame of the ego pose (x forward, y left, z up), with the height counted from the
+    # road, and the rotation from the camera's axes (x right, y down, z into the image) to that frame, as
+    # a unit quaternion x, y, z, w.
     position: Tuple[float, float, float]
     rotation: Tuple[float, float, float, float]
-    model: str = "pinhole"
-    distortion: Tuple[float, ...] = ()      # coefficients of `model`, in that model's own order
+    model: str = "pinhole"                  # or "fisheye", or "ftheta" (NVIDIA's cameras)
+    distortion: Tuple[float, ...] = ()      # coefficients of `model`, in the order that protocol.py gives
+
+    def __post_init__(self):
+        for name in ("position", "rotation", "distortion"):         # also if an adapter gives lists: cameras are used as keys
+            object.__setattr__(self, name, tuple(getattr(self, name)))
 
 
 @dataclass(frozen=True)

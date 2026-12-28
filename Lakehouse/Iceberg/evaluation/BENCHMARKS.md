@@ -10,7 +10,8 @@ dt 0.5 s, 3 decision points per clip. Raw records in `.results_*.runmeta.json`
 > DiffusionDrive and `reactive_idm`. See `EVALUATOR_VERSION` in `evaluator.py` for the list. No
 > run has been repeated with version 2 yet: do not compare new scores with these, and do not
 > read the differences between policies as confirmed. Costs, memory and feasibility are not
-> affected.
+> affected. Since 28 December 2026, VaVAM and DiffusionDrive also get images converted to nuPlan's
+> cameras, with which they were trained ([README.md](README.md#converted-images)). Here they saw NVIDIA's.
 
 ## Scores
 
@@ -213,7 +214,7 @@ below the naive baseline — the expected shape. Two details are still informati
 
 | detail | value | source |
 |---|---|---|
-| resize | factor 3.75 -> 512x288 | VaVAM's own **nuplan** preset; nuPlan frames are 1920x1080, exactly this dataset's resolution, so no geometry is invented |
+| resize | factor 3.75 -> 512x288 | VaVAM's own **nuplan** preset; nuPlan frames are 1920x1080, exactly this dataset's resolution. But the lens is another one: NVIDIA's front camera sees 120°, nuPlan's 72°, so everything was smaller than VaVAM knows it (corrected 2026-12-28; now the images are converted) |
 | normalisation | `2.0 * x - 1.0` -> [-1,1] | `vam/datalib/token_creator.py` |
 | tokeniser | `VQ_ds16_16384_llamagen_encoder.jit`, output (8, 18, 32) int64 | released asset; the action model takes tokens, not pixels |
 | history | 8 frames @ 2 Hz | `sequence_length`, matching the action rate |

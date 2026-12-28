@@ -3,8 +3,9 @@ title: VaVAM, an action expert on a video model (valeo.ai)
 code: policy_vavam:VaVAMPolicy
 needs:
   images: photographs
+  camera_set: nuplan
   cameras:
-    camera_front_wide_120fov: {looks: front, view_deg: 120, images: 8, every_s: 0.5}
+    cam_f0: {looks: front, view_deg: 72, images: 8, every_s: 0.5}
 adapted:
   - is always told to go straight on
 returns: {horizon_s: 3.0, step_s: 0.5}
@@ -16,4 +17,7 @@ sources:
   - https://github.com/valeoai/VideoActionModel
   - https://github.com/valeoai/VideoActionModel/blob/main/LICENSE_MODEL
   - https://github.com/NVlabs/alpasim/blob/main/src/driver/pyproject.toml
-notes: Memory as measured in BENCHMARKS.md.
+notes: >-
+  Memory as measured in BENCHMARKS.md. It was trained on other cameras as well, but our bridge scales its images as VaVAM's code does
+  for nuPlan. Open-loop results from before 28 December 2026 were made with NVIDIA's front camera as it is. AlpaSim has put nuPlan's in
+  its place since version 0.134.0.

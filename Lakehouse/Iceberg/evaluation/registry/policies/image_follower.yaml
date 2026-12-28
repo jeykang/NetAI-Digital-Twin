@@ -3,6 +3,7 @@ title: keeps its lane and its distance by the drawn images alone (stand_in.py)
 code: stand_in:ImageFollower
 needs:
   images: drawings
+  camera_set: synthetic
   cameras:
     camera_front: {looks: front, view_deg: 90, images: 1, every_s: 0.1}
   motion: true

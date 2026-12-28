@@ -90,8 +90,73 @@ def test_the_adapter_of_june_stops_a_run(files, tmp_path, monkeypatch):
     expect(not list((tmp_path / "runs").glob("june--*")), "it is scored all the same")
 
 
+def test_the_cameras_are_those_of_the_calibration_files(files, capsys):
+    import cameras
+    import numpy as np
+    import registry
+    from scenario import Camera
+
+    adapter, _, _ = files
+    first, second, third = list(CLIPS)[:3]
+    expect(adapter.load(first).cameras == {}, "there are no files with a calibration yet")
+    adapter, usual = type(adapter)(), registry.camera_set("nvidia")
+
+    def lens(clip, name, row):
+        if clip == second and name == "camera_front_wide_120fov":           # only the way back, from pixels to the angle
+            far = np.linspace(0.0, 1500.0, 400)
+            angle = np.arctan(far / 900.0)
+            back = np.linalg.lstsq(np.stack([far ** n for n in range(1, 5)], 1), angle, rcond=None)[0]
+            return {**{k: v for k, v in row.items() if "poly" not in k}, **{f"bw_poly_{n}": v for n, v in enumerate([0.0, *back])}}
+        if clip == second and name == "camera_rear_tele_30fov":             # it turns back within the image
+            return {**row, "fw_poly_0": 5.0, "fw_poly_2": -9e4}
+        if clip == third and name == "camera_front_tele_30fov":             # nothing is said about it
+            return {k: v for k, v in row.items() if "poly" not in k}
+        return None if clip == third and name == "camera_front_wide_120fov" else row
+
+    nvidia_files.write_calibration(adapter.root, CLIPS, usual, lens)
+    seen = np.array([[0.2, 0.1, 1.0], [-1.0, 0.3, 1.0], [0.0, -0.2, 1.0]])
+    for name, camera in adapter.load(first).cameras.items():
+        want = usual[name]
+        cut = Camera(**{**vars(want), "distortion": want.distortion[:3]})   # the files have one coefficient less
+        expect((camera.name, camera.width, camera.height, camera.model) == (name, 1920, 1080, "ftheta"), f"{camera}")
+        expect(camera.position == pytest.approx(want.position) and np.allclose(camera.rotation, want.rotation, atol=1e-6), f"{camera} is not where {want} is")
+        expect(np.allclose(cameras.pixels(camera, seen), cameras.pixels(cut, seen), equal_nan=True), f"{camera} does not see what {cut} sees")
+    expect(set(adapter.load(first).cameras) == set(usual) == set(adapter.CAMERAS), "all seven")
+    other = adapter.load(second).cameras
+    expect(set(usual) - set(other) == {"camera_rear_tele_30fov"} and "the polynomial of its lens turns back within the image" in capsys.readouterr().out, f"{list(other)}")
+    at = cameras.pixels(other["camera_front_wide_120fov"], np.array([[0.5, 0.0, 1.0]]))[0]
+    expect(math.dist(at, (usual["camera_front_wide_120fov"].cx + 450.0, usual["camera_front_wide_120fov"].cy)) < 2.0, f"{at}")
+    expect(set(usual) - set(adapter.load(third).cameras) == {"camera_front_wide_120fov", "camera_front_tele_30fov"}, "two are missing in the files")
+
+
+def test_a_policy_with_a_camera_of_its_own_drives_by_their_videos(files, tmp_path, monkeypatch):
+    """The whole way from videos and calibration to a score: NVIDIA's front camera, seen as nuPlan's."""
+    pytest.importorskip("cv2")
+    import registry
+    import run_suite
+    import suites
+
+    adapter, original, _ = files
+    wide, sheet = registry.camera_set("nvidia")["camera_front_wide_120fov"], registry.dataset(adapter.name)
+    seen, unseen, dark = (next(c for c, name in CLIPS.items() if name == wanted) for wanted in ("bend-01", "lead-04", "standing-01"))
+    # A third of the size, to save time
+    small = type(wide)(**{**vars(wide), "width": 640, "height": 360, "fx": wide.fx / 3, "fy": wide.fy / 3, "cx": (wide.cx + 0.5) / 3 - 0.5, "cy": (wide.cy + 0.5) / 3 - 0.5})
+    nvidia_files.write_calibration(adapter.root, CLIPS, {wide.name: small}, lambda clip, name, row: None if clip == unseen else row)
+    for clip in (seen, unseen):
+        nvidia_files.write_video(adapter.root, clip, original.load(CLIPS[clip]), small)
+    monkeypatch.setattr(registry, "dataset", lambda name: {**sheet, "images": "drawings", "cameras": {
+        wide.name: {**sheet["cameras"][wide.name], "width": 640, "height": 360, "hz": 5}}})
+    suite = suites.build(adapter, "videos", "open_loop", [seen, unseen, dark])
+    done = run_suite.run(suite, "image_follower_nuplan", runs=str(tmp_path / "runs"))
+    rows = {clip: [r for r in done["rows"] if r["clip_id"] == clip] for clip in (seen, unseen, dark)}
+    expect([r["status"] for r in rows[seen]] == ["scored"] * 3 and {r["covered"] for r in rows[seen]} == {1.0}, f"{rows[seen]}")
+    expect(min(r["score"] for r in rows[seen]) > 0.8, f"{[r['score'] for r in rows[seen]]}")
+    expect({(r["status"], r["reason"]) for r in rows[unseen] + rows[dark]} == {("dropped", "no_images")}, f"{rows[unseen]} {rows[dark]}")
+    expect("without the calibration of that one its images cannot be converted" in rows[unseen][0]["detail"], f"{rows[unseen][0]['detail']}")
+
+
 def test_where_there_are_images_every_case_has_some(files, monkeypatch):
-    """NVIDIA's adapter gives no calibration, so only the reader tells that there are images."""
+    """There is no calibration in the files, so only the reader tells that there are images."""
     import suites
 
     adapter, _, _ = files

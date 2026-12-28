@@ -34,6 +34,7 @@ in a paper, expand it once in a terminology box, not a footnote.
 | the curation tiers | **Bronze / Silver / Gold**, "medallion" (금은동) | — | unchanged |
 | Gold as one scoring run left it, kept under a name (`nvidia_ingestion/release_gold.py`) | **Gold release** | snapshot (Iceberg's word; every write makes one) | datasets and software are released, too |
 | what a dataset adapter and a driving policy have to pass before anything is scored (`evaluation/check_inputs.py`) | **input check** (in Korean, 입력 적합성 검사) | conformance test, validation | says what is looked at; "conformance" suggests a standard, and "validation" is what the proving ground does to driving policies |
+| the images of a dataset, turned into what the cameras of a driving policy would show (`evaluation/cameras.py`) | **converted images**; the act is **re-projection** (in Korean, 재투영), a vehicle's cameras with their lenses and places are a **camera set** (카메라 구성), and the part of a view that is not black is the **covered share** (시야 커버리지) | synthetic or augmented images; rig | nothing in them is made up; "rig" is NVIDIA's word for the vehicle's sensors |
 | the reconstructed scene | **twin** — "neural twin (NuRec)", "OpenUSD twin" | — | |
 | storage tiers | **accumulation** (축적) vs **serving** (진열) | — | professor, 2026-09-16 |
 | evaluation regimes | **open-loop** / **closed-loop**, expanded on first use | — | standard |
@@ -66,4 +67,4 @@ Renamed on 2026-10-06: `harness.py` → `evaluator.py` (`harness.py` stays as a 
 검증장 proving ground · 진열 serving (tier / mode) · 축적 accumulation (tier) · 금은동
 medallion tiers · 호환 모드 serving mode · 에피소드 episode · 시나리오 scenario class ·
 주행 정책 driving policy · 교통 참여자 traffic participants / actors · Gold 릴리스 Gold release ·
-입력 적합성 검사 input check.
+입력 적합성 검사 input check · 재투영 re-projection · 카메라 구성 camera set · 시야 커버리지 covered share.

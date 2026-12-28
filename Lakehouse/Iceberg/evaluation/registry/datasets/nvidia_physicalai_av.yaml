@@ -1,6 +1,7 @@
 name: nvidia_physicalai_av
 title: NVIDIA Physical AI Autonomous Vehicles
 images: photographs
+camera_set: nvidia
 cameras:
   camera_front_wide_120fov: {looks: front, view_deg: 120, width: 1920, height: 1080, hz: 30}
   camera_front_tele_30fov: {looks: front, view_deg: 30, width: 1920, height: 1080, hz: 30}

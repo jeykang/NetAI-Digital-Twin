@@ -1,0 +1,11 @@
+name: image_follower_nuplan
+title: the same, but it only knows nuPlan's front camera (stand_in.py)
+code: stand_in:NuplanFollower
+needs:
+  images: drawings
+  camera_set: nuplan
+  cameras:
+    cam_f0: {looks: front, view_deg: 72, images: 1, every_s: 0.1}
+  motion: true
+returns: {horizon_s: null, step_s: null}
+notes: Tests the conversion of images (cameras.py). It takes every image for one of that camera, so it only keeps its lane when it is one.

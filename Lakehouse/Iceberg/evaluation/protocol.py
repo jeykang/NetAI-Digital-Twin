@@ -13,6 +13,7 @@ Runs on Python 3.8 and later, because a policy keeps the Python version it was p
 """
 from __future__ import annotations
 
+import dataclasses
 import glob
 import hashlib
 import math
@@ -118,30 +119,52 @@ def attitude_of(p) -> Tuple[float, float, float, float]:
 # Lens models by their name in scenario.Camera, with the order of `distortion` in each.
 #   pinhole   k1..k6 (radial), p1, p2 (tangential), s1..s4 (thin prism), as in OpenCV
 #   fisheye   k1..k4 (radial), largest angle to the optical axis in radians, as in OpenCV
+#   ftheta    c1, c2, ...: what lies at an angle a to the axis is f a (1 + c1 a + c2 a^2 + ...) from the middle
 def camera_message(camera: Camera):
     spec = sensors.CameraSpec(logical_id=camera.name, resolution_h=camera.height, resolution_w=camera.width,
                               shutter_type=sensors.ShutterType.GLOBAL)
-    lens = {"pinhole": spec.opencv_pinhole_param, "fisheye": spec.opencv_fisheye_param}.get(camera.model)
+    lens = {"pinhole": spec.opencv_pinhole_param, "fisheye": spec.opencv_fisheye_param,
+            "ftheta": spec.ftheta_param}.get(camera.model)
     if lens is None:
         raise ValueError(f"{camera.name}: a lens of the model {camera.model!r} cannot be described to a policy yet")
-    lens.focal_length_x, lens.focal_length_y = camera.fx, camera.fy
     lens.principal_point_x, lens.principal_point_y = camera.cx, camera.cy
     k = camera.distortion
+    if camera.model == "ftheta":
+        lens.reference_poly = lens.ANGLE_TO_PIXELDIST
+        lens.angle_to_pixeldist_poly.extend([0.0, camera.fy, *(camera.fy * c for c in k)])
+        lens.linear_cde.linear_c = camera.fx / camera.fy
+    else:
+        lens.focal_length_x, lens.focal_length_y = camera.fx, camera.fy
     if camera.model == "pinhole":
         lens.radial_coeffs.extend(k[:6])
         lens.tangential_coeffs.extend(k[6:8])
         lens.thin_prism_coeffs.extend(k[8:12])
-    elif k:
+    elif camera.model == "fisheye" and k:
         lens.radial_coeffs.extend(k[:4])
         lens.max_angle = k[4] if len(k) > 4 else 0.0
     return sensors.AvailableCamerasReturn.AvailableCamera(
         logical_id=camera.name, intrinsics=spec, rig_to_camera=pose(camera.position, camera.rotation))
 
 
+def _ftheta_of(message) -> Camera:
+    from cameras import ftheta
+
+    spec, lens = message.intrinsics, message.intrinsics.ftheta_param
+    # Images that were scaled more in one direction than in the other have a factor for x. Skewed ones are not known here.
+    wider, *skew = (lens.linear_cde.linear_c or 1.0, lens.linear_cde.linear_d, lens.linear_cde.linear_e)
+    forward = lens.reference_poly != lens.PIXELDIST_TO_ANGLE
+    camera = ftheta(message.logical_id, spec.resolution_w, spec.resolution_h, lens.principal_point_x, lens.principal_point_y,
+                    position_of(message.rig_to_camera), attitude_of(message.rig_to_camera),
+                    **{"to_pixels": [*lens.angle_to_pixeldist_poly]} if forward else {"to_angle": [*lens.pixeldist_to_angle_poly]})
+    return dataclasses.replace(camera, fx=math.nan if any(skew) else wider * camera.fx)
+
+
 def camera_of(message) -> Camera:
     spec = message.intrinsics
     which = spec.WhichOneof("camera_param")
     models = {"opencv_pinhole_param": "pinhole", "opencv_fisheye_param": "fisheye"}
+    if which == "ftheta_param":
+        return _ftheta_of(message)
     if which not in models:
         # A policy gets its image all the same; only its calibration is not known here.
         return Camera(message.logical_id, spec.resolution_w, spec.resolution_h, math.nan, math.nan, math.nan,

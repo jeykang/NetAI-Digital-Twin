@@ -221,6 +221,99 @@ def test_an_image_shows_what_is_there_then(clips):
         reader.frames("camera_rear", [t0])
 
 
+@pytest.mark.parametrize("name", ["camera_rear_left_70fov", "cam_l0", "a fisheye that looks up a little"])
+def test_a_drawing_is_right_through_any_lens_and_in_any_direction(clips, name):
+    """Edge line and road users are where cameras.pixels() says, which is tested against OpenCV."""
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    import cameras
+    import registry
+    import stand_in
+    from frames import Frame, heading, rotation, turned
+    from scenario import AgentBox, Camera
+
+    sc = clips["bend-03"]
+    e = sc.ego[90]
+    sets = {**registry.camera_set("nvidia"), **registry.camera_set("nuplan")}
+    camera = sets.get(name) or Camera(name, 1280, 960, 400.0, 400.0, 640.0, 480.0, (0.0, 0.9, 1.0), turned(heading(1.2), (-0.545, 0.545, -0.45, 0.45)),
+                                      "fisheye", (0.02, -0.01, 0.003, -0.0005))
+    left = camera.position[1] > 0
+    vehicle = Frame((e.x, e.y, 0.4), turned(heading(e.yaw), (math.sin(0.01), 0.0, 0.0, math.cos(0.01))))
+    away = np.radians(cameras.looks_deg(camera)) + e.yaw
+    x, y = e.x + 12 * math.cos(away), e.y + 12 * math.sin(away)
+    car = AgentBox(e.t_us, "car", x, y, 0.4, 4.4, 1.8, "automobile")
+
+    def at(points):
+        ways = (vehicle.into(points) - camera.position) @ rotation(*camera.rotation)
+        return cameras.pixels(camera, ways)
+
+    image = stand_in.draw(camera, vehicle.position, vehicle.attitude, sc.road_edges, [car])
+    line = np.array(sc.road_edges[0 if left else 1])
+    line = line[np.linalg.norm(line - (e.x, e.y), axis=1) < 25.0]
+    seen = at(np.column_stack([line, np.zeros(len(line))]))
+    seen = np.round(seen[((seen > 1) & (seen < (camera.width - 2, camera.height - 2))).all(1)]).astype(int)
+    colours = image[seen[:, 1], seen[:, 0]]
+    clear = (colours != stand_in.ACTOR).any(1)
+    expect(clear.sum() > 5 and (colours[clear] == stand_in.EDGE).all(1).mean() > 0.9, f"{len(seen)} points of the line, seen as {colours}")
+    box = Frame((x, y, 0.0), heading(car.yaw))
+    corners = at(box.out([(i * 2.2, j * 0.9, z) for i in (-1, 1) for j in (-1, 1) for z in (0.0, 1.5)]))
+    rows, columns = np.nonzero((image == stand_in.ACTOR).all(2))
+    found, want = (columns.min(), rows.min(), columns.max(), rows.max()), (*corners.min(0), *corners.max(0))
+    # Straight edges are bent by the lens, so the corners need not be the outermost points.
+    expect(np.abs(np.subtract(found, want)).max() < (2.0 if camera.model == "pinhole" else 12.0), f"{found} and {want}")
+
+
+def test_a_road_user_that_drives_through_the_vehicle_is_left_out(clips):
+    """The recorded one behind does not know that the simulated vehicle is slower. Its roof would fill half of the image."""
+    pytest.importorskip("cv2")
+    import stand_in
+    from scenario import AgentBox
+
+    camera = clips["lead-01"].cameras["camera_front"]
+
+    def red(x, height=0.0):
+        image = stand_in.draw(camera, (0.0, 0.0, height), (0.0, 0.0, 0.0, 1.0), None, [AgentBox(0, "behind", x, 0.1, 0.0, 4.5, 1.8, "automobile")])
+        return (image == stand_in.ACTOR).all(2).mean()
+
+    ahead = camera.position[0]
+    expect(red(ahead) == red(ahead + 2.2) == 0.0, "the camera is in it")
+    expect(red(ahead, 0.3) == red(ahead + 2.2, 0.3) == 0.0, "the camera is right above its roof")
+    expect(red(ahead + 2.4) > 0.3 and red(ahead + 2.4, 0.3) > 0.3, "it stands right before the camera")
+    expect(red(ahead - 2.4) == 0.0, "it is behind the camera")
+
+
+def test_a_policy_that_does_not_see_its_line_stops(clips):
+    """Somebody right ahead hides the line. And without a line and without anybody, nothing can be said."""
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    import dataclasses
+
+    import evaluator
+    import stand_in
+
+    sc = clips["lead-01"]
+    e, seen = sc.ego[80], sc.agents["lead"][80]
+    width = np.repeat(np.array(stand_in.ACTOR, np.uint8)[None], sc.cameras["camera_front"].width, 0)
+
+    class Reader:
+        def __init__(self, clip_id, now_us):
+            self.now_us = now_us
+
+        def frames(self, camera, t_us):
+            image = np.full((360, 640, 3), stand_in.GROUND, np.uint8)
+            if self.now_us == e.t_us:
+                image[150:260] = width              # a wall from side to side, 6 m ahead
+            return [image] * len(t_us)
+
+    blocked = dataclasses.replace(sc, sensor_factory=Reader)
+    row = evaluator.score_decision(stand_in.ImageFollower(), blocked, e.t_us, horizon_s=4.0, dt_s=0.5)
+    expect(row["status"] == "scored" and max(abs(y) for _, y in row["plan"]) < 1e-6, f"{row}")
+    far = [b[0] - a[0] for a, b in zip([(0.0, 0.0), *row["plan"]], row["plan"])]
+    expect(far[-1] < 0.5 < far[0] and seen is not None, f"it does not stop: {row['plan']}")
+    row = evaluator.score_decision(stand_in.ImageFollower(), blocked, sc.ego[60].t_us, horizon_s=4.0, dt_s=0.5)
+    expect(row["reason"] == "plan_failed" and "no edge line in the image" in row["detail"], f"{row}")
+
+
 # ── what a policy is told about the way ──────────────────────────────────────────────────
 
 def test_a_policy_sees_the_route_ahead(clips):

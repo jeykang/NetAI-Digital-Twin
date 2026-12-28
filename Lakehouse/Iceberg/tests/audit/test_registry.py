@@ -1,6 +1,7 @@
 """The sheets of policies and datasets (registry.py), and what follows from setting one against the other."""
 import ast
 import copy
+import dataclasses
 import datetime
 import math
 
@@ -100,6 +101,7 @@ def test_the_synthetic_dataset_has_what_its_sheet_says(registry):
     expect([bool(sc.agents), bool(sc.route), bool(sc.road_edges)] ==
            [sheet[k] for k in ("tracks", "route", "road_edges")], "the sheet and the scenario do not agree")
     expect(set(sc.cameras) == set(sheet["cameras"]), f"cameras {sc.cameras}")
+    expect(registry.camera_set(sheet["camera_set"]) == sc.cameras, f"registry/cameras/ and the scenario: {sc.cameras}")
     for camera in sc.cameras.values():
         told = sheet["cameras"][camera.name]
         view = 2 * math.degrees(math.atan(camera.width / 2 / camera.fx))
@@ -112,7 +114,7 @@ def test_the_nvidia_dataset_has_the_cameras_its_sheet_says(registry):
 
     sheet = registry.dataset("nvidia")
     expect(sheet["name"] == NvidiaAdapter.name, "the short name leads to the sheet")
-    expect(set(sheet["cameras"]) == set(NvidiaAdapter.CAMERAS), f"cameras {sorted(sheet['cameras'])}")
+    expect(set(sheet["cameras"]) == set(NvidiaAdapter.CAMERAS) == set(registry.camera_set(sheet["camera_set"])), f"cameras {sorted(sheet['cameras'])}")
     for name, camera in sheet["cameras"].items():
         expect(name.endswith(f"_{camera['view_deg']}fov"), f"{name} sees {camera['view_deg']} degrees")
         for word in ("rear", "left", "right"):
@@ -134,7 +136,7 @@ def test_the_table_in_the_readme_is_up_to_date(registry):
         expect(text.count(f"| `{name}` |") == len(registry.names("datasets")), f"{name} is in every table")
 
 
-@pytest.mark.parametrize("form, fields", [("policy-form.yaml", "POLICY"), ("dataset-form.yaml", "DATASET")])
+@pytest.mark.parametrize("form, fields", [("policy-form.yaml", "POLICY"), ("dataset-form.yaml", "DATASET"), ("camera-form.yaml", "CAMERAS")])
 def test_the_blank_forms_can_be_filled_in(registry, form, fields):
     yaml = pytest.importorskip("yaml")
     fields = getattr(registry, fields)
@@ -144,6 +146,9 @@ def test_the_blank_forms_can_be_filled_in(registry, form, fields):
     expect(sheet.keys() | {"text"} == fields.keys() | {"text"}, f"left out: {fields.keys() - sheet.keys()}")
     if "needs" in fields:
         expect(sheet["needs"].keys() == fields["needs"][0].keys(), f"needs: {sorted(sheet['needs'])}")
+    if fields is registry.CAMERAS:
+        camera, = sheet["cameras"].values()
+        expect(camera.keys() == fields["cameras"][0]["*"].keys(), f"a camera: {sorted(camera)}")
 
 
 # ── what is refused ──────────────────────────────────────────────────────
@@ -156,6 +161,8 @@ def test_a_policy_without_a_sheet_is_refused(registry):
         registry.dataset("nowhere")
     with pytest.raises(registry.SheetError, match="has no sheet"):
         registry.policy("../policies/vavam")
+    with pytest.raises(registry.SheetError, match="'none' has no sheet in registry/cameras/.*nuplan.*camera-form.yaml"):
+        registry.camera_set("none")
 
 
 GOOD = """
@@ -170,8 +177,8 @@ returns: {horizon_s: 3.0, step_s: 0.5}
 @pytest.fixture
 def folder(registry, tmp_path, monkeypatch):
     """A registry of our own: `write(text)` makes the sheet of the policy `mine` in it."""
-    (tmp_path / "policies").mkdir()
-    (tmp_path / "datasets").mkdir()
+    for kind in ("policies", "datasets", "cameras"):
+        (tmp_path / kind).mkdir()
     monkeypatch.setattr(registry, "SHEETS", str(tmp_path))
     return lambda text, name="mine", kind="policies": (tmp_path / kind / f"{name}.yaml").write_text(text)
 
@@ -208,6 +215,89 @@ def test_a_sheet_that_is_not_filled_in_properly_is_refused(registry, folder, old
         registry.policy("mine")
 
 
+SET = """
+name: own
+title: one camera
+above_road_m: 0.5
+cameras:
+  front: {width: 1000, height: 500, fx: 500.0, fy: 500.0, cx: 499.5, cy: 249.5, position: [1.5, 0.0, 0.9], rotation: [-0.5, 0.5, -0.5, 0.5]}
+"""
+SEEN = GOOD.replace("images: photographs,", "images: photographs, camera_set: own,")
+
+
+def test_a_camera_set_gives_places_above_the_road(registry, folder):
+    from scenario import Camera
+
+    folder(SET, "own", "cameras")
+    expect(registry.camera_set("own") == {"front": Camera("front", 1000, 500, 500.0, 500.0, 499.5, 249.5, (1.5, 0.0, 1.4), (-0.5, 0.5, -0.5, 0.5))},
+           f"{registry.camera_set('own')}")
+    folder(SEEN)
+    expect(registry.policy("mine")["needs"]["camera_set"] == "own", "sheet and set agree")
+
+
+@pytest.mark.parametrize("old, new, problem", [
+    ("position: [1.5, 0.0, 0.9]", "position: [1.5, 0.9]", "`position` is x, y, z"),
+    ("rotation: [-0.5, 0.5, -0.5, 0.5]", "rotation: [-0.5, 0.5, -0.5]", "a unit quaternion"),
+    ("rotation: [-0.5, 0.5, -0.5, 0.5]", "rotation: [-0.5, 0.5, -0.5, 0.6]", "a unit quaternion"),
+    ("width: 1000", "model: kannala, width: 1000", "'kannala' is not known, only pinhole, fisheye, ftheta"),
+    ("above_road_m: 0.5\n", "above_road_m: -0.9\n", "front is not above the road"), ("fx: 500.0, ", "", "'fx' is missing"),
+    ("position: [1.5, 0.0, 0.9]", "position: [1.5, left, 0.9]", "'left' is not int or float"), ("name: own", "name: other", "is about 'other'")])
+def test_a_camera_set_that_cannot_be_right_is_refused(registry, folder, old, new, problem):
+    expect(SET.count(old) == 1, f"{old!r} is in the set")
+    folder(SET.replace(old, new), "own", "cameras")
+    folder(SEEN)
+    for read in (lambda: registry.camera_set("own"), lambda: registry.policy("mine")):
+        with pytest.raises(registry.SheetError, match=problem):
+            read()
+
+
+@pytest.mark.parametrize("old, new, problem", [
+    ("view_deg: 90", "view_deg: 72", "front looks front and sees 72°. In its set it looks 0° to the left and sees 90°"),
+    ("looks: front", "looks: rear", "looks rear and sees 90°"), ("{front: {", "{side: {", "cameras/own.yaml has no side, only front"),
+    ("camera_set: own", "camera_set: theirs", "'theirs' has no sheet")])
+def test_a_sheet_that_contradicts_its_camera_set_is_refused(registry, folder, old, new, problem):
+    folder(SET, "own", "cameras")
+    folder(SEEN.replace(old, new))
+    with pytest.raises(registry.SheetError, match=problem):
+        registry.policy("mine")
+
+
+def test_the_size_of_a_dataset_s_images_is_that_of_its_camera_set(registry, folder):
+    folder(SET, "own", "cameras")
+    sheet = "name: ours\ntitle: ours\nlicence: {name: MIT}\nimages: photographs\ncamera_set: own\ncameras: {front: {looks: front, view_deg: 90, width: 1000, height: 500, hz: 10}}\n"
+    folder(sheet, "ours", "datasets")
+    expect(registry.dataset("ours")["cameras"]["front"]["width"] == 1000, "they agree")
+    folder(sheet.replace("height: 500", "height: 600"), "ours", "datasets")
+    with pytest.raises(registry.SheetError, match="front has 1000 x 600 pixels, in its set 1000 x 500"):
+        registry.dataset("ours")
+
+
+def test_a_camera_set_can_be_written_from_an_adapter(registry, folder, monkeypatch, capsys):
+    """That of the clip which is most like the others, and not the first one."""
+    import adapters
+    from synthetic import FRONT, SyntheticAdapter
+
+    class Shifted(SyntheticAdapter):
+        """Every camera sits a little further to the left than that of the clip before, but one is a metre off."""
+        def list_clips(self):
+            return super().list_clips()[:5]
+
+        def load(self, clip_id):
+            k = self.list_clips().index(clip_id)
+            camera = dataclasses.replace(FRONT, position=(1.6, (1.0, 0.0, 0.01, 0.02, 0.03)[k], 1.5), distortion=(k / 10,))
+            return dataclasses.replace(super().load(clip_id), cameras={camera.name: camera})
+
+    monkeypatch.setitem(adapters.ADAPTERS, "synthetic", Shifted)
+    monkeypatch.setattr("sys.argv", ["registry.py", "cameras", "--dataset", "synthetic"])
+    registry.main()
+    folder(capsys.readouterr().out, "synthetic", "cameras")
+    found, clips = registry.camera_set("synthetic")["camera_front"], Shifted().list_clips()
+    expect(found == Shifted().load(clips[3]).cameras["camera_front"], f"{found}")
+    monkeypatch.setattr(Shifted, "load", lambda self, clip_id: dataclasses.replace(SyntheticAdapter.load(self, clip_id), cameras={}))
+    with pytest.raises(SystemExit, match="none of 9 clips of synthetic comes with a calibration"):
+        registry.main()
+
+
 # ── what runs where ──────────────────────────────────────────────────────
 
 
@@ -241,16 +331,79 @@ def test_a_policy_that_looks_needs_images_of_the_kind_it_knows(registry, sheets)
     _says(registry.match(p, d, "open_loop"), registry.CANNOT, "no images")
 
 
-def test_every_camera_has_to_be_there_and_to_see_as_much(registry, sheets):
+def test_without_a_camera_set_every_camera_has_to_be_there_and_to_see_as_much(registry, sheets):
     p, d = sheets("alpamayo_1_5", "nvidia")
+    p["needs"]["camera_set"] = None
+    match = registry.match(p, d, "open_loop")
+    expect((match["answer"], match["converted"], match["sensors"]) == (registry.RUNS, {}, [*p["needs"]["cameras"]]), f"it gets them as they are: {match}")
     d["cameras"].pop("camera_front_tele_30fov")
     _says(registry.match(p, d, "open_loop"), registry.CANNOT,
-          "re-projected", "camera_front_wide_120fov, 120° for camera_front_tele_30fov, 30°")
+          "does not say which", "camera_front_wide_120fov, 120° for camera_front_tele_30fov, 30°")
     d["cameras"].pop("camera_cross_left_120fov")
     _says(registry.match(p, d, "open_loop"), registry.CANNOT, "no camera looks front left")
-    p, d = sheets("vavam", "nvidia")
+    p, d = sheets("alpamayo_1_5", "nvidia")
+    p["needs"]["camera_set"] = None
     d["cameras"]["camera_front_wide_120fov"]["view_deg"] = 100
     _says(registry.match(p, d, "open_loop"), registry.CANNOT, "camera_front_wide_120fov, 100°")
+
+
+def test_images_are_converted_to_the_cameras_that_a_policy_was_trained_with(registry, sheets):
+    p, d = sheets("vavam", "nvidia")
+    match = registry.match(p, d, "open_loop")
+    _says(match, registry.ADAPTED, "cam_f0 is made from camera_front_wide_120fov (covers 100% of it, 0.6 times as sharp)")
+    part, = match["converted"]["cam_f0"]["from"]
+    expect(match["converted"].keys() == {"cam_f0"} and match["sensors"] == ["camera_front_wide_120fov"], f"{match}")
+    # In the middle, the policy's lens has 1545 pixels for what is one to one from the axis, and the dataset's 945.
+    expect(match["converted"]["cam_f0"]["covered"] == part["share"] == 1.0 and abs(part["finer"] - 945 / 1545) < 0.05, f"{part}")
+    match = registry.match(*sheets("diffusiondrive", "nvidia"), "open_loop")
+    made = {name: [part["camera"] for part in view["from"]] for name, view in match["converted"].items()}
+    expect(made == {"cam_l0": ["camera_cross_left_120fov", "camera_front_wide_120fov"], "cam_f0": ["camera_front_wide_120fov"],
+                    "cam_r0": ["camera_cross_right_120fov", "camera_front_wide_120fov"]}, f"{made}")
+    expect(match["sensors"] == ["camera_cross_left_120fov", "camera_front_wide_120fov", "camera_cross_right_120fov", "lidar"], f"{match['sensors']}")
+    for view in match["converted"].values():
+        expect(abs(sum(part["share"] for part in view["from"]) - view["covered"]) < 1e-3, f"{view}")
+    # The same dataset for a policy that was trained with these cameras: nothing is done.
+    match = registry.match(*sheets("alpamayo_1_5", "nvidia"), "open_loop")
+    expect(match["converted"] == {} and match["reasons"] == [], f"{match}")
+    p, d = sheets("vavam", "nvidia")
+    d["camera_set"] = None
+    _says(registry.match(p, d, "open_loop"), registry.CANNOT, "those of the dataset are not described in registry/cameras/")
+
+
+def test_a_dataset_has_to_cover_half_of_a_view(registry, sheets):
+    p, d = sheets("alpamayo_1_5", "nvidia")
+    d.update(camera_set="nuplan", cameras={name: {"looks": looks, "view_deg": 72, "width": 1920, "height": 1080, "hz": 10}
+                                           for name, looks in (("cam_l0", "front left"), ("cam_f0", "front"), ("cam_r0", "front right"))})
+    match = registry.match(p, d, "open_loop")
+    _says(match, registry.CANNOT, "cover 30% of camera_cross_left_120fov, which looks front left", "30% of camera_cross_right_120fov")
+    expect("of camera_front_" not in "; ".join(match["reasons"]) and match["converted"] == {} and match["sensors"] == [], f"{match}")
+    # Black images are good enough for a camera that the policy does not drive by.
+    p, d = sheets("alpamayo2_super", "nvidia")
+    for name in ("camera_rear_tele_30fov", "camera_rear_left_70fov", "camera_rear_right_70fov"):
+        d["cameras"].pop(name)
+        p["needs"]["cameras"] = {k: v for k, v in p["needs"]["cameras"].items() if k in d["cameras"] or k == "camera_rear_tele_30fov"}
+    _says(registry.match(p, d, "open_loop"), registry.ADAPTED, "camera_rear_tele_30fov is black: no camera of the dataset looks there")
+    p["waived"] = {}
+    _says(registry.match(p, d, "open_loop"), registry.CANNOT, "cover 0% of camera_rear_tele_30fov")
+
+
+def test_a_camera_that_the_dataset_lacks_is_made_from_the_others(registry, sheets):
+    p, d = sheets("alpamayo_1_5", "nvidia")
+    d["cameras"].pop("camera_front_tele_30fov")
+    match = registry.match(p, d, "open_loop")
+    expect(match["answer"] == registry.ADAPTED and match["reasons"] == [
+        "camera_front_tele_30fov is made from camera_front_wide_120fov (covers 100% of it, 0.3 times as sharp)"], f"{match}")
+    expect("camera_front_tele_30fov" not in match["sensors"] and registry.own_cameras(p, d) == "nvidia", f"{match}")
+    d["cameras"].pop("camera_cross_left_120fov")
+    _says(registry.match(p, d, "open_loop"), registry.CANNOT, "of camera_cross_left_120fov, which looks front left")
+
+
+def test_in_a_simulator_the_vehicle_has_the_policy_s_cameras(registry, sheets):
+    p, d = sheets("image_follower_nuplan", "synthetic")
+    match = registry.match(p, d, "closed_loop_images")
+    expect((match["answer"], match["reasons"], match["converted"]) == (registry.RUNS, [], {}), f"nothing has to be converted: {match}")
+    expect(registry.own_cameras(p, d) == "nuplan" and registry.own_cameras(*sheets("image_follower", "synthetic")) is None, "which cameras it is given")
+    _says(registry.match(p, d, "open_loop"), registry.ADAPTED, "cam_f0 is made from camera_front (covers 100% of it, 0.2 times as sharp)")
 
 
 def test_a_camera_can_be_too_slow_for_a_policy(registry, sheets):
@@ -260,11 +413,13 @@ def test_a_camera_can_be_too_slow_for_a_policy(registry, sheets):
     p, d = sheets("vavam", "nvidia")                    # needs one every 0.5 s
     d["cameras"]["camera_front_wide_120fov"]["hz"] = 2
     _says(registry.match(p, d, "open_loop"), registry.ADAPTED)
+    d["cameras"]["camera_front_wide_120fov"]["hz"] = 1
+    _says(registry.match(p, d, "open_loop"), registry.CANNOT, "camera_front_wide_120fov has an image every 1 s, not every 0.5 s")
 
 
 def test_lidar_comes_from_the_dataset_and_not_from_the_simulator(registry, sheets):
     p, d = sheets("diffusiondrive", "nvidia")
-    _says(registry.match(p, d, "open_loop"), registry.ADAPTED, "straight on", "crops")
+    _says(registry.match(p, d, "open_loop"), registry.ADAPTED, "straight on", "cam_l0 is made from")
     _says(registry.match(p, d, "closed_loop_images"), registry.CANNOT, "simulator has no lidar")
     d["lidar"] = False
     _says(registry.match(p, d, "open_loop"), registry.CANNOT, "dataset has no lidar")
@@ -309,7 +464,13 @@ def test_the_fingerprint_follows_what_is_acted_on(registry, folder, tmp_path, mo
     folder(GOOD)
     (tmp_path / "mine.py").write_text("class Mine: 1\n")
     seen.add(registry.fingerprint(registry.policy("mine")))
-    expect(len(seen) == 6, f"{len(seen) - 1} of 5 changes were noticed")
+    folder(SEEN)
+    for text in (SET, SET.replace("cx: 499.5", "cx: 510.0"), SET.replace("above_road_m: 0.5", "above_road_m: 0.6")):
+        folder(text, "own", "cameras")
+        seen.add(registry.fingerprint(registry.policy("mine")))
+    expect(len(seen) == 9, f"{len(seen) - 1} of 8 changes were noticed")
+    folder(SET.replace("cx: 499.5", "cx: 499.50") + "notes: any\n", "own", "cameras")
+    expect(registry.fingerprint(registry.policy("mine")) in seen, "a note on its cameras changes nothing")
 
 
 def test_the_command_says_what_runs_and_why_not(registry, monkeypatch, capsys):

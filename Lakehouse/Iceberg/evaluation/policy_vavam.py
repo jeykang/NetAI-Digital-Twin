@@ -13,8 +13,10 @@ Pipeline (all details verified against the upstream repo, not guessed):
   frames -> resize by 3.75 -> 512x288 -> scale to [-1,1] -> VQ encoder (TorchScript,
   ds16/16384) -> (8, 18, 32) int64 tokens -> VaVAM -> 6 waypoints at 2 Hz.
 
-  * resize_factor 3.75 is VaVAM's own **nuplan** preset, and nuPlan frames are
-    1920x1080 — exactly this dataset's resolution, so no geometry is invented.
+  * resize_factor 3.75 is VaVAM's own **nuplan** preset, and so is the camera: it asks for
+    nuPlan's front camera, whose frames are 1920x1080. On a dataset with other cameras
+    its images are converted to that one (cameras.py). Open-loop results from before that
+    were made with NVIDIA's 120 degree camera as it is.
   * normalisation `2.0*x - 1.0` is taken from vam/datalib/token_creator.py.
   * commands are RIGHT=0 / LEFT=1 / STRAIGHT=2; with no route available this sends
     STRAIGHT, the same assumption the DiffusionDrive integration makes.
@@ -38,7 +40,7 @@ VAM_REPO = os.environ.get("VAM_REPO", f"{_VAM_HOME}/repo")
 VAM_CKPT = os.environ.get("VAM_CKPT", f"{_VAM_HOME}/ckpt/VAM_width_1024_pretrained_139k.pt")
 VAM_ENC = os.environ.get("VAM_ENC", f"{_VAM_HOME}/ckpt/VQ_ds16_16384_llamagen_encoder.jit")
 
-CAMERA = "camera_front_wide_120fov"
+CAMERA = "cam_f0"         # registry/cameras/nuplan.yaml
 N_FRAMES = 8              # VaVAM's sequence_length
 FRAME_DT_US = 500_000     # 2 Hz, matching the action expert's output rate
 RESIZE_FACTOR = 3.75      # nuplan preset: 1920x1080 -> 512x288

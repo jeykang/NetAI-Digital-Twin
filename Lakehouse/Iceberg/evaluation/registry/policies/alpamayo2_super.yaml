@@ -3,6 +3,7 @@ title: Alpamayo 2 Super, 34B (NVIDIA)
 code: policy_alpamayo:Alpamayo2Policy
 needs:
   images: photographs
+  camera_set: nvidia
   cameras:
     camera_cross_left_120fov: {looks: front left, view_deg: 120, images: 4, every_s: 0.1}
     camera_front_wide_120fov: {looks: front, view_deg: 120, images: 4, every_s: 0.1}

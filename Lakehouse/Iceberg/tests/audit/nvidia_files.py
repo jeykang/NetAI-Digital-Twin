@@ -81,6 +81,45 @@ def write_lidar(root, clips):
                    os.path.join(folders[1], "sensor_extrinsics.chunk_0001.parquet"))
 
 
+def write_calibration(root, clips, cameras, lens=lambda clip, camera, row: row):
+    """The lenses and places of {name: Camera} on the vehicles of all clips. `lens` may change a row, or leave it out with None."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    lenses, places = [], []
+    for clip in clips:
+        for name, c in cameras.items():
+            row = {"clip_id": clip, "camera_name": name, "width": float(c.width), "height": float(c.height), "cx": c.cx, "cy": c.cy,
+                   **{f"fw_poly_{n}": v for n, v in enumerate([0.0, c.fx, *(c.fx * k for k in c.distortion[:3])])}}
+            lenses.append(lens(clip, name, row))
+            places.append({"clip_id": clip, "sensor_name": name, **dict(zip(("qx", "qy", "qz", "qw"), c.rotation)), **dict(zip("xyz", c.position))})
+    for what, rows in (("camera_intrinsics", lenses), ("sensor_extrinsics", places)):
+        folder = os.path.join(root, "calibration", what)
+        os.makedirs(folder, exist_ok=True)
+        rows = [r for r in rows if r]
+        columns = {k: [r.get(k) for r in rows] for k in sorted({k for r in rows for k in r})}
+        pq.write_table(pa.table(columns), os.path.join(folder, f"{what}.chunk_0001.parquet"))
+
+
+def write_video(root, clip, sc, camera, every=2):
+    """What this camera of the vehicle sees, as a video of drawn images: one for every second pose."""
+    import cv2
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import stand_in
+    from frames import heading
+
+    folder = os.path.join(root, "camera", camera.name, f"{camera.name}.chunk_0001")
+    os.makedirs(folder, exist_ok=True)
+    path, seen = os.path.join(folder, f"{clip}.{camera.name}"), sc.ego[::every]
+    video = cv2.VideoWriter(path + ".mp4", cv2.VideoWriter_fourcc(*"mp4v"), 10 / every, (camera.width, camera.height))
+    for e in seen:
+        boxes = [b for track in sc.agents.values() for b in track if b.t_us == e.t_us]
+        video.write(stand_in.draw(camera, (e.x, e.y, 0.0), heading(e.yaw), sc.road_edges, boxes)[:, :, ::-1])
+    video.release()
+    pq.write_table(pa.table({"timestamp": [e.t_us - sc.ego[0].t_us for e in seen], "frame_index": list(range(len(seen)))}), path + ".timestamps.parquet")
+
+
 def write(root, clips):
     """Write {clip_id: Scenario} below `root`. Returns {clip_id: {track_id in the files: track in the scenario}}."""
     import pyarrow as pa

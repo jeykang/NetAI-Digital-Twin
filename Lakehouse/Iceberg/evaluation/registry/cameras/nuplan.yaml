@@ -1,0 +1,29 @@
+name: nuplan
+title: front, side and rear camera of nuPlan's recording vehicles
+above_road_m: 0.44              # positions are counted from the middle of the rear axle
+cameras:
+  cam_l0:
+    {width: 1920, height: 1080, model: pinhole, fx: 1545.0, fy: 1545.0, cx: 960.0, cy: 560.0,
+     distortion: [-0.356123, 0.172545, -0.05231, 0.0, 0.0, 0.0, -0.00213, 0.000464],
+     position: [1.646354, 0.143369, 1.521469], rotation: [0.679354, -0.207915, 0.215233, -0.670018]}
+  cam_f0:
+    {width: 1920, height: 1080, model: pinhole, fx: 1545.0, fy: 1545.0, cx: 960.0, cy: 560.0,
+     distortion: [-0.356123, 0.172545, -0.05231, 0.0, 0.0, 0.0, -0.00213, 0.000464],
+     position: [1.6701, -0.025875, 1.522623], rotation: [0.509222, -0.503331, 0.495086, -0.49218]}
+  cam_r0:
+    {width: 1920, height: 1080, model: pinhole, fx: 1545.0, fy: 1545.0, cx: 960.0, cy: 560.0,
+     distortion: [-0.356123, 0.172545, -0.05231, 0.0, 0.0, 0.0, -0.00213, 0.000464],
+     position: [1.626168, -0.161517, 1.526269], rotation: [0.205424, -0.674057, 0.676355, -0.214458]}
+  cam_b0:
+    {width: 1920, height: 1080, model: pinhole, fx: 1545.0, fy: 1545.0, cx: 960.0, cy: 560.0,
+     distortion: [-0.356123, 0.172545, -0.05231, 0.0, 0.0, 0.0, -0.00213, 0.000464],
+     position: [-0.486641, -0.000595, 1.486321], rotation: [0.503851, 0.497823, -0.499723, -0.498582]}
+licence: Apache-2.0 for the files that the numbers are from
+sources:
+  - https://github.com/NVlabs/alpasim/blob/8f5b8941db56cf3aaaa6bfdb5f5a565ed35fc90d/plugins/transfuser_driver/alpasim_transfuser/configs/driver/transfuser_configs.yaml
+  - https://github.com/NVlabs/alpasim/blob/8f5b8941db56cf3aaaa6bfdb5f5a565ed35fc90d/src/wizard/configs/driver/vavam_configs.yaml
+  - https://github.com/kesai-labs/py123d/blob/main/src/py123d/parser/nuplan/utils/nuplan_constants.py
+notes: >-
+  One vehicle that stands for many: these are the cameras that AlpaSim simulates for policies which were trained on nuPlan. For
+  VaVAM it takes those of another vehicle, whose front camera has the same lens and looks one degree higher. The height of the
+  axle follows from py123d: the middle of a vehicle 1.777 m high is 0.45 m above it.

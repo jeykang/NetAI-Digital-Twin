@@ -1,0 +1,7 @@
+name: synthetic
+title: the camera of the computed drives (synthetic.py)
+cameras:
+  camera_front:
+    {width: 640, height: 360, model: pinhole, fx: 320.0, fy: 320.0, cx: 320.0, cy: 180.0,
+     distortion: [], position: [1.6, 0.0, 1.5], rotation: [-0.5, 0.5, -0.5, 0.5]}
+licence: this repository

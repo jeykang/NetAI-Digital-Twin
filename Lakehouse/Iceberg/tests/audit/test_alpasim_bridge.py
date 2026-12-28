@@ -117,6 +117,20 @@ def test_policy_sees_the_poses_alpasim_sends(bridge):
     expect((now.ax, now.ay) == (0.5, 0.0), f"acceleration {now.ax, now.ay}")
 
 
+def test_nuplans_front_camera_has_its_own_name(bridge):
+    """AlpaSim's configuration for VaVAM gives the vehicle that camera, but calls it by NVIDIA's name. The policy asks for
+    the camera that it was trained with (registry/cameras/nuplan.yaml)."""
+    np = pytest.importorskip("numpy")
+    image = np.full((4, 6, 3), 90, np.uint8)
+    obs, _ = drive(bridge, STRAIGHT, images={CAMERA: [(900_000, image)]})
+    expect(set(obs.sensors.available()) == {"cam_f0", CAMERA}, f"{obs.sensors.available()}")
+    for name in ("cam_f0", CAMERA):
+        expect(obs.sensors.frame_times(name, [1_000_000]) == [900_000] and (obs.sensors.frames(name, [1_000_000])[0] == image).all(), f"{name}")
+    obs, _ = drive(bridge, STRAIGHT, images={"camera_cross_left_120fov": [(900_000, image)]})
+    with pytest.raises(LookupError, match="cam_f0 is not among the cameras AlpaSim delivers"):
+        obs.sensors.frames("cam_f0", [1_000_000])
+
+
 def test_speed_comes_from_the_poses_where_alpasim_reports_none(bridge):
     obs, prediction = drive(bridge, STRAIGHT, speed=0.0)         # as while it replays the recorded drive
     speed = math.hypot(obs.ego_state.vx, obs.ego_state.vy)

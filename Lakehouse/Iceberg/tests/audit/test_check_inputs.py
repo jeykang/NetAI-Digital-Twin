@@ -107,9 +107,13 @@ def test_what_can_change_an_answer_makes_another_result(evaluation, own, monkeyp
         return check_inputs.dataset(adapter, sheet, runs=str(own), clips=clips, **more)["folder"]
 
     def policy(sheet=sheet, asked={"horizon_s": 4.0, "step_s": 0.5}, about=about, data=data, car="car"):  # noqa: B006
-        return check_inputs.policy(None, sheet, asked, about, data, car, runs=str(own))["folder"]
+        return check_inputs.policy(None, sheet, asked, about, check_policy.cameras_of(sheet, data), car, runs=str(own))["folder"]
 
-    seeing = {**sheet, "needs": registry.policy("image_follower")["needs"]}
+    def seen(**other):
+        """The dataset with another camera, and no description of it but its sheet."""
+        return {**data, "camera_set": None, "cameras": {"camera_front": {**data["cameras"]["camera_front"], **other}}}
+
+    seeing = {**sheet, "needs": {**registry.policy("image_follower")["needs"], "camera_set": None}}
     folders = {
         "a dataset": dataset(), "another clip": dataset(clips={**hashes, "lead-02": "1"}), "another content": dataset(clips={**hashes, "lead-01": "2"}),
         "no content": dataset(clips=CLIPS), "all clips": dataset(clips=None), "fewer clips": dataset(n=2), "no sensors": dataset(sensors=[]),
@@ -119,7 +123,8 @@ def test_what_can_change_an_answer_makes_another_result(evaluation, own, monkeyp
         "numbers": policy({**sheet, "seeded": True}), "a network": policy({**sheet, "trained_on": ["roads"]}), "waived": policy({**sheet, "waived": {"axes": "why"}}),
         "other weights": policy(about={**about, "weights": {"sha256": "3"}}), "another machine": policy(about={**about, "machine": "there"}),
         "other code there": policy(about={**about, "code_sha256": "2"}), "another word for a car": policy(car="automobile"),
-        "a policy that sees": policy(seeing), "another camera": policy(seeing, data={**data, "cameras": {"camera_front": {**data["cameras"]["camera_front"], "width": 320}}})}
+        "a policy that sees": policy(seeing), "another camera": policy(seeing, data=seen()), "a smaller one": policy(seeing, data=seen(width=320)),
+        "a slower one": policy(seeing, data=seen(hz=5)), "its own camera": policy({**sheet, "needs": registry.policy("image_follower_nuplan")["needs"]})}
     expect(len(set(folders.values())) == len(folders) == len(asked), f"{len(asked)} of {len(folders)}: {folders}")
     same = [dataset(), dataset(clips=dict(reversed(hashes.items()))), dataset(sheet={**data, "title": "other", "notes": "words", "licence": {}}),
             dataset(sheet={**data, "waived": {}}), policy(), policy({**sheet, "title": "other", "sources": ["a page"]}), policy(data={**data, "hz": 1})]
@@ -358,6 +363,6 @@ def test_a_server_that_is_gone_is_no_failure_of_the_policy(evaluation, own):
             raise policies.NoPlan("the server is gone")
 
     with pytest.raises(check_inputs.CheckError, match="the input check of route_idm came to no end: the server is gone"):
-        check_inputs.policy(Gone(), registry.policy("route_idm"), {"horizon_s": 4.0, "step_s": 0.5}, {}, registry.dataset("synthetic"), None, runs=str(own))
+        check_inputs.policy(Gone(), registry.policy("route_idm"), {"horizon_s": 4.0, "step_s": 0.5}, {}, {}, None, runs=str(own))
     folder, = (own / "checks").iterdir()
     expect(not list(folder.iterdir()), "half a check looks like a whole one")

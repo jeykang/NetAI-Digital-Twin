@@ -608,13 +608,14 @@ def _sensors(adapter, sheet: dict, drives: Dict[str, Drive], folder: Optional[st
 
 def _cameras(adapter, sheet: dict, drives: Dict[str, Drive], folder: Optional[str]) -> List[dict]:
     import check_images                 # needs OpenCV
+    from cameras import LENSES
 
     found = []
     for name, form in sheet["cameras"].items():
         problems, broken = _of_each(drives, lambda clip, d: _camera(adapter, clip, d, name, form))
         there = {clip: drives[clip] for clip, problem in problems.items() if problem is None}
         calibrated = {clip: d for clip, d in there.items() if name in d.sc.cameras}
-        strange = {d.sc.cameras[name].model for d in calibrated.values()} - {*check_images.LENSES}
+        strange = {d.sc.cameras[name].model for d in calibrated.values()} - {*LENSES}
         pairs, unread = _of_each({} if strange else calibrated, lambda clip, d: (d, check_images.pairs_of(adapter, clip, d, name, form["hz"])))
         found.append(_problems(f"camera {name}", "images are as the sheet says", {**problems, **broken, **unread}, len(drives)))
         if not there or found[-1]["answer"] == FAILED:

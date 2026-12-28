@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import glob
 import json
 import math
@@ -59,14 +60,14 @@ def episode_id(clip_id: str, takeover_us: int, images: bool) -> str:
     return f"{clip_id}:{'standin' if images else 'tracks'}:{int(takeover_us)}"
 
 
-def settings(sheet: dict) -> dict:
-    """What a policy needs in closed loop, from its sheet: arguments of drives()."""
-    from registry import images
+def settings(sheet: dict, data: dict) -> dict:
+    """What a policy needs in closed loop on a dataset, from the sheets of both: arguments of drives()."""
+    from registry import images, own_cameras
 
     seen = images(sheet)
     history = max([WARMUP_S, *((n - 1) * apart for _, n, apart in seen)])
     return {"warmup_s": math.ceil(history * 10 - 1e-9) / 10, "cameras": tuple(camera for camera, _, _ in seen),
-            "send_recording": bool(sheet["needs"]["recording"])}
+            "camera_set": own_cameras(sheet, data), "send_recording": bool(sheet["needs"]["recording"])}
 
 
 def not_covered(sc: Scenario, takeover_us: int, warmup_s: float, drive_s: float) -> Optional[str]:
@@ -189,26 +190,33 @@ def _without_drive(case: dict, reason: str, detail: Optional[str]) -> dict:
 
 
 def drives(adapter, cases: Sequence[dict], *, policy: str, folder: str, drive_s: float = DRIVE_S,
-           warmup_s: float = WARMUP_S, cameras: Sequence[str] = (), renderer: Optional[str] = None,
-           send_recording: bool = False, python: Optional[str] = None, parallel: Optional[int] = None,
+           warmup_s: float = WARMUP_S, cameras: Sequence[str] = (), camera_set: Optional[str] = None,
+           renderer: Optional[str] = None, send_recording: bool = False, python: Optional[str] = None, parallel: Optional[int] = None,
            alpasim_scores: bool = False, run: str = "drives") -> Iterator[dict]:
     """Drive every case and yield its row as soon as it is over: the case, `status` "scored" or
     "dropped", what score_drive() says, the path, and what it takes to find the drive again.
 
     A case has an `episode_id`, `clip_id`, `takeover_us` and `seed`. `policy` is the address of a policy
-    server. With `cameras`, their images come from `renderer`, or from stand_in.py if there is none.
+    server. With `cameras`, their images come from `renderer`, or from stand_in.py if there is none. They are those of
+    the clip, or with a `camera_set` of the registry those of the policy: the simulated vehicle carries them then.
     `alpasim_scores` adds AlpaSim's own metrics, which costs as much time as the drives themselves.
     The folder keeps the scenes, AlpaSim's logs and the boxes of every drive."""
     folder = os.path.abspath(folder)
     os.makedirs(os.path.join(folder, "scenes"), exist_ok=True)
     for old in glob.glob(os.path.join(folder, "scenes", "*.usdz")):
         os.remove(old)                                          # AlpaSim reads whatever lies there
-    todo, uuids, lens = [], {}, {}
+    todo, uuids, lens, own = [], {}, {}, None
+    if camera_set:
+        import registry
+
+        own = registry.camera_set(camera_set)
     for k, case in enumerate(cases):
         sc, reason, detail = evaluator.load_clip(adapter, case["clip_id"])
         if sc is None:
             yield _without_drive(case, reason, detail)
             continue
+        if own:
+            sc = dataclasses.replace(sc, cameras=own)
         short = not_covered(sc, case["takeover_us"], warmup_s, drive_s)
         if short:
             yield _without_drive(case, "not_covered", short)
@@ -230,7 +238,8 @@ def drives(adapter, cases: Sequence[dict], *, policy: str, folder: str, drive_s:
            "cameras": [{"logical_id": n, "width": w, "height": h} for n, (w, h) in lens.items()], "image_format": "png",
            "send_recording": send_recording, "warmup_steps": round(warmup_s * 10), "steps": round(drive_s * 10),
            "parallel": parallel or min(4, os.cpu_count() or 1), "scorers": 2 if alpasim_scores else 0}
-    draw = started("the stand-in renderer", [sys.executable, os.path.join(HERE, "stand_in.py"), "--dataset", adapter.name],
+    draw = started("the stand-in renderer", [sys.executable, os.path.join(HERE, "stand_in.py"), "--dataset", adapter.name,
+                                             *(["--camera-set", camera_set] if camera_set else [])],
                    log=os.path.join(folder, "renderer.log")) if cameras and renderer is None else (
         contextlib.nullcontext(renderer))
     with draw as job["renderer"]:
@@ -309,7 +318,7 @@ def _row(adapter, case: dict, told: dict, drive_s: float, warmup_s: float, folde
 def main():
     from adapters import ADAPTERS, get_adapter
     from policy_client import served
-    from registry import policy as sheet_of
+    from registry import dataset as data_of, policy as sheet_of
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dataset", default="synthetic", choices=sorted(set(ADAPTERS)))
@@ -328,7 +337,7 @@ def main():
 
     adapter, sheet = get_adapter(a.dataset), sheet_of(a.policy)
     clips = list(adapter.list_clips()) if a.clips == "all" else a.clips.split(",")
-    needs, cases = settings(sheet), []
+    needs, cases = settings(sheet, data_of(a.dataset)), []
     for clip in clips:
         sc, reason, detail = evaluator.load_clip(adapter, clip)
         if sc is None:

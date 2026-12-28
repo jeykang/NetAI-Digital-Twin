@@ -237,7 +237,7 @@ def score_decision(policy, sc: Scenario, t0_us: int, *, horizon_s: Optional[floa
     clip in this run; the policy gets one that also depends on the time of the decision.
     """
     row = {"clip_id": sc.clip_id, "t0_us": int(t0_us), "status": "dropped", "reason": None,
-           "detail": None, "seed": seed, "plan": None, "plan_s": None,
+           "detail": None, "seed": seed, "plan": None, "plan_s": None, "covered": None,
            "collision_t_us": None, "collision_track": None, **dict.fromkeys(SCORES)}
 
     def dropped(reason, detail=None):
@@ -258,12 +258,12 @@ def score_decision(policy, sc: Scenario, t0_us: int, *, horizon_s: Optional[floa
     except NoPlan as exc:
         if exc.reason is None:
             raise
-        row["plan_s"] = time.time() - started
         return dropped(exc.reason, str(exc) or None)
     except Exception as exc:
-        row["plan_s"] = time.time() - started
         return dropped("no_images", _images(sc, t0_us)[1]) if blind else dropped("plan_failed", _describe(exc))
-    row["plan_s"] = time.time() - started
+    finally:
+        # Which share of the policy's own view its images covered, if they were converted for it (cameras.py)
+        row.update(plan_s=time.time() - started, covered=getattr(policy, "covered", None))
     if plan is None:
         return dropped("no_images", _images(sc, t0_us)[1]) if blind else dropped("no_plan")
     try:

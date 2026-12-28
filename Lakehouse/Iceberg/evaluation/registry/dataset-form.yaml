@@ -5,6 +5,8 @@ name: my_dataset                # the name of the adapter in adapters.py
 title: what it is and who made it
 
 images: photographs             # or drawings. null: none
+camera_set: null                # the file in registry/cameras/ that describes these cameras: lenses and places. Policies that were
+                                # trained with others then get their images converted. null: not described, and they cannot run
 cameras:                        # under the names that the adapter uses
   camera_front:
     looks: front                # front, front left, front right, rear, rear left, rear right

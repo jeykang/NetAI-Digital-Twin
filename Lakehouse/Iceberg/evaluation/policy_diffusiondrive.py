@@ -14,10 +14,12 @@ Two reasons this model specifically:
     against the detected agents) ... future work". This module is that work, so
     scoring DiffusionDrive through it closes the loop the report left open.
 
-Feature construction mirrors planning/diffusiondrive/test_one_clip.py exactly
-(same crops, same BEV binning, same 8-dim status) with one change: every input is
-taken at the harness decision time t0 instead of a fixed mid-clip fraction, and
-the camera and lidar come through `obs.sensors`, so the no-future guarantee holds.
+Feature construction mirrors planning/diffusiondrive/test_one_clip.py (same crops,
+same BEV binning, same 8-dim status) with two changes: every input is taken at the
+decision time t0 instead of a fixed mid-clip fraction, and comes through `obs.sensors`,
+so the no-future guarantee holds. And it asks for the cameras that the crops were made
+for, nuPlan's. On another dataset its images are converted to these (cameras.py).
+Results from before that were made with NVIDIA's cameras as they are.
 
 Must run inside the container that has navsim + the checkpoint. Start it in
 Lakehouse/Iceberg and mount that whole folder: the adapter reads the list of withdrawn
@@ -37,8 +39,7 @@ import os
 from typing import List, Optional, Tuple
 
 CKPT = os.environ.get("DD_CKPT", "/workspace/DiffusionDrive/ckpt/diffusiondrive_navsim_88p1.pth")
-CAM_L, CAM_F, CAM_R = ("camera_cross_left_120fov", "camera_front_wide_120fov",
-                       "camera_cross_right_120fov")
+CAM_L, CAM_F, CAM_R = "cam_l0", "cam_f0", "cam_r0"        # registry/cameras/nuplan.yaml
 LMINX = LMINY = -32.0
 LMAXX = LMAXY = 32.0
 SPLIT_H, MAXH, HISTMAX, BEV = 0.2, 100.0, 5.0, 256

@@ -55,6 +55,10 @@ BRIDGE_VERSION = 3
 # The run's own folder as the driver sees it (`output_dir` in configs/driver/harness.yaml).
 DRIVER_DIR = "/mnt/output/driver"
 
+# AlpaSim's `vavam_configs`, on which configs/driver/harness.yaml builds, simulates nuPlan's front
+# camera for VaVAM, under the name of NVIDIA's. The policy asks for it by nuPlan's name.
+SAME_CAMERA = {"cam_f0": "camera_front_wide_120fov"}
+
 # Policies that read ground-truth agent tracks cannot be run faithfully here.
 HARNESS_POLICY_DENY = {"reactive_idm", "replay_human"}
 
@@ -67,7 +71,8 @@ class _AlpaSimSensorReader:
     """
 
     def __init__(self, camera_images, t0_us: int):
-        self._by_cam = camera_images
+        self._by_cam = {**{name: camera_images[theirs] for name, theirs in SAME_CAMERA.items()
+                           if theirs in camera_images}, **camera_images}
         self.max_t_us = t0_us
 
     def available(self):

@@ -151,11 +151,11 @@ def test_a_place_that_a_lens_cannot_show_is_not_seen(evaluation):
 def test_a_lens_that_is_not_known_here_is_not_called_wrong(evaluation):
     import check_dataset
 
-    what = recording._camera(lambda c: {"model": "ftheta", "distortion": (0.0, 1.2, 0.1)})
+    what = recording._camera(lambda c: {"model": "kannala", "distortion": (0.0, 1.2, 0.1)})
     out = check_dataset.check(recording.Mistaken(what), recording.SHEET, clips=recording.CLIPS[-2:], sensors=["camera_front"])
     found = {f["check"]: f for f in out["findings"]}
     expect(not _failed(out) and found["camera camera_front"]["answer"] == "passed" and "timing of camera_front" not in found, f"{out['findings']}")
-    expect(found["calibration of camera_front"]["answer"] == "not measured" and "'ftheta'" in found["calibration of camera_front"]["text"], f"{found}")
+    expect(found["calibration of camera_front"]["answer"] == "not measured" and "'kannala'" in found["calibration of camera_front"]["text"], f"{found}")
 
 
 def test_without_opencv_everything_else_is_looked_at(evaluation, monkeypatch, tmp_path):

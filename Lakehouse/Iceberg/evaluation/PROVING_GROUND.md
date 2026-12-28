@@ -1,7 +1,8 @@
 # The proving ground on Gold: gap analysis and implementation plan
 
-2026-12-26. Updated on 2026-12-27: the first of three [milestones](#milestones) is built, Gold works with any
-dataset, and no score is made before dataset and policy have passed an input check.
+2026-12-26. Updated on 2026-12-28: the first of three [milestones](#milestones) is built, Gold works with any
+dataset, no score is made before dataset and policy have passed an input check, and a policy gets the images of the
+cameras that it was trained with.
 
 The long-term goal is one system that evaluates driving policies (each in its turn the system
 under test, SUT) on Gold-tier data, open loop and closed loop, and feeds what they get wrong back
@@ -28,8 +29,8 @@ closed loop, keeps what it takes to repeat the runs, and ends in a verdict. CI d
 change, on x86 and on ARM, without a dataset or a GPU. Gold can be built from any dataset with an
 adapter, and kept as a release that suites and results cite.
 
-**Still missing are the next dataset, cameras and the way back.** The learned policies fit only NVIDIA's
-cameras. The Spark has no renderer. Nothing flows back into curation. The plan puts two contracts at the
+**Still missing are the next dataset, a renderer and the way back.** No learned policy has run in its own
+server yet. The Spark has no renderer. Nothing flows back into curation. The plan puts two contracts at the
 centre: one for datasets and one for driving policies.
 
 Five findings set the order of work:
@@ -37,8 +38,9 @@ Five findings set the order of work:
 1. **The evaluator could change datasets, Gold and the learned policies could not.** The evaluator reads
    any dataset through one adapter (`scenario.py:196`). The programs that compute Gold's signals opened
    NVIDIA's files directly (`planning/conflict_runner.py:97`); now they use the adapter as well ✓, all but
-   the lidar detector (`bevfusion/runner.py:206`). The learned policies still ask for NVIDIA's cameras by
-   name (`policy_vavam.py:41`).
+   the lidar detector (`bevfusion/runner.py:206`). The learned policies asked for NVIDIA's cameras by name
+   (`policy_vavam.py:41`); now each asks for those it was trained with, and gets their views from any
+   dataset whose cameras are calibrated and cover them ✓.
 2. **"As many policies as possible" and "only the Spark" pull apart.** Most public policies looked at
    are pinned to PyTorch 1.9 to 2.4; the Spark's GPU needs 2.7 or later. Giving every policy its own
    server settles the software conflict (a policy on Python 3.8 drives in a simulator on Python 3.12),
@@ -59,9 +61,9 @@ Five findings set the order of work:
 The order that follows: close the old dataset (0), make results comparable (A), accept any dataset
 (B) and any policy (C), run a suite with one command that ends in a verdict (D), drive in closed loop
 (E), send failures back (F). A is done, B up to the new dataset itself, and the part of C to E that the
-first milestone needs, with the input check (C3). **What can be built next without a dataset or a GPU:** C5, D4
-and F4. C4 and C6 need the Spark. The rest waits for the first of three [open questions](#open-questions): which
-dataset comes next.
+first milestone needs, with the input check (C3) and the policies' cameras (C5). **What can be built next
+without a dataset or a GPU:** D4 and F4. C4 and C6 need the Spark. The rest waits for the first of three
+[open questions](#open-questions): which dataset comes next.
 
 ## What "done" means
 
@@ -145,7 +147,7 @@ dataset, on a file share, or on thousands of clips.
 | Gold ✓ | a camera and a lidar difficulty per clip (`nvidia_ingestion/edge_case_scorer.py`), from any dataset with an adapter; releases that stay as they were made (`nvidia_ingestion/release_gold.py`) | yes | the lidar detector for another dataset; until then the lidar difficulty knows only traffic and darkness there |
 | Bronze, episodes | 16 common tables built from NVIDIA's files (`nvidia_ingestion/canonical_bronze.py`), seven of them from any dataset with an adapter (`nvidia_ingestion/common_tables.py`); episodes in 20 scenario classes (`EPISODES.md:41`) | table layout and code | episodes of another dataset |
 | suites ✓ | frozen lists of cases with a hash, from any dataset with an adapter or from a Gold release (`suites.py`) | yes | |
-| open-loop evaluator | six reference policies; VaVAM, DiffusionDrive and three Alpamayo versions | all but the camera names in the learned policies | the learned policies behind the policy server |
+| open-loop evaluator | six reference policies; VaVAM, DiffusionDrive and three Alpamayo versions | yes; images are converted to the cameras that a policy knows ✓ | the learned policies behind the policy server |
 | closed loop on tracks ✓ | AlpaSim 0.224.0 on any clip with an adapter, the policy in a process of its own (`closed_loop.py`) | yes | |
 | closed loop with images | AlpaSim 0.134.0 with our policy bridge on NVIDIA's scenes (`EPISODES.md:52`) | the bridge, after a port to 0.224.0 | scenes of the new dataset; a renderer for ARM |
 | our own twins | NCore v4 (NVIDIA's sensor format) to NuRec, checked on nine clips (`nurec/README.md:215`) | the method | a converter for the new dataset |
@@ -168,7 +170,7 @@ trial for this note a test policy misread the frame of the tracks and ran into t
 followed. Bench2Drive had to correct a camera projection error in its UniAD and VAD ports
 ([news][b2d]). The more policies are connected, the more often this will happen.
 
-Six more obstacles are gone:
+Seven more obstacles are gone:
 
 - *Gold's signals went around the adapter.* Four programs looked for NVIDIA's label archives or its 120° front
   camera (`planning/conflict_runner.py:97`, `planning/behavioral_runner.py:213`,
@@ -183,6 +185,8 @@ Six more obstacles are gone:
   has a row with a status and a reason.
 - *A rollout did not say how it was made* (`rollouts.py:76`, `:157`). Now a run names what it takes to
   repeat it, and is identified by a hash of all that can change a score.
+- *The learned policies knew one vehicle.* VaVAM and DiffusionDrive took NVIDIA's cameras for nuPlan's, whose lenses are
+  others (`policy_vavam.py:41`). Now their images are converted.
 - *Most evaluation tests never ran in CI*, 244 of 526 being skipped. Now each runs in at least one job.
 
 AlpaSim keeps one trap: on a scene without a map, its own summary gives the off-road rate as 0.0. This
@@ -312,12 +316,18 @@ family:
 
 ROS 2 stacks such as Autoware were not examined.
 
-**Adapt the cameras.** A policy expects the cameras it was trained with. How much that matters shows in
+**Adapt the cameras ✓.** A policy expects the cameras it was trained with. How much that matters shows in
 our own runs: with a 100° front view VaVAM passes a work zone in the opposing lane, with 65° it keeps
-its lane and collides (`HUGSIM.md:284`, `:285`). The bridge re-projects the images to the expected
-cameras and records how much of the expected view they cover. Two versions of one policy are still
+its lane and collides (`HUGSIM.md:284`, `:285`). So the images are converted to the views of the expected
+cameras, and every result says how much of them is covered ([how](README.md#converted-images)). An image does
+not say how far away things are: what lies below the horizon is taken to be on a flat road, the rest to be far
+away. In closed loop the simulated vehicle carries the policy's cameras. Two versions of one policy are still
 compared fairly that way. Between different policies the comparison only says which one drives better
 with these cameras, and the scorecard says so.
+
+The evaluation code of the KITScenes dataset offers the same, by turning the image of one camera
+([source][kitscenes]). **Still to be shown:** whether a trained network drives better with converted images than
+with those of the dataset. That can be measured with C4.
 
 **Prove the inputs ✓.** Nothing is scored before both sides have passed the input check
 ([how](README.md#input-check)). It asks every question for the usual mistakes as well, so that an answer
@@ -459,7 +469,7 @@ by tests in CI.
 | C2 ✓ | The policy server, and the open-loop evaluator as its client | the reference policies score the same through the server as in process | – |
 | C3 ✓ | The input check of dataset adapters and policies; runner and gate ask for it (`check_inputs.py`) | it rejects the wrong inputs of June when they are put back on purpose | – |
 | C4 | Our bridge on AlpaSim 0.224.0, with the driving command (`alpasim/plugin/alpasim_harness/harness_model.py`); VaVAM and one Alpamayo version on the Spark, each with an example of its authors | both pass the input check there | the Spark |
-| C5 | Re-projection to a policy's cameras, with the covered share recorded | images projected there and back match where they overlap | – |
+| C5 ✓ | Images converted to a policy's cameras, with the covered share recorded (`cameras.py`, `registry/cameras/`) | images projected there and back match where they overlap | – |
 | C6 | Bridges in this order: NAVSIM with a port of DiffusionDrive, HUGSIM's clients, CARLA leaderboard, nuPlan if there is a map | one policy per family passes the input check | the Spark, or an x86 GPU for policies that are not ported |
 
 ### D. One command, one record, one verdict
@@ -477,7 +487,7 @@ by tests in CI.
 |---|---|---|---|
 | E1 ✓ | Converter from the adapter's `Scenario` to AlpaSim's scene file; AlpaSim without a renderer; the stand-in renderer as a test of the image path | the synthetic suite runs in CI, on x86 and ARM | – |
 | E2 | Registered test on tracks: do policies fail more often on Gold than on the control? The runs need nothing new, but `gate.py` compares two policies on one suite, not one policy on two | reported either way | the dataset; CPU |
-| E3 | Renderer trial on one scene of the new dataset, with a time limit set beforehand. First choice is [gsplat][gsplat], an open library whose current version supports the PyTorch and CUDA versions of the Spark. Fallback is re-projecting the recorded frames, as [VISTA][vista] does, which works only near the recorded path | image quality on held-out frames and time per image are known, and one of the [three ways](#what-runs-where) is chosen | the dataset, the Spark |
+| E3 | Renderer trial on one scene of the new dataset, with a time limit set beforehand. First choice is [gsplat][gsplat], an open library whose current version supports the PyTorch and CUDA versions of the Spark. Fallback is re-projecting the recorded frames, as [VISTA][vista] does, which works only near the recorded path; `cameras.py` is a start for it | image quality on held-out frames and time per image are known, and one of the [three ways](#what-runs-where) is chosen | the dataset, the Spark |
 | E4 | Scenes for `gold-closed` and its control; replay of the recorded drive in each | failing scenes are left out, with the reason | the way chosen in E3 |
 | E5 | Registered tests with a camera policy: is Gold harder than the control, and does level 3 agree with level 4? | reported either way; a "no" changes Gold's quotas, or level 3 stays a report | E4 |
 | E6 | Road edges for scenes without a map, from image semantics and lidar, in the format AlpaSim reads | off-road verdicts agree with a map at a rate fixed beforehand; until then off-road is "not measured" | a few scenes with a map |
@@ -497,7 +507,7 @@ by tests in CI.
    and on tracks, stores the full record and ends in a verdict. Took A, B1, B5, C1, C2, D1 to D3 and E1,
    but no dataset and no GPU.
 2. **On the new dataset.** Its first Gold release, and learned policies of three families scored open loop,
-   each past the input check. Policies on tracks get verdicts. Needs B6, C4 to C6 and E2; B2 to B4 and C3
+   each past the input check. Policies on tracks get verdicts. Needs B6, C4, C6 and E2; B2 to B4, C3 and C5
    are done.
 3. **With images.** The first closed-loop verdict on a camera policy, and the answer to whether Gold is
    harder than random. Needs E3 to E5.
@@ -545,7 +555,7 @@ policy, closed-loop run or reconstruction has been timed on the Spark.
 
 All three were still open on 2026-12-27.
 
-1. **Which dataset comes next?** Its sensors, tracks, size and licence decide B6, C5, C6 and E3. If the
+1. **Which dataset comes next?** Its sensors, tracks, size and licence decide B6, C6 and E3. If the
    choice is still open, the table [above](#what-the-next-dataset-has-to-offer) and the policies' training
    data are the criteria.
 2. **Which policies should come first**, and what do partners' policies expect as input? That sets the order
@@ -594,6 +604,7 @@ PyTorch versions: [UniAD][uniad-install] and [VAD][vad-install] 1.9.1, [NAVSIM][
 [gsplat]: https://github.com/nerfstudio-project/gsplat
 [drivestudio]: https://github.com/ziyc/drivestudio
 [hugsim]: https://github.com/hyzhou404/HUGSIM
+[kitscenes]: https://github.com/KITScenes/kitscenes-e2e-eval
 [b2d]: https://github.com/Thinklab-SJTU/Bench2Drive
 [carla]: https://leaderboard.carla.org/get_started_v1
 [navsim-guide]: https://github.com/autonomousvision/navsim/blob/main/docs/agents.md

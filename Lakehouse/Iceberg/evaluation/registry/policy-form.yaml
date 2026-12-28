@@ -7,7 +7,10 @@ code: null                      # module:Class with plan(obs) as in policies.py.
 
 needs:                          # leave out what the policy does not use
   images: photographs           # what it was trained on: photographs or drawings
-  cameras:                      # each camera whose images it takes, under the name in the dataset
+  camera_set: null              # the file in registry/cameras/ that describes the cameras it was trained with: lenses and places.
+                                # The images of a dataset with other cameras are converted to these. null: not described, and
+                                # it only runs on datasets with cameras of the same names
+  cameras:                      # each camera whose images it takes, under its name in the set, else in the dataset
     camera_front:
       looks: front              # front, front left, front right, rear, rear left, rear right
       view_deg: 100             # horizontal field of view. null: not known

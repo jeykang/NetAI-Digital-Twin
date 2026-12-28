@@ -7,6 +7,7 @@ Terms follow [TERMINOLOGY.md](../TERMINOLOGY.md) (evaluator, driving policy, act
 | score a policy at recorded moments (open loop) | `run_eval.py`: [What it reports](#what-it-reports), [Usage](#usage) |
 | let it drive (closed loop) | `closed_loop.py`: [Closed loop](#closed-loop) |
 | find out whether a new adapter or a new policy gets its inputs right | `check_inputs.py`: [Input check](#input-check) |
+| run a policy on a dataset with other cameras than it was trained with | the same programs: [Converted images](#converted-images) |
 | compare policies on the same cases, for example on Gold | `run_suite.py`: [Suites](#suites), [Runs and verdicts](#runs-and-verdicts) |
 | decide whether a new version may replace the old one | `gate.py`: [Runs and verdicts](#runs-and-verdicts) |
 
@@ -49,6 +50,8 @@ They score nothing before it has passed the [input check](#input-check).
 A **vision** model additionally reads `obs.sensors`, a history-bounded reader that
 refuses any request past the decision time or outside recorded sensor coverage, and
 sets `needs_sensors = True` so decision points are restricted to frames that exist.
+If its sheet says with which cameras it was trained, it gets the images of those, whatever cameras the dataset has
+([Converted images](#converted-images)).
 `policy_alpamayo.py` is a worked example: it builds Alpamayo's 4-camera / 16-step
 inputs from the Observation alone, and was verified bit-identical to the model's own
 dataset loader (ego history to 0.0019 m, decoded pixels to 0).
@@ -257,7 +260,8 @@ nobody can run into it. For labels that are further apart, the adapter has to fi
 them. In closed loop AlpaSim does that itself, in a straight line.
 
 Whatever else a dataset has goes into the optional fields: camera calibration, a route, road
-edges, and the drive a clip was cut from (`clip_info`). What it lacks stays `None`. Labels that
+edges, and the drive a clip was cut from (`clip_info`). With the calibration, policies that know other cameras can
+run on it as well ([Converted images](#converted-images)). What a dataset lacks stays `None`. Labels that
 are missing or cannot be read belong into `Scenario.actors_missing`, because an empty list of
 actors means an empty road. `synthetic.py` is a small adapter that fills in all of them.
 
@@ -336,6 +340,56 @@ On the 60 synthetic clips, from the fourth second on for twelve seconds:
 
 [alpasim/](alpasim/README.md) is the older way into AlpaSim, with NVIDIA's reconstructed scenes and renderer.
 
+## Converted images
+
+A policy reads directions and distances out of pixels. Behind another lens, or from another height, the same street looks
+different to it, and no error says so. So if the sheet of a policy names other cameras than that of the dataset, the policy gets
+the views of its own cameras, made from the images there are (`cameras.py`). `run_suite.py`, `gate.py` and `run_eval.py` do that by
+themselves. What it will get, `python registry.py check --dataset nvidia --policy vavam` says beforehand:
+
+```text
+open loop:                runs adapted
+                          cam_f0 is made from camera_front_wide_120fov (covers 100% of it, 0.6 times as sharp)
+```
+
+In closed loop nothing has to be converted. There the simulated vehicle carries the cameras of the policy.
+
+**Which cameras they are** is written in `registry/cameras/`, in one file per vehicle with their lenses and places. Those of
+nuPlan, of NVIDIA and of the synthetic dataset are there. The sheets of policies and datasets name their file under `camera_set`.
+For a dataset whose adapter gives the calibration, this writes it:
+
+```bash
+python registry.py cameras --dataset my_dataset > registry/cameras/my_dataset.yaml
+```
+
+The file only serves to say beforehand what is possible. A run converts each clip with the calibration of that clip.
+
+**What is right in a converted image.** An image does not say how far away anything is. What lies below the horizon is taken to
+be on a flat road, and the rest to be far away. Nothing is made up.
+
+| in the image | in the converted one |
+|---|---|
+| the road with its markings, and the places where others stand on it | in the right place, as long as the road is flat |
+| the upper part of cars and people | seen from a point between the two cameras: the higher it is, the closer to that of the dataset. It leans if one camera sits beside the other. If the image had only been turned, it would be off by at least as much |
+| the sky, and what is far away | in the right place |
+| what no camera of the dataset saw | black, which the policy has not seen in its training |
+| sharpness, colours, exposure, the vehicle's own bonnet | as in the dataset. "0.6 times as sharp" means that along a line there are six of its pixels for ten of the view |
+
+**What the results say about it.** Each row has the share of the view that is covered (`covered`, of the camera with the least).
+A case is left out, with the reason `no_images`, if less than half is covered or the clip has no calibration.
+
+**What it has been tried on:**
+
+- **Drawings** of 15 computed drives, for which the right view is known, with five cameras of nuPlan and NVIDIA (225 images). On an
+  empty road 0.5% of the pixels differ from it, and 2.0% if the images are only turned. With road users it is 1.2%, and 3.1% if only
+  turned. Cars right beside or behind the vehicle are worst: up to 27% of a view to the side. `tests/audit/test_cameras.py` checks
+  part of that with every change.
+- **Photographs** of [KITTI](https://www.cvlibs.net/datasets/kitti/), taken by two cameras 0.53 m apart (12 pairs of
+  images, 1,242 pixels wide). In the left image made from the right one, the road 6 to 25 m ahead is 2 pixels off its place (median
+  of 1,958 pieces), and 36 if the image is only turned. Above the horizon it is 12 pixels in both cases.
+- **No trained network yet.** Whether VaVAM or DiffusionDrive drive better with converted images than with those of the dataset
+  has to be measured. The scores in [BENCHMARKS.md](BENCHMARKS.md) were made without conversion.
+
 ## Input check
 
 A wrong frame, unit or clock raises no error, it only makes scores worse. Until December 2026 the adapter for NVIDIA's dataset turned
@@ -394,12 +448,12 @@ import registry
 from check_policy import SAMPLES, Stills, write_sample
 from scenario import EgoState, Observation
 
-# As many images as the sheet says (height x width x 3, RGB), and at least the pose at the decision (frames as in scenario.py).
+# As many images as the sheet says (height x width x 3, RGB), as its own camera takes them, and at least the pose at the decision (frames as in scenario.py).
 # The last one of each is from the moment of the decision, t0_us.
 images = [(t_us, image), ...]
 motion = [EgoState(t_us, x, y, yaw, vx, vy), ...]
 given = Observation(clip_id="demo", dataset="", t0_us=t0_us, ego_history=motion, agent_history={}, ego_length=4.9, ego_width=1.9,
-                    ego_center=1.4, horizon_s=3.0, dt_s=0.5, sensors=Stills({"camera_front_wide_120fov": images}))
+                    ego_center=1.4, horizon_s=3.0, dt_s=0.5, sensors=Stills({"cam_f0": images}))
 # plan: what their code made of it, as (metres ahead, metres to the left) every dt_s
 write_sample(f"{SAMPLES}/vavam/demo", registry.policy("vavam"), given, plan, "their demo, at commit 1234567")
 ```
@@ -413,8 +467,9 @@ From then on the check asks the policy the same and compares the plans (`within_
   KITTI 39. There, images that are half a second old are "not measured". With the right adapters nothing fails.
 - **Dataset side, a computed recording** whose truth is known (`tests/audit/recording.py`), with every change of the code: more than
   80 mistakes have to be rejected by name, and what is only unusual has to pass, such as a vehicle that waits, or poses with gaps.
-- **NVIDIA's adapter** has been tried on computed files in NVIDIA's layout, not on the dataset itself. It gives no camera calibration,
-  so how its images fit is "not measured".
+- **NVIDIA's adapter** has been tried on computed files in NVIDIA's layout, not on the dataset itself. With videos through NVIDIA's
+  lens, the right calibration passes, and one that is half a metre too high or turned by four degrees is rejected. A lens that is
+  only wrong towards the rim passes: from one image to the next, that hardly shows. Look at the pictures for it.
 - **Policy side:** the policies of this repository, and the code that prepares the input of Alpamayo 1.5, Alpamayo 2, VaVAM and
   DiffusionDrive, with a small stand-in for the network. The errors of June were put back into it and are rejected. No trained
   network has gone through it yet. The scenes are drawings: a network that knows only photographs may plan nothing sensible in them.
@@ -550,7 +605,7 @@ docker exec -w /opt/spark spark-iceberg /opt/spark/bin/spark-submit nvidia_inges
 | table | a row per |
 |---|---|
 | `eval.run` | complete run: suite, policy, versions, machine, result, and `run.json` in full (`record`) |
-| `eval.decision` | open-loop case and seed, with the plan |
+| `eval.decision` | open-loop case and seed, with the plan, and the share of the view that converted images cover |
 | `eval.rollout` | closed-loop case and seed, with the path, beside the rollouts of `rollouts.py` ([EPISODES.md](EPISODES.md)) |
 | `eval.suite`, `eval.suite_case`, `eval.policy` | suite with its Gold release, case in it, policy sheet |
 | `eval.gate` | version of a candidate that a gate has judged, with the terms and the verdict |
@@ -614,7 +669,8 @@ because its clips are not in the on-disk subset.
 | `adapters.py` | `NvidiaAdapter` (rig→world lift, footprint, tracks) and the list of adapters |
 | `synthetic.py` | a computed dataset: 60 short drives in five situations with known answers, for tests and CI |
 | `stand_in.py` | drawn images for it, as an adapter's images and as AlpaSim's renderer, and a policy that drives by them alone |
-| `registry.py`, `registry/` | a sheet for every policy and dataset, and the table of what runs where |
+| `registry.py`, `registry/` | a sheet for every policy and dataset, the cameras they mean, and the table of what runs where |
+| `cameras.py` | lenses, and the images of one camera made out of those of others |
 | `suites.py`, `suites/` | fixed lists of cases, also from a Gold release, so that all policies are measured at the same moments |
 | `check_inputs.py`, `check_dataset.py`, `check_images.py`, `check_policy.py` | the input check: the program, and what it asks of an adapter, its cameras and a policy |
 | `findings.py`, `drive.py` | how an answer is found, and a clip as arrays for it |

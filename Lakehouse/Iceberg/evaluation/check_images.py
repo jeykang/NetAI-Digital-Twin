@@ -22,6 +22,7 @@ import cv2
 import numpy as np
 
 import stand_in
+import cameras
 from drive import Drive, length, turned
 from findings import FAILED, FEW, FITS, NOT_MEASURED, PASSED, PROMISED, finding, settle
 from frames import rotation
@@ -30,7 +31,6 @@ from scenario import VRU_CLASSES, Camera
 FOUND = 0.2                     # share of the pieces of the road that have to be found again
 PIECES = 40                     # fewer say nothing
 SHIFTS = 0.004                  # so far, in widths of the image, a wrong clock has to move the road to be noticed
-LENSES = ("pinhole", "fisheye")         # what `project` can do, with the coefficients in the order of protocol.py
 
 # A camera for the projection: rotation from its axes to the vehicle's as a matrix, position, lens, and how many times
 # larger the images are than the lens says.
@@ -42,38 +42,14 @@ def _view(camera: Camera) -> View:
     return rotation(*camera.rotation), np.array(camera.position, float), camera, 1.0
 
 
-def _bent(camera: Camera, r: np.ndarray) -> np.ndarray:
-    """How the lens changes a distance to the middle of the image. `r` is the tangent of the angle to the axis."""
-    k = (*camera.distortion, *[0.0] * 6)
-    if camera.model == "fisheye":
-        angle = np.arctan(r)
-        a2 = angle ** 2
-        return angle * (1 + a2 * (k[0] + a2 * (k[1] + a2 * (k[2] + a2 * k[3]))))
-    r2 = r ** 2
-    return r * (1 + r2 * (k[0] + r2 * (k[1] + r2 * k[2]))) / (1 + r2 * (k[3] + r2 * (k[4] + r2 * k[5])))
-
-
 def project(points: np.ndarray, view: View) -> np.ndarray:
     """Pixels of points in the vehicle's frame, not a number for those the camera does not see."""
     turn, place, camera, larger = view
-    x, y, z = ((points - place) @ turn).T
-    steep = np.linspace(0.0, 4.0, 200)
-    rises = np.diff(_bent(camera, steep)) > 0            # further out the formula of the lens turns back
-    reach = steep[len(steep) - 1 if rises.all() else int(np.argmin(rises))]
-    with np.errstate(divide="ignore", invalid="ignore"):
-        x, y = x / z, y / z
-        r = np.hypot(x, y)
-        f = np.where(r > 1e-9, _bent(camera, r) / r, 1.0)
-        u, v = x * f, y * f
-        if camera.model == "pinhole" and len(camera.distortion) > 6:
-            p1, p2, s1, s2, s3, s4 = (*camera.distortion[6:], *[0.0] * 6)[:6]
-            r2 = r ** 2
-            u = u + 2 * p1 * x * y + p2 * (r2 + 2 * x * x) + r2 * (s1 + s2 * r2)
-            v = v + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y + r2 * (s3 + s4 * r2)
-        pixels = np.stack([camera.fx * u + camera.cx, camera.fy * v + camera.cy], 1) * larger
-        seen = (z > 0.3) & (r < reach) & (pixels > -0.5 * camera.width).all(1) & (pixels < 1.5 * camera.width).all(1)
-    pixels[~seen] = np.nan
-    return pixels
+    ways = (points - place) @ turn
+    at = cameras.pixels(camera, ways) * larger
+    with np.errstate(invalid="ignore"):
+        at[~((ways[:, 2] > 0.3) & (at > -0.5 * camera.width).all(1) & (at < 1.5 * camera.width).all(1))] = np.nan
+    return at
 
 
 def _about(axis: int, degrees: float) -> np.ndarray:
@@ -256,6 +232,16 @@ def _corners(d: Drive, s: float, height: Callable[[str], float]) -> List[Tuple[s
     return out
 
 
+def _fill(image: np.ndarray, hull: np.ndarray):
+    """Sets the pixels whose middle is within these corners. (OpenCV would also fill those that the border touches.)"""
+    first = np.maximum(np.floor(hull.min(0)), 0).astype(int)
+    last = np.minimum(np.ceil(hull.max(0)) + 1, (image.shape[1], image.shape[0])).astype(int)
+    x, y = np.arange(first[0], last[0]), np.arange(first[1], last[1])[:, None]
+    if x.size and y.size:
+        sides = [((b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])) / max(1e-6, math.dist(a, b)) for a, b in zip(hull, np.roll(hull, -1, 0))]
+        image[first[1]:last[1], first[0]:last[0]] |= (np.min(sides, 0) > 1e-3) | (np.max(sides, 0) < -1e-3)
+
+
 def drawn(name: str, clips: List[Tuple[Drive, List[tuple]]]) -> dict:
     """In a drawing every road user has one colour (stand_in.py), and it has to be where the boxes are."""
     def boxes(d, s, view, shape) -> np.ndarray:
@@ -264,7 +250,7 @@ def drawn(name: str, clips: List[Tuple[Drive, List[tuple]]]) -> dict:
             depth = ((corners - view[1]) @ view[0])[:, 2]
             pixels = project(corners, view)
             if np.isfinite(pixels).all() and depth.min() < stand_in.FAR_M:
-                cv2.fillConvexPoly(image, np.round(cv2.convexHull(pixels.astype(np.float32))).astype(np.int32), 1)
+                _fill(image, cv2.convexHull(pixels.astype(np.float32))[:, 0])
         return image > 0
 
     evidence: Dict[str, list] = {}

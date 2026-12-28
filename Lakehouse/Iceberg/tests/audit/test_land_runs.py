@@ -231,6 +231,28 @@ def test_a_table_of_the_time_before_takes_new_runs(lakehouse, three_runs, rollou
     expect(rows["alpasim:june:0"]["outcome"] == "clean" and rows["alpasim:june:0"]["score"] is None, "the old row")
 
 
+def test_a_table_from_before_a_column_was_added_gets_it(lakehouse, three_runs):
+    """Until 2026-12-28 nobody recorded how much of a policy's own view its images covered."""
+    import shutil
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    before, since = three_runs["replay_human"], three_runs["constant_velocity"]
+    for run, change in ((before, lambda t: t.drop(["covered"])), (since, lambda t: t.set_column(t.schema.get_field_index("covered"), "covered", pa.array([0.75] * len(t))))):
+        path = f"{run['folder']}/cases.parquet"
+        table = change(pq.read_table(path))
+        pq.write_table(table, path)
+    aside = lakehouse.runs + "-aside"
+    shutil.move(since["folder"], aside)
+    lakehouse.land()
+    expect("covered" not in lakehouse.rows("decision")[0], "the table has the column already")
+    shutil.move(aside, since["folder"])
+    lakehouse.land()
+    got = {(r["run_id"], r["covered"]) for r in lakehouse.rows("decision")}
+    expect(got == {(before["run_id"], None), (since["run_id"], 0.75)}, f"{got}")
+
+
 def test_a_value_that_a_column_cannot_hold_is_not_landed(lakehouse):
     from nvidia_ingestion.table_updates import land
 

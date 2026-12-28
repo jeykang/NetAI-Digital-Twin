@@ -3,15 +3,15 @@ title: DiffusionDrive, NAVSIM version (HUST Vision Lab and Horizon Robotics)
 code: policy_diffusiondrive:DiffusionDrivePolicy
 needs:
   images: photographs
+  camera_set: nuplan
   cameras:
-    camera_cross_left_120fov: {looks: front left, view_deg: 120, images: 1, every_s: 0.5}
-    camera_front_wide_120fov: {looks: front, view_deg: 120, images: 1, every_s: 0.5}
-    camera_cross_right_120fov: {looks: front right, view_deg: 120, images: 1, every_s: 0.5}
+    cam_l0: {looks: front left, view_deg: 72, images: 1, every_s: 0.5}
+    cam_f0: {looks: front, view_deg: 72, images: 1, every_s: 0.5}
+    cam_r0: {looks: front right, view_deg: 72, images: 1, every_s: 0.5}
   motion: true
   lidar: true
 adapted:
   - is always told to go straight on
-  - gets NVIDIA's cameras with the crops that were made for nuPlan's
 returns: {horizon_s: 4.0, step_s: 0.5}
 seeded: true
 runs_on: {torch: "2.0.1", arm: needs a port}
@@ -20,3 +20,4 @@ licence: {code: MIT, weights: the model card says both Apache-2.0 and non-commer
 sources:
   - https://github.com/hustvl/DiffusionDrive
   - https://huggingface.co/hustvl/DiffusionDrive
+notes: Results from before 28 December 2026 were made with NVIDIA's cameras as they are, cut as if they were nuPlan's.

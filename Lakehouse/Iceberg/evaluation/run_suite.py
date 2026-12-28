@@ -41,6 +41,7 @@ import time
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import check_inputs
+import check_policy
 import closed_loop
 import evaluator
 import policies
@@ -64,7 +65,7 @@ COMMON = {"run_id": "string", "suite": "string", "dataset": "string", "level": "
           "policy_seed": "int64", "status": "string", "reason": "string", "detail": "string", "failed": "bool",
           "score": NUMBERS}
 OPEN = {"t0_us": "int64", "nc": NUMBERS, "ttc": NUMBERS, "ep": NUMBERS, "hc": NUMBERS, "ec": NUMBERS,
-        "collision_t_us": "int64", "collision_track": "string", "plan": POINTS, "plan_s": NUMBERS}
+        "collision_t_us": "int64", "collision_track": "string", "plan": POINTS, "plan_s": NUMBERS, "covered": NUMBERS}
 CLOSED = {"takeover_us": "int64", "outcome": "string", "fault": "string", "end_us": "int64", "ttc": NUMBERS,
           "ep": NUMBERS, "hc": NUMBERS, "ec": NUMBERS, "collision_track": "string", "dist_m": NUMBERS,
           "recorded_m": NUMBERS, "progress": NUMBERS, "max_gap_m": NUMBERS, "path": POINTS, "plans": "int64",
@@ -99,10 +100,11 @@ def plan_length(suite: dict, sheet: dict, horizon_s: Optional[float] = None, ste
 
 def suited(suite: dict, sheet: dict) -> dict:
     """registry.match for this suite. RunError when the policy cannot run on it."""
-    found = registry.match(sheet, registry.dataset(suite["dataset"]), suite["level"])
+    data = registry.dataset(suite["dataset"])
+    found = registry.match(sheet, data, suite["level"])
     if found["answer"] == registry.CANNOT:
         raise RunError(f"{sheet['name']} cannot run on {suite['name']}: {'; '.join(found['reasons'])}")
-    history = closed_loop.settings(sheet)["warmup_s"]
+    history = closed_loop.settings(sheet, data)["warmup_s"]
     if history > suite["history_s"] + 1e-9:
         raise RunError(f"{sheet['name']} looks {history:g} s back, {suite['name']} only has {suite['history_s']:g} s")
     return found
@@ -205,14 +207,14 @@ def _open_loop(suite: dict, policy, asked: dict, todo: List[dict], workers: int)
 
 def _closed_loop(suite: dict, sheet: dict, address: str, todo: List[dict], folder: str, **how) -> Iterator[dict]:
     """Batch after batch, because the scenes of all cases in a call are written before the first of them is driven."""
-    adapter = _Frozen(get_adapter(suite["dataset"]), suite)
+    adapter, needs = _Frozen(get_adapter(suite["dataset"]), suite), closed_loop.settings(sheet, registry.dataset(suite["dataset"]))
     for first in range(0, len(todo), SCENES_AT_ONCE):
         cases = {(case["episode_id"], case["policy_seed"]): case for case in todo[first:first + SCENES_AT_ONCE]}
         if len(todo) > SCENES_AT_ONCE:
             print(f"[suite] writing the scenes of cases {first + 1} to {first + len(cases)}", flush=True)
         drives = closed_loop.drives(
             adapter, [{**{k: case[k] for k in ("episode_id", "clip_id", "takeover_us")}, "seed": seed} for (_, seed), case in cases.items()],
-            policy=address, folder=folder, drive_s=suite["drive_s"], **closed_loop.settings(sheet), **how)
+            policy=address, folder=folder, drive_s=suite["drive_s"], **needs, **how)
         with contextlib.closing(drives):
             for row in drives:
                 adapter.check()
@@ -320,19 +322,21 @@ def run(suite: dict, policy: str, *, seeds: int = 1, horizon_s: Optional[float] 
         seeds = 1                       # it draws no numbers: every seed would give the same
     simulator = None if level == "open_loop" else _alpasim_version(alpasim_python)
     os.makedirs(runs, exist_ok=True)
-    data, needs = registry.dataset(suite["dataset"]), sheet["needs"]
+    data = registry.dataset(suite["dataset"])
     dataset = check_inputs.dataset(
         get_adapter(suite["dataset"]), data, runs=runs, clips={clip: c["content"] for clip, c in suite["clips"].items()},
-        sensors=[*needs["cameras"], *(["lidar"] if needs["lidar"] else [])])
+        sensors=found["sensors"])
     checks = {"dataset": check_inputs.insist(dataset, data)}
     log = os.path.join(runs, f".policy-{os.getpid()}-{policy}.log")
     try:
         with _policy(sheet, level, asked, python=policy_python, at=policy_at, log=log) as (asker, address, about):
             checks["policy"] = check_inputs.insist(
-                check_inputs.policy(asker, sheet, asked, about, data, dataset["car"], runs=runs, log=log), sheet)
+                check_inputs.policy(asker, sheet, asked, about, check_policy.cameras_of(sheet, data, found["converted"]),
+                                    dataset["car"], runs=runs, log=log), sheet)
             code, weights = provenance.code(), about.get("weights") or {}
             identity = {"suite": suite["sha256"], "policy": registry.fingerprint(sheet), "weights": weights.get("sha256"),
                         "asked": asked, "seeds": seeds, "code": [code["code_sha256"], about.get("code_sha256")],
+                        "converted": {name: [part["camera"] for part in view["from"]] for name, view in found["converted"].items()},
                         "evaluator": evaluator.EVALUATOR_VERSION, "simulator": simulator, "registration": registration}
             if weights.get("problem"):
                 identity["weights"] = weights["problem"]
@@ -342,7 +346,8 @@ def run(suite: dict, policy: str, *, seeds: int = 1, horizon_s: Optional[float] 
             with _alone(folder):
                 if os.path.exists(log):
                     _keep_log(log, os.path.join(folder, "policy.log"))
-                return _run(suite, sheet, found, checks, asked, identity, run_id, folder, code, about, asker, address, level, seeds,
+                return _run(suite, sheet, found, checks, asked, identity, run_id, folder, code, about,
+                            registry.with_own_cameras(asker, sheet, found["converted"]), address, level, seeds,
                             workers=workers, parallel=parallel, python=alpasim_python)
     finally:
         if os.path.exists(log):
@@ -376,7 +381,7 @@ def _run(suite, sheet, found, checks, asked, identity, run_id, folder, code, abo
     record = {
         "run_id": run_id, "complete": False, "suite": suite["name"], "suite_sha256": suite["sha256"], "level": level,
         "dataset": suite["dataset"], "policy": sheet["name"], "policy_title": sheet["title"], "sheet": sheet,
-        "fingerprint": identity["policy"], "adapted": found["reasons"],
+        "fingerprint": identity["policy"], "adapted": found["reasons"], "converted": found["converted"],
         "remarks": [*found["remarks"], *checks["policy"]["remarks"]], "checks": checks,
         "weights": about.get("weights") or {}, **asked, "history_s": suite["history_s"], "drive_s": suite.get("drive_s"),
         "seeds": seeds, "registration": identity["registration"], "evaluator_version": identity["evaluator"],

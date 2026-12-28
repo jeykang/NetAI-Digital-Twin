@@ -24,7 +24,8 @@ from typing import Dict, FrozenSet, List, Optional, Sequence
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from scenario import AgentBox, ClipInfo, EgoState, Scenario, nearest
+from cameras import ftheta
+from scenario import AgentBox, Camera, ClipInfo, EgoState, Scenario, nearest
 from synthetic import SyntheticAdapter
 
 _C = "/mnt/netai-e2e/nvidia-physicalai-av-subset"
@@ -80,6 +81,7 @@ class NvidiaAdapter:
         self.root = root
         self._chunk_of: Dict[str, str] = {}
         self._dims: Dict[str, dict] = {}
+        self._lenses: Dict[str, dict] = {}
         self._blocked = self._read_blocked()
 
     def blocked(self) -> FrozenSet[str]:
@@ -300,7 +302,7 @@ class NvidiaAdapter:
         return Scenario(clip_id=clip_id, dataset=self.name, ego=ego, agents=agents,
                         ego_length=length, ego_width=width, ego_center=center,
                         actors_missing=missing, meta={"n_tracks": len(agents)},
-                        sensor_factory=self.sensor_reader,
+                        sensor_factory=self.sensor_reader, cameras=self._cameras(clip_id),
                         sensor_span_fn=lambda cid=clip_id: self.sensor_span(cid))
 
     # ── sensors ──────────────────────────────────────────────────────────────
@@ -308,6 +310,29 @@ class NvidiaAdapter:
                "camera_cross_right_120fov", "camera_front_tele_30fov",
                "camera_rear_left_70fov", "camera_rear_right_70fov",
                "camera_rear_tele_30fov")
+
+    def _cameras(self, clip_id: str) -> Dict[str, Camera]:
+        """The cameras of the clip's vehicle, as far as their calibration is there. Places are counted from the ground
+        below the rear axle."""
+        ch = self._chunk(clip_id)
+        if ch is not None and ch not in self._lenses:
+            lenses, places = (f"{self.root}/calibration/{what}/{what}.chunk_{ch}.parquet" for what in ("camera_intrinsics", "sensor_extrinsics"))
+            table = self._lenses[ch] = {}
+            if os.path.exists(lenses) and os.path.exists(places):
+                at = {(r["clip_id"], r["sensor_name"]): r for r in pq.read_table(places).to_pylist()}
+                for r in pq.read_table(lenses).to_pylist():
+                    clip, name = r["clip_id"], r["camera_name"]
+                    if (clip, name) in at:
+                        place = at[clip, name]
+                        q = [place[k] for k in ("qx", "qy", "qz", "qw")]
+                        bends = {way: [r.get(f"{short}_poly_{n}") for n in range(5)] for way, short in (("to_pixels", "fw"), ("to_angle", "bw"))}
+                        try:
+                            table.setdefault(clip, {})[name] = ftheta(
+                                name, int(r["width"]), int(r["height"]), r["cx"], r["cy"], [place[k] for k in "xyz"], [v / math.hypot(*q) for v in q],
+                                **{way: bend for way, bend in bends.items() if None not in bend})
+                        except ValueError as exc:       # then only this camera is without a calibration
+                            print(f"[adapter] {clip}: {exc}", flush=True)
+        return self._lenses.get(ch, {}).get(clip_id, {})
 
     def sensor_span(self, clip_id: str, camera: str = front_camera):
         """(first, last) camera timestamp for a clip, from the .timestamps sidecar."""

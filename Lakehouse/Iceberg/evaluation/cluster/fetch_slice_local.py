@@ -8,10 +8,17 @@ footprint stays small.
 
     python fetch_slice_local.py --manifest cluster/slice_manifest_nurec.json \
                                 --out .av_slice_nurec
+
+A slice that was fetched before 28 December 2026 lacks the calibration of its cameras, and with it the images for
+policies that were trained with other ones (../cameras.py). With --calibration-only, only that is added.
 """
 from __future__ import annotations
 
 import argparse, io, json, os, shutil, zipfile
+
+
+# The size of the vehicle, its lenses and where they sit
+CALIBRATION = ("vehicle_dimensions", "camera_intrinsics", "sensor_extrinsics")
 
 
 def main():
@@ -19,6 +26,7 @@ def main():
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--repo", default="nvidia/PhysicalAI-Autonomous-Vehicles")
+    ap.add_argument("--calibration-only", action="store_true", help="add it to a slice that is there already")
     a = ap.parse_args()
 
     from huggingface_hub import hf_hub_download
@@ -45,6 +53,15 @@ def main():
         return n
 
     for ch in man["chunks"]:
+        for what in CALIBRATION:
+            try:
+                p = grab(f"calibration/{what}/{what}.chunk_{ch}.parquet")
+                dd = f"{root}/calibration/{what}"; os.makedirs(dd, exist_ok=True)
+                shutil.copyfile(p, f"{dd}/{what}.chunk_{ch}.parquet")
+            except Exception as ex:
+                print(f"  chunk {ch} {what} unavailable ({str(ex)[:50]})", flush=True)
+        if a.calibration_only:
+            continue
         keep = man["clips_by_chunk"][ch]
         for cam in cams:
             p = grab(f"camera/{cam}/{cam}.chunk_{ch}.zip")
@@ -63,13 +80,9 @@ def main():
                     zout.writestr(os.path.basename(nm), zin.read(nm)); kept += 1
         print(f"  chunk {ch} obstacle: {kept} records", flush=True)
 
-        try:
-            p = grab(f"calibration/vehicle_dimensions/vehicle_dimensions.chunk_{ch}.parquet")
-            dd = f"{root}/calibration/vehicle_dimensions"; os.makedirs(dd, exist_ok=True)
-            shutil.copyfile(p, f"{dd}/vehicle_dimensions.chunk_{ch}.parquet")
-        except Exception as ex:
-            print(f"  chunk {ch} vehicle_dimensions unavailable ({str(ex)[:50]})", flush=True)
-
+    if a.calibration_only:
+        print(">>> CALIBRATION READY", flush=True)
+        return
     with open(os.path.join(os.path.dirname(root), ".av_slice_nurec_clips.txt"), "w") as f:
         f.write("\n".join(sorted(man["clips"])) + "\n")
     print(">>> SLICE READY", flush=True)

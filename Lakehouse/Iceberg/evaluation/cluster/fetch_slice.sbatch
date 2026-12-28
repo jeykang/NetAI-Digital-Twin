@@ -9,7 +9,7 @@
 #   labels/egomotion/egomotion.chunk_XXXX/<clip>.egomotion.parquet
 #   labels/obstacle.offline/obstacle.offline.chunk_XXXX.zip   (left zipped — the
 #                                                              adapter reads it so)
-#   calibration/vehicle_dimensions/vehicle_dimensions.chunk_XXXX.parquet
+#   calibration/<what>/<what>.chunk_XXXX.parquet    (size of the vehicle, lenses, where they sit)
 #
 #   sbatch fetch_slice.sbatch
 #SBATCH --job-name=alpamayo-slice
@@ -114,13 +114,15 @@ for ch in chunks:
                 zout.writestr(os.path.basename(nm), zin.read(nm)); kept += 1
     print(f"  chunk {ch} obstacle: {kept} records", flush=True)
 
-    try:
-        p = grab(f"calibration/vehicle_dimensions/vehicle_dimensions.chunk_{ch}.parquet")
-        d = f"{ROOT}/calibration/vehicle_dimensions"; os.makedirs(d, exist_ok=True)
-        shutil.copyfile(p, f"{d}/vehicle_dimensions.chunk_{ch}.parquet")
-    except Exception as ex:
-        print(f"  chunk {ch} vehicle_dimensions unavailable ({str(ex)[:60]}) "
-              "- adapter falls back to default footprint", flush=True)
+    for what, without in (("vehicle_dimensions", "the adapter falls back to a default footprint"),
+                          ("camera_intrinsics", "no images for policies that know other cameras"),
+                          ("sensor_extrinsics", "no images for policies that know other cameras")):
+        try:
+            p = grab(f"calibration/{what}/{what}.chunk_{ch}.parquet")
+            d = f"{ROOT}/calibration/{what}"; os.makedirs(d, exist_ok=True)
+            shutil.copyfile(p, f"{d}/{what}.chunk_{ch}.parquet")
+        except Exception as ex:
+            print(f"  chunk {ch} {what} unavailable ({str(ex)[:60]}): {without}", flush=True)
 
 # the evaluator's list of the clips under this root (NvidiaAdapter.list_clips): it then takes
 # the clips of this slice, also when an earlier slice was fetched into the same root

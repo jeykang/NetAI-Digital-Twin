@@ -376,7 +376,12 @@ be on a flat road, and the rest to be far away. Nothing is made up.
 | sharpness, colours, exposure, the vehicle's own bonnet | as in the dataset. "0.6 times as sharp" means that along a line there are six of its pixels for ten of the view |
 
 **What the results say about it.** Each row has the share of the view that is covered (`covered`, of the camera with the least).
-A case is left out, with the reason `no_images`, if less than half is covered or the clip has no calibration.
+A case is left out, with the reason `no_images`, if less than half is covered or the clip has no calibration. Slices of NVIDIA's
+dataset that were fetched before 28 December 2026 lack it. This adds it without loading the videos again:
+
+```bash
+python cluster/fetch_slice_local.py --manifest cluster/slice_manifest_nurec.json --out .av_slice_nurec --calibration-only
+```
 
 **What it has been tried on:**
 

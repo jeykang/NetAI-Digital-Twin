@@ -824,6 +824,7 @@ def cluster_job(tmp_path):
     (evaluation / ".hf_token").write_text("token")
     for name in ("withdrawn.py", "withdrawn_clips.csv"):
         shutil.copy(LAKEHOUSE / "nvidia_ingestion" / name, evaluation / "nvidia_ingestion")
+    shutil.copytree(LAKEHOUSE / "evaluation/registry", evaluation / "evaluation/registry")
     for name, body in {
         "hostname": "echo hpc-pr-a-pod12", "nvidia-smi": ":",
         "singularity": 'while [ "$1" != bash ]; do shift; done; exec "$@"',
@@ -841,7 +842,7 @@ def cluster_job(tmp_path):
                               env={"PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(home), **variables})
         return done, calls.read_text().splitlines() if calls.exists() else []
 
-    return types.SimpleNamespace(run=run, home=home, list=evaluation / "nvidia_ingestion")
+    return types.SimpleNamespace(run=run, home=home, files=evaluation)
 
 
 def test_cluster_job_takes_a_list_of_clips(cluster_job):
@@ -859,12 +860,14 @@ def test_cluster_job_takes_a_list_of_clips(cluster_job):
     expect(done.returncode != 0 and not arguments and "missing.txt" in done.stdout, "ran without its list")
 
 
-@pytest.mark.parametrize("name", ["withdrawn.py", "withdrawn_clips.csv"])
-def test_cluster_job_needs_the_list_of_withdrawn_clips(cluster_job, name):
-    (cluster_job.list / name).unlink()
+@pytest.mark.parametrize("name", ["nvidia_ingestion/withdrawn.py", "nvidia_ingestion/withdrawn_clips.csv", "evaluation/registry/policies",
+                                  "evaluation/registry/datasets", "evaluation/registry/cameras"])
+def test_cluster_job_needs_the_list_of_withdrawn_clips_and_the_sheets(cluster_job, name):
+    missing = cluster_job.files / name
+    shutil.rmtree(missing) if missing.is_dir() else missing.unlink()
     done, arguments = cluster_job.run()
-    expect(done.returncode != 0 and not arguments, "the evaluation was started without the list")
-    expect(f"nvidia_ingestion/{name}" in done.stdout, f"it does not say what is missing: {done.stdout}")
+    expect(done.returncode != 0 and not arguments, f"the evaluation was started without {name}")
+    expect(name in done.stdout, f"it does not say what is missing: {done.stdout}")
 
 
 def test_staged_slice_leaves_out_withdrawn_clips(tmp_path, evaluation, monkeypatch, capsys):

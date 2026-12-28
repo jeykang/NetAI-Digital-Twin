@@ -99,6 +99,11 @@ for f in withdrawn.py withdrawn_clips.csv; do
   [ -s $E/nvidia_ingestion/$f ] || { echo "missing $E/nvidia_ingestion/$f (README.md, step 4)"; exit 3; }
 done
 
+# The sheets say with which cameras a policy was trained, so that it gets the images of these.
+for f in policies datasets cameras; do
+  [ -d $E/evaluation/registry/$f ] || { echo "missing $E/evaluation/registry/$f (README.md, step 4)"; exit 3; }
+done
+
 singularity exec --nv $SING_USER_BIND -B $H:$H $E/alpamayo_eval.sif bash -c "
   export HF_HOME=$E/hf_cache
   export HF_TOKEN=$HFTOK

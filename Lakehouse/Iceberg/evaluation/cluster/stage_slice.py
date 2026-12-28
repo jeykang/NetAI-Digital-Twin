@@ -9,7 +9,7 @@ works unmodified:
     camera/<cam>/<cam>.chunk_XXXX/<clip>.<cam>.timestamps.parquet
     labels/egomotion/egomotion.chunk_XXXX/<clip>.egomotion.parquet
     labels/obstacle.offline/obstacle.offline.chunk_XXXX.zip   <- REBUILT, see below
-    calibration/vehicle_dimensions/vehicle_dimensions.chunk_XXXX.parquet
+    calibration/<what>/<what>.chunk_XXXX.parquet              <- CALIBRATION
 
 The obstacle labels ship as one zip per chunk holding every clip in that chunk, so
 copying them wholesale would move far more than the slice needs. Each chunk zip is
@@ -37,6 +37,9 @@ sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "
 import adapters  # noqa: E402
 from nvidia_ingestion.withdrawn import drop_withdrawn  # noqa: E402
 
+# The size of the vehicle, its lenses and where they sit. Without the last two, a policy that was trained with
+# other cameras gets no images (../cameras.py).
+CALIBRATION = ("vehicle_dimensions", "camera_intrinsics", "sensor_extrinsics")
 CAM4 = ["camera_cross_left_120fov", "camera_front_wide_120fov",
         "camera_cross_right_120fov", "camera_front_tele_30fov"]
 CAM7 = CAM4 + ["camera_rear_left_70fov", "camera_rear_right_70fov",
@@ -100,8 +103,9 @@ def main():
                     add(f"{ad.root}/{base}.timestamps.parquet", f"{base}.timestamps.parquet")
                 eg = f"labels/egomotion/egomotion.chunk_{ch}/{cid}.egomotion.parquet"
                 add(f"{ad.root}/{eg}", eg)
-            vd = f"calibration/vehicle_dimensions/vehicle_dimensions.chunk_{ch}.parquet"
-            add(f"{ad.root}/{vd}", vd)
+            for what in CALIBRATION:
+                table = f"calibration/{what}/{what}.chunk_{ch}.parquet"
+                add(f"{ad.root}/{table}", table)
 
             # rebuild a per-chunk obstacle zip holding only this slice's clips
             src = f"{ad.root}/labels/obstacle.offline/obstacle.offline.chunk_{ch}.zip"

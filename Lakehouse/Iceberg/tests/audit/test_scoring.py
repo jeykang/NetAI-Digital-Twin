@@ -549,6 +549,23 @@ def test_the_evaluation_stops_without_the_list_of_withdrawn_clips(tmp_path):
     expect(run.returncode == 0, run.stderr[-600:])
 
 
+def test_the_evaluation_stops_without_the_sheets(tmp_path):
+    """They say which cameras a policy knows. Without them it would get the images of others, or none."""
+    pytest.importorskip("pyarrow")
+    pytest.importorskip("yaml")
+    alone = tmp_path / "evaluation"
+    alone.mkdir()
+    for source in (LAKEHOUSE / "evaluation").glob("*.py"):
+        shutil.copy(source, alone)
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    call = [sys.executable, "run_eval.py", "--dataset", "synthetic", "--policy", "constant_velocity", "--limit", "1", "--out", str(tmp_path / "out.parquet")]
+    run = subprocess.run(call, cwd=alone, env=env, capture_output=True, text=True)
+    expect(run.returncode != 0 and "Copy the folder registry/ as well" in run.stderr and not (tmp_path / "out.parquet").exists(), run.stderr[-600:])
+    shutil.copytree(LAKEHOUSE / "evaluation/registry", alone / "registry")
+    run = subprocess.run(call, cwd=alone, env=env, capture_output=True, text=True)
+    expect(run.returncode == 0 and (tmp_path / "out.parquet").exists(), run.stderr[-600:])
+
+
 # --- results on disk -----------------------------------------------------------------------------
 def test_runs_of_different_versions_are_not_compared(tmp_path, evaluation, monkeypatch, capsys):
     pa = pytest.importorskip("pyarrow")

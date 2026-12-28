@@ -119,6 +119,8 @@ def _filled(value, form, where: str):
 
 def names(folder: str) -> List[str]:
     """Those with a sheet in "policies" or "datasets", or the sets in "cameras"."""
+    if not os.path.isdir(os.path.join(SHEETS, folder)):         # then a policy would silently get the wrong images
+        raise SheetError(f"{os.path.join(SHEETS, folder)} is missing. Copy the folder registry/ as well where you copy evaluation/*.py")
     return sorted(os.path.basename(f)[:-len(".yaml")] for f in glob.glob(os.path.join(SHEETS, folder, "*.yaml")))
 
 

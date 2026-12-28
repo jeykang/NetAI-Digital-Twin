@@ -1,14 +1,19 @@
 """Clips in the files of the NVIDIA dataset go the whole way: adapter, suite, open loop, closed loop.
 
 They are clips of synthetic.py, written in NVIDIA's layout (nvidia_files.py). So what they have to give is known."""
+import json
 import math
 import os
+import shutil
+import sys
+import tarfile
+import types
 import uuid
 
 import pytest
 
 from . import nvidia_files
-from .contracts import expect
+from .contracts import LAKEHOUSE, expect
 
 pytest.importorskip("grpc")
 pytest.importorskip("numpy")
@@ -153,6 +158,104 @@ def test_a_policy_with_a_camera_of_its_own_drives_by_their_videos(files, tmp_pat
     expect(min(r["score"] for r in rows[seen]) > 0.8, f"{[r['score'] for r in rows[seen]]}")
     expect({(r["status"], r["reason"]) for r in rows[unseen] + rows[dark]} == {("dropped", "no_images")}, f"{rows[unseen]} {rows[dark]}")
     expect("without the calibration of that one its images cannot be converted" in rows[unseen][0]["detail"], f"{rows[unseen][0]['detail']}")
+
+
+@pytest.fixture
+def hub(files, tmp_path, monkeypatch):
+    """The dataset as it is on Hugging Face, where the videos and the ego motion of a chunk are one archive. `asked` are the
+    files that somebody has fetched."""
+    import registry
+
+    root, asked = files[0].root, []
+    nvidia_files.write_calibration(root, CLIPS, registry.camera_set("nvidia"))
+    for clip in CLIPS:
+        for name in ("camera_front_wide_120fov", "camera_cross_left_120fov"):
+            folder = os.path.join(root, "camera", name, f"{name}.chunk_0001")
+            os.makedirs(folder, exist_ok=True)
+            open(os.path.join(folder, f"{clip}.{name}.mp4"), "w").close()
+
+    def hf_hub_download(repo, path, repo_type, token):
+        asked.append(path)
+        here = os.path.join(root, path)
+        if not os.path.exists(here) and path.endswith(".zip") and os.path.isdir(here[:-4]):
+            return shutil.make_archive(str(tmp_path / "hub" / os.path.basename(path)[:-4]), "zip", here[:-4])
+        return open(here).name
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(
+        hf_hub_download=hf_hub_download, HfApi=lambda: types.SimpleNamespace(whoami=lambda token: {"name": "somebody"})))
+    monkeypatch.syspath_prepend(str(LAKEHOUSE / "evaluation/cluster"))
+    return types.SimpleNamespace(root=root, asked=asked)
+
+
+def _staged(hub, tmp_path, monkeypatch, clips):
+    import stage_slice
+    from adapters import NvidiaAdapter
+
+    (tmp_path / "clips.txt").write_text("\n".join(clips))
+    monkeypatch.setattr(stage_slice.adapters, "get_adapter", lambda name: NvidiaAdapter(hub.root))
+    monkeypatch.setattr(sys, "argv", ["stage_slice.py", "--clips-file", str(tmp_path / "clips.txt"), "--out", str(tmp_path / "slice.tar")])
+    stage_slice.main()
+    with tarfile.open(tmp_path / "slice.tar") as tar:
+        tar.extractall(tmp_path / "slice", filter="data")
+
+
+def _manifest(tmp_path, clips):
+    (tmp_path / "slice.json").write_text(json.dumps({"cameras": ["camera_front_wide_120fov", "camera_cross_left_120fov"], "chunks": ["0001"],
+                                                     "clips": clips, "clips_by_chunk": {"0001": clips}}))
+    return str(tmp_path / "slice.json")
+
+
+def _fetched_here(hub, tmp_path, monkeypatch, clips, *more):
+    import fetch_slice_local
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home/.cache/huggingface").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "home/.cache/huggingface/token").write_text("token")
+    monkeypatch.setattr(sys, "argv", ["fetch_slice_local.py", "--manifest", _manifest(tmp_path, clips), "--out", str(tmp_path / "slice"), *more])
+    fetch_slice_local.main()
+
+
+def _fetched_by_a_job(hub, tmp_path, monkeypatch, clips):
+    job = (LAKEHOUSE / "evaluation/cluster/fetch_slice.sbatch").read_text()
+    program = job.split("<<'PY'\n")[1].split("\nPY\n")[0].replace("/scratch/autodr_test/alpamayo_eval", str(tmp_path / "job"))
+    (tmp_path / "job/evaluation").mkdir(parents=True)
+    (tmp_path / "job/.hf_token").write_text("token")
+    monkeypatch.setenv("SLICE_MANIFEST", _manifest(tmp_path, clips))
+    monkeypatch.setenv("SLICE_ROOT", str(tmp_path / "slice"))
+    exec(program, {})
+
+
+@pytest.mark.parametrize("make", [_staged, _fetched_here, _fetched_by_a_job])
+def test_a_slice_brings_the_calibration_of_its_cameras(files, hub, tmp_path, monkeypatch, make):
+    """Without it, a policy that was trained with other cameras gets no images of the slice."""
+    from adapters import NvidiaAdapter
+
+    clips = sorted(CLIPS)[:2]
+    make(hub, tmp_path, monkeypatch, clips)
+    there, whole = NvidiaAdapter(str(tmp_path / "slice")), files[0]
+    for clip in clips:
+        found = there.load(clip)
+        expect(len(found.cameras) == 7 and found.cameras == whole.load(clip).cameras, f"{list(found.cameras)}")
+        expect(found.ego == whole.load(clip).ego and found.agents.keys() == whole.load(clip).agents.keys(), "the rest is not the same")
+    videos = sorted(f.name for f in (tmp_path / "slice/camera").rglob("*.mp4"))
+    expect(len(videos) == 4 and {v.split(".")[0] for v in videos} == set(clips), f"{videos}")
+
+
+def test_an_older_slice_gets_only_what_it_lacks(files, hub, tmp_path, monkeypatch):
+    from adapters import NvidiaAdapter
+
+    clips = sorted(CLIPS)[:2]
+    _fetched_here(hub, tmp_path, monkeypatch, clips)
+    for what in ("camera_intrinsics", "sensor_extrinsics"):
+        shutil.rmtree(tmp_path / "slice/calibration" / what)
+    expect(not NvidiaAdapter(str(tmp_path / "slice")).load(clips[0]).cameras, "the slice is not an old one")
+    listed = tmp_path / ".av_slice_nurec_clips.txt"
+    listed.write_text("those of another slice")
+    hub.asked.clear()
+    _fetched_here(hub, tmp_path, monkeypatch, clips, "--calibration-only")
+    expect(len(NvidiaAdapter(str(tmp_path / "slice")).load(clips[0]).cameras) == 7, "it still has no calibration")
+    expect(hub.asked and all(path.startswith("calibration/") for path in hub.asked), f"it also fetched {hub.asked}")
+    expect(listed.read_text() == "those of another slice", "it has changed the list of clips")
 
 
 def test_where_there_are_images_every_case_has_some(files, monkeypatch):

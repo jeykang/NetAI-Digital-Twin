@@ -40,9 +40,10 @@ python cosmos_augmentation/cluster.py \
 python evaluation/cluster/stage_slice.py --limit 60 --cameras 4
 python evaluation/cluster/stage_slice.py --limit 60 --cameras 4 --upload
 
-# 4. ship the evaluator (pure python + pyarrow + cv2) and, next to it, the list of clips
-#    that were withdrawn from the dataset: without these two files the evaluation does not start
-#    scp evaluation/*.py -> $E/evaluation/
+# 4. ship the evaluator (pure python + pyarrow + pyyaml + cv2) with the sheets of policies, datasets
+#    and cameras and, next to it, the list of clips that were withdrawn from the dataset: without
+#    these the evaluation does not start
+#    scp -r evaluation/*.py evaluation/registry -> $E/evaluation/
 #    scp nvidia_ingestion/withdrawn.py nvidia_ingestion/withdrawn_clips.csv -> $E/nvidia_ingestion/
 
 # 5. run: the first LIMIT clips of the slice, or those a file names (one id per line)

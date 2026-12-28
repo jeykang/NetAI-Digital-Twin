@@ -273,9 +273,10 @@ function draw(view, scene) {
 }
 
 // ── where it comes from ──
+const commit = sha => sha.slice(0, 10) + (sha.endsWith("-dirty") ? ", with changes" : "");
 main.append(el("section", {}, el("h2", {}, "What it rests on"),
   el("div", {class: "scroll"}, el("table", {style: "min-width:900px"}, el("thead", {}, el("tr", {}, ["run", "policy", "commit", "machine", "finished"].map(name => el("th", {}, name)))),
-    el("tbody", {}, D.runs.map(run => el("tr", {}, el("td", {class: "nowrap"}, el("code", {}, run.run_id)), el("td", {}, run.policy_title || run.role), el("td", {}, (run.code_sha || "").slice(0, 10)), el("td", {}, run.machine || ""), el("td", {class: "nowrap"}, time(run.finished_at))))))),
+    el("tbody", {}, D.runs.map(run => el("tr", {}, el("td", {class: "nowrap"}, el("code", {}, run.run_id)), el("td", {}, run.policy_title || run.role), el("td", {}, commit(run.code_sha || "")), el("td", {}, run.machine || ""), el("td", {class: "nowrap"}, time(run.finished_at))))))),
   D.earlier.length ? el("p", {style: "margin-top:12px"}, `${T.earlier(D.earlier.length)}: ` +
     D.earlier.map(one => `${one.verdict} on ${time(one.finished_at)}${one.result && one.result[T.own] !== null ? ` (${one.result.measure === "failed" ? (100 * one.result[T.own]).toFixed(1) + "%" : one.result[T.own].toFixed(3)})` : ""}`).join(", ") + ".") : null,
   el("p", {class: "quiet small", style: "margin-top:12px"}, `Made from ${D.dataset_title}. Licence: ${D.licence.name}${D.licence.until ? `, until ${D.licence.until}` : ""}. It applies to the drawings and to this page as well.`)));

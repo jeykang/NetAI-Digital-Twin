@@ -592,6 +592,18 @@ def test_a_better_candidate_stands_on_the_other_side(decided, tmp_path):
 
 
 @needs_a_browser
+def test_a_page_tells_when_the_code_was_not_that_of_the_commit(decided, tmp_path):
+    import scorecard
+
+    folder = decided()
+    for record, sha in zip((tmp_path / "runs").glob("*/run.json"), ("0123456789abcdef", "0123456789abcdef-dirty", None)):
+        record.write_text(json.dumps({**json.loads(record.read_text()), "code_sha": sha}))
+    scorecard.write(str(folder), str(tmp_path / "runs"))
+    seen = _in_a_browser(folder / "scorecard.html", "return $('section:last-of-type tbody td:nth-child(3)').map(node => node.textContent)", tmp_path)
+    expect(sorted(seen) == ["", "0123456789", "0123456789, with changes"], f"{seen}")
+
+
+@needs_a_browser
 def test_a_page_shows_text_as_text_and_no_result_as_none(decided, tmp_path):
     """Remarks and reasons come from anywhere: from a policy, or from a file."""
     import registry

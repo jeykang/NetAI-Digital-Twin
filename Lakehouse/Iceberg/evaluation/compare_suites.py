@@ -53,6 +53,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 COMPARISONS = os.path.join(HERE, "comparisons")
 WHO = ("suite", "control")
 ALIKE = ("dataset", "level", "horizon_s", "takeover_s", "drive_s", "lead_s", "history_s")        # what the two suites must not differ in
+UNSEEN = {"not_covered", "no_actors", "too_short"}      # why a clip can have no case if there is somebody in only a part of it, or nobody
 FEWEST_IN_CLASS = 12        # set against a whole suite, a class with fewer drives looks harder or easier by chance too often
 EXIT = {"harder": 0, "not harder": 10, "inconclusive": 11, "stopped": 12}       # 1 and 2 are what Python ends with on an error
 
@@ -148,6 +149,12 @@ def _about(both: Dict[str, dict]) -> List[str]:
         out.append("the policy takes over before the heaviest traffic in " + " and in ".join(
             f"{sum(moments):,} of {len(moments):,} cases of {name}" for name, moments in known.items()) +
             f". For the others no such moment is known, and it takes over {both['suite']['takeover_s']:g} s into the clip")
+    why = {clip["reason"] for suite in both.values() for clip in suite["left_out"]}
+    if why:
+        out.append("clips without a case: " + " and ".join(
+            f"{len(suite['left_out']):,} of {len(suite['left_out']) + len(suite['clips']):,} for {suite['name']}" +
+            (f" ({suites.left_out(suite)})" if suite["left_out"] else "") for suite in both.values()) + (
+            ". Quiet clips can drop out in this way, and a suite that has lost them tends to be harder than the clips it stands for" if why & UNSEEN else ""))
     return out
 
 

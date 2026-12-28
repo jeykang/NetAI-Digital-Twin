@@ -713,12 +713,16 @@ all tries, and one that is harder by the margin gets `not harder` in at most 2.5
   ([Suites of Gold](#suites-of-gold)). Suites that do not match are refused.
 - **A verdict applies to one policy.** Another policy may find the two suites equally hard, and needs its own comparison. Each
   comparison is a separate try: with two of them, luck alone produces a `harder` verdict in up to 5% of the cases.
+- **Quiet clips can be missing.** A drive has to lie between the first and the last label of its clip. Outside them, nobody can tell
+  whether the road was empty or was just not labelled. So a clip is in no suite if its first road user appears after the start of the
+  drive, or its last one is gone before the end. If the control has lost more such clips than Gold, it tends to be harder than random
+  clips are, and the difference tends to come out too small. The verdict says how many clips each suite has lost, and why.
 - **What makes a suite harder?** Each class of clips in the suite is compared with the whole control. This breakdown does not affect
   the verdict ([Scorecard](#scorecard)).
 - **Existing runs are reused.** If the policy drove either suite before the terms were registered, the verdict says so, because the
   terms could have been chosen with those results in view.
-- **Terms for NVIDIA's dataset are ready** in `nvidia-constant-velocity.yaml` and `nvidia-reactive-idm.yaml`. The first file also
-  has the commands that build both suites.
+- **Terms for NVIDIA's dataset are ready** in `nvidia-constant-velocity.yaml`, which also has the commands that build both suites.
+  `nvidia-reactive-idm.yaml` is optional: that policy hardly brakes in closed loop, so its verdict is likely to be the same.
 
 ## Scorecard
 

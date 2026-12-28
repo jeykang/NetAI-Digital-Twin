@@ -1,7 +1,8 @@
-# The same two suites as in nvidia-constant-velocity.yaml, which says how they are built, for a policy that brakes for whoever is
-# ahead. Its verdict may differ.
+# Optional. The same two suites as in nvidia-constant-velocity.yaml, which says how they are built, for a policy that brakes for
+# whoever is ahead, but so gently that on the 60 synthetic clips it fails as often as constant_velocity (README.md, "Closed loop").
+# So the verdict is likely to be the same. route_idm yields properly, but it needs a route, and the dataset has none.
 name: nvidia-reactive-idm
-question: Does a policy that keeps its distance to whoever is ahead fail more often on Gold than on random clips from outside Gold?
+question: Does a policy that brakes gently for whoever is ahead fail more often on Gold than on random clips from outside Gold?
 suite: gold-tracks
 control: control-tracks
 policy: reactive_idm

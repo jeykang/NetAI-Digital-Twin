@@ -295,14 +295,19 @@ def cases_of(suite: dict) -> List[dict]:
              **{k: suite["clips"][case["clip_id"]].get(k) for k in classes.ASPECTS}, **length} for case in suite["cases"]]
 
 
+def left_out(suite: dict) -> str:
+    """Why clips have no case in a suite, with their number for each reason, or an empty text."""
+    found = collections.Counter(x["reason"] for x in suite["left_out"])
+    return ", ".join(f"{n} x {REASONS[reason]}" for reason, n in found.most_common())
+
+
 def _count(suite: dict) -> str:
-    left = collections.Counter(x["reason"] for x in suite["left_out"])
     drives = {c["drive"] for c in suite["clips"].values()}
     blind = sum(suite["level"] == "open_loop" and case["episode_id"].endswith(":a") for case in suite["cases"])
     return "\n  ".join(filter(None, [
         f"{suite['name']}: {len(suite['cases'])} cases of {len(suite['clips'])} clips from {len(drives)} drives, "
         f"{LEVELS[suite['level']]}, {suite['dataset']}, sha256 {suite['sha256'][:12]}" + (
-            "; left out: " + ", ".join(f"{n} x {REASONS[reason]}" for reason, n in left.most_common()) if left else ""),
+            f"; left out: {left_out(suite)}" if suite["left_out"] else ""),
         suite.get("release") and f"from the Gold release {suite['release']} (sha256 {suite['release_sha256'][:12]})",
         suite.get("chosen"),
         suite.get("note"),

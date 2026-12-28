@@ -169,6 +169,9 @@ def test_clips_that_no_policy_can_be_judged_on_are_left_out(adapter):
     expect(why["lead-01"] == ("recorded_failure", "collision wall") and why["lead-03"] == ("recorded_failure", "off-road"), f"{why}")
     expect(why["lead-02"][0] == "not_covered" and why["lead-04"] == ("no_data", None), f"{why}")
     expect(list(closed["clips"]) == ["lead-05"] == [c["clip_id"] for c in closed["cases"]], f"{closed['cases']}")
+    # whoever builds it is told
+    expect("; left out: 2 x the recorded drive itself fails here, 1 x ego motion or labels do not reach from the decision to the horizon, "
+           "1 x the clip has no ego motion" in suites._count(closed), suites._count(closed))
     opened = suites.build(changed, "mine", "open_loop", clips)
     expect({x["clip_id"]: x["reason"] for x in opened["left_out"]} == {"lead-02": "too_short", "lead-04": "no_data"}, f"{opened['left_out']}")
     for clips, why in ((["lead-04"], "none of 1 clips"), (["lead-05", "lead-05"], "twice")):

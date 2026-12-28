@@ -111,7 +111,7 @@ section 8). Whether that covers what was derived from it is for NVIDIA to say.
 | 0.1 | Ask NVIDIA: do scores, labels, twins, Cosmos variants and lists of clip identifiers count as the dataset? Do the NuRec scenes (NVIDIA's neural reconstructions), which have an agreement of their own ([card][nurec-data]), end on their own date? | the answers decide how much has to go |
 | 0.2 | List every copy: file share, MinIO with old snapshots and tags, Gold releases, slices, converted clips, twins and scenes, variants, runs and scorecards (`user_data/runs/`: the pages have drawings of its scenes), download and container caches on every machine, sample frames in this repository | the licence asks for such a list anyway (section 4.8) |
 | 0.3 | If the data can still be reached: score the five reference policies that run on it with version 2 of the evaluator on the published slices. CPU only, ≈0.5 s per clip. All it needs is there | otherwise the version 1 tables have to be marked as final for this dataset |
-| 0.4 | If time allows: test whether Gold is harder than random clips (E2). Constant velocity and `reactive_idm` drive the 3,174 Gold clips and as many random ones in closed loop on tracks. CPU only. All it needs is there | shows on thousands of clips whether the traffic-conflict axis finds harder situations. The axis carries over to the next dataset |
+| 0.4 | If time allows: test whether Gold is harder than random clips (E2). Constant velocity drives the 3,174 Gold clips and as many random ones in closed loop on tracks. CPU only. All it needs is there | shows on thousands of clips whether the traffic-conflict axis finds harder situations. The axis carries over to the next dataset |
 | 0.5 | Say in the documents what will not run any more: `rerun_after_fixes.sh`, the registered triage test (`SKIP.md:155`), the nine-clip HUGSIM comparison (`HUGSIM.md:410`) | nobody should wait for them |
 | 0.6 | Delete, and keep a log. Replace the sample frames | `DROP TABLE` alone leaves the files in place ([Iceberg][iceberg-ddl]), so check that the storage is empty |
 
@@ -128,7 +128,7 @@ R=../user_data/releases/nvidia/2027-01.json
 python suites.py build gold-tracks --release $R --level closed_loop_tracks --clips gold
 python suites.py build control-tracks --release $R --level closed_loop_tracks --clips control --draw 3174
 python compare_suites.py nvidia-constant-velocity
-python compare_suites.py nvidia-reactive-idm
+python compare_suites.py nvidia-reactive-idm        # optional
 ```
 
 Each run begins with the [input check](README.md#input-check) of NVIDIA's adapter, which looks at 12 clips. So far the
@@ -136,14 +136,18 @@ adapter has passed it on computed files in NVIDIA's layout, not on the dataset i
 `python check_inputs.py --dataset nvidia`. If something fails, nothing is scored until the adapter is repaired or the
 sheet says why it may fail.
 
-The two tests in 0.4 count failed cases, and a suite with at most 5 points more of them counts as equally hard
-([how they decide](README.md#comparing-two-suites)). These terms are in `comparisons/` and can be edited until the first
-start registers them. Including the recorded driver, there are at most 19,044 drives. On four x86 cores they take
-≈6 hours in light traffic and ≈12 hours with 80 road users per clip, plus the time to load the clips, and leave up to
-135 GB of logs, which may be deleted. With `--draw 1000` for both suites it is a third of that. In 4 of 5 tries this
+The test in 0.4 counts failed cases, and a suite with at most 5 points more of them counts as equally hard
+([how it decides](README.md#comparing-two-suites)). These terms are in `comparisons/` and can be edited until the first
+start registers them. Including the recorded driver, there are at most 12,696 drives. On four x86 cores they take
+≈4 hours in light traffic and ≈8 hours with 80 road users per clip, plus the time to load the clips, and leave up to
+90 GB of logs, which may be deleted. With `--draw 1000` for both suites it is a third of that. In 4 of 5 tries this
 still finds a difference of 7 points, and with all clips one of 4 points. Times and sizes were measured on synthetic
 clips in NVIDIA's file layout, on up to 240 scenes; nobody has tried it on the dataset, on a file share, or on
 thousands of clips.
+
+The second comparison, for `reactive_idm`, takes half as long again and may tell little. This policy brakes for whoever
+is ahead, but so gently that on the 60 synthetic clips it fails as often as constant velocity
+([table](README.md#closed-loop)). `route_idm` yields properly, but it needs a route, and the dataset has none.
 
 ## What exists, and what carries over
 
@@ -359,7 +363,7 @@ served from an x86 machine (`run_suite.py --policy-at host:port`), which AlpaSim
 ### Records ✓
 
 `run_suite.py`, `gate.py` and `compare_suites.py` write files only, because the evaluation deliberately does not depend on
-Spark (`README.md:842`). `nvidia_ingestion/land_runs.py` lands them, and landing a run again replaces its
+Spark (`README.md:846`). `nvidia_ingestion/land_runs.py` lands them, and landing a run again replaces its
 own rows and no others.
 
 | table | a row per | holds |

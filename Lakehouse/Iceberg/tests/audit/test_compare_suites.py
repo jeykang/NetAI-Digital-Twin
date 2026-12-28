@@ -433,6 +433,15 @@ def test_a_comparison_says_what_makes_it_uncertain(written, decide, monkeypatch)
     expect(remark == "the policy takes over before the heaviest traffic in 30 of 30 cases of synthetic-busy and in 27 of 30 cases of synthetic-quiet. For the others "
            "no such moment is known, and it takes over 4 s into the clip", remark)
     expect(told({name: {"cases": [{**case, "peak_us": 9_000_000} for case in there]} for name, there in cases.items()})[0] == [], "it is known for all of them")
+    # clips in which nobody has been seen by the start of the drive, or after its end, are in no suite. There may be more of them outside Gold
+    lost = [{"clip_id": f"lost-{k}", "reason": "early_peak" if k == 0 else "not_covered", "detail": ""} for k in range(3)]
+    remark, = told({"synthetic-quiet": {"left_out": lost}})[0]
+    expect(remark == "clips without a case: 0 of 30 for synthetic-busy and 3 of 33 for synthetic-quiet (2 x ego motion or labels do not reach from the decision "
+           "to the horizon, 1 x the heaviest traffic comes too early in the clip). Quiet clips can drop out in this way, and a suite that has lost them tends to be "
+           "harder than the clips it stands for", remark)
+    remark, = told({name: {"left_out": lost[:1]} for name in ("synthetic-busy", "synthetic-quiet")})[0]
+    expect(remark == "clips without a case: 1 of 31 for synthetic-busy (1 x the heaviest traffic comes too early in the clip) and 1 of 31 for "
+           "synthetic-quiet (1 x the heaviest traffic comes too early in the clip)", remark)
     # somebody has looked before the terms were written down
     remark, = told(started="2020-01-01T00:00:00Z")[0]
     expect(remark == "constant_velocity had already run on synthetic-busy and synthetic-quiet when these terms were registered, so they may have been chosen "

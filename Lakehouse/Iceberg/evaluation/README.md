@@ -10,6 +10,7 @@ Terms follow [TERMINOLOGY.md](../TERMINOLOGY.md) (evaluator, driving policy, act
 | run a policy on a dataset with other cameras than it was trained with | the same programs: [Converted images](#converted-images) |
 | compare policies on the same cases, for example on Gold | `run_suite.py`: [Suites](#suites), [Runs and verdicts](#runs-and-verdicts) |
 | decide whether a new version may replace the old one | `gate.py`: [Runs and verdicts](#runs-and-verdicts) |
+| see in which kinds of clips it is better or worse, and watch the scenes | the page that `gate.py` writes: [Scorecard](#scorecard) |
 
 A clip needs ego poses and actor tracks for all of this, but no map, no images and no GPU. A policy may need more.
 Closed loop runs in NVIDIA's simulator AlpaSim; open loop needs no NVIDIA component. [FEASIBILITY.md](FEASIBILITY.md) says
@@ -540,8 +541,9 @@ print(*(c['clip_id'] for c in clips if c['split'] == 'train'), sep='\n')" > trai
 - **`--without` leaves out whole drives**: those in other suites, or those of the clips in a file. A policy must not be judged
   on what it was trained on. NVIDIA's dataset does not say which clips are from one drive. There only the listed clips
   themselves are left out, and the suite says so.
-- **Results are broken down by what brought a clip into Gold**, unless the dataset itself says what kind of situation it
-  shows: `traffic`, `perception`, `either` (each would have been enough) or `both` (it took the two together).
+- **A suite keeps what is known about its clips**: the kind of situation, the light, how much traffic there is and how hard it
+  is to see. Results are broken down by these ([Scorecard](#scorecard)). If the dataset names no situation, it is what brought
+  the clip into Gold: `traffic`, `perception`, `either` (each would have been enough) or `both` (it took the two together).
 - **A release is never changed, and its name is not used again.** It is stored in `<dataset>_gold.release` and
   `<dataset>_gold.release_clip`. The scores it was made from can still be read in Spark, however often Gold is scored again:
   `SELECT * FROM iceberg.nvidia_gold.clip_scores VERSION AS OF '2027-01'`. A suite holds the name and the hash of its release,
@@ -563,6 +565,14 @@ synthetic: is route_idm at least as good as constant_velocity?
   open loop         route_idm 0.913, constant_velocity 0.768: no reason to stop
   closed loop       60 drives, 60 cases: route_idm 0.0%, constant_velocity 80.0%
   difference        -80.0 points (above zero is worse), 95% interval -91.1 to -66.9, margin +10.0
+                  drives  route_idm  constant_velocity  difference (interval)
+  by situation
+    bend              12       0.0%             100.0%  -100.0 (-100.0 to -20.1)   better
+    braking           12       0.0%             100.0%  -100.0 (-100.0 to -20.1)   better
+    crossing          12       0.0%             100.0%  -100.0 (-100.0 to -20.1)   better
+    lead              12       0.0%               0.0%    +0.0 (-40.0 to +40.0)    too few drives
+    standing          12       0.0%             100.0%  -100.0 (-100.0 to -20.1)   better
+  note              input check of the dataset: could not tell: slope, standing, classes
 
 PASS: route_idm against constant_velocity: it is better, by at least 66.9 points
 ```
@@ -601,7 +611,7 @@ The verdict is `pass`, `fail` or `inconclusive`. The last is the usual one with 
 
 These are exact values for two policies that differ on 30% of the drives. The less they differ, the fewer drives it takes: at
 10%, an equally good policy passes in 72% of tries with 100 drives, and in 92% with 150. A policy that is worse by the margin
-passes in at most 2.5% of all tries. `gate.interval` says how that is achieved, and `tests/audit/test_gate.py` computes it.
+passes in at most 2.5% of all tries. `intervals.py` says how that is achieved, and `tests/audit/test_gate.py` computes it.
 Clips from one drive count as one, however many there are.
 
 **In Iceberg.** `run_suite.py` and `gate.py` only write files. One job lands whatever is new in their folder:
@@ -615,26 +625,69 @@ docker exec -w /opt/spark spark-iceberg /opt/spark/bin/spark-submit nvidia_inges
 | `eval.run` | complete run: suite, policy, versions, machine, result, and `run.json` in full (`record`) |
 | `eval.decision` | open-loop case and seed, with the plan, and the share of the view that converted images cover |
 | `eval.rollout` | closed-loop case and seed, with the path, beside the rollouts of `rollouts.py` ([EPISODES.md](EPISODES.md)) |
-| `eval.suite`, `eval.suite_case`, `eval.policy` | suite with its Gold release, case in it, policy sheet |
+| `eval.suite`, `eval.suite_case`, `eval.policy` | suite with its Gold release, case in it with what is known about the clip, policy sheet |
+| `eval.run_class` | run and class of clips: share of failed cases and score, with their intervals |
 | `eval.gate` | version of a candidate that a gate has judged, with the terms and the verdict |
+| `eval.gate_class`, `eval.gate_scene` | verdict and class of clips, verdict and case that was compared: what the scorecard shows |
 
-A run that is landed again replaces its own rows and no others. Incomplete runs are not landed. This finds the clips that a
-candidate fails and the baseline does not, to look at them and to curate more of their kind. If the suite is one of a Gold
-release, it also says how much traffic each of them had in that release and how hard it was to see, as ranks from 0 to 1:
+A run that is landed again replaces its own rows and no others. Incomplete runs are not landed. A gate can have judged several
+versions of its candidate, and `latest` marks the last one.
+
+This finds the clips that a candidate fails and the baseline does not, to look at them and to curate more of their kind. If the
+suite is one of a Gold release, it also says how much traffic each of them had in that release and how hard it was to see, as
+ranks from 0 to 1:
 
 ```sql
-SELECT c.clip_id, c.situation, c.outcome, r.traffic, r.perception
-FROM iceberg.eval.gate g
-JOIN iceberg.eval.suite s ON s.suite_sha256 = g.suite_sha256
-JOIN iceberg.eval.rollout c ON c.run = g.candidate_run
-JOIN iceberg.eval.rollout b ON b.run = g.baseline_run AND b.episode_id = c.episode_id AND b.rollout = c.rollout
-LEFT JOIN iceberg.nvidia_gold.release_clip r ON r.release = s.release AND r.clip_id = c.clip_id
-WHERE g.gate = 'my-gate' AND c.failed AND NOT b.failed
-ORDER BY c.clip_id
+SELECT clip_id, situation, condition, traffic, perception, candidate_outcome, candidate_after_s
+FROM iceberg.eval.gate_scene
+WHERE gate = 'my-gate' AND latest AND fails = 'candidate'
+ORDER BY traffic DESC, clip_id
 ```
 
 Not there yet: a lock on the GPU, and fetching scenes in batches that fit the disk. Both come with the renderer
 ([PROVING_GROUND.md](PROVING_GROUND.md)).
+
+## Scorecard
+
+A verdict says whether a policy is good enough. The scorecard says where it is not. `gate.py` writes it beside the verdict, as a
+page that needs no network: `../user_data/runs/gates/<gate>/scorecard.html`. `python scorecard.py <gate>` writes it once more. It
+has the comparison of the verdict for each class of clips, and every case behind it, those first in which only the candidate
+fails. A click on a class leaves only its scenes. A click on a scene shows it from above: both drives, the recorded driver, everybody
+near them and whom they hit.
+
+| clips are looked at by | classes | where that is known from |
+|---|---|---|
+| situation | as the dataset calls them, or what brought the clip into Gold | the adapter, else the release |
+| light | day, dawn or dusk, night | the sky in the images if it has been measured (`nvidia_ingestion/sky_brightness_runner.py`), else the height of the sun at the time and place of the recording |
+| traffic, and how hard it is to see | the lower half of the dataset, up to 90%, up to 98%, and the rest | the two axes of the release, as ranks among all clips of the dataset |
+
+- **Classes decide nothing.** The rule of the verdict was fixed beforehand, and it is about all clips. A class shows where to
+  look, and can be a reason to register a gate on more clips of its kind.
+- **Most classes hold too few drives, and the scorecard says so.** Since many are looked at together, their intervals are wider
+  than the one of the verdict. Only then are all of them right in 95% of such tables: with intervals of the usual width, one class
+  of twenty would look better or worse by chance alone. With ten classes, it takes 86 drives in one before a policy that is just as
+  good can be called so (within 10 points).
+- **Each kind of class is looked at alone.** Hardly a drive would be left where night meets heavy traffic.
+- **A suite only knows what was known when it was built.** What it says nothing about is named below the table. Suites from before
+  2026-12-28 know the situation only. To have the rest, build them again under another name.
+- **A verdict from before 2026-12-28 has no classes yet.** Start its gate again: it keeps all complete runs, and does not count as
+  another try.
+- **The page is made from the dataset**, so the dataset's licence applies to it, and it has to be deleted together with the
+  dataset. Without the dataset, the page is still written, but without the drawings.
+
+`run_suite.py` prints the same classes for each policy alone: share of failed cases, score, and a mark where the drives are too few.
+
+**Dashboard.** Superset shows the same for all runs and verdicts that have been landed. While the stack is running (`./start.sh`), this puts
+the dashboard there, or brings it up to date after a change in this repository. In `Lakehouse/Iceberg`:
+
+```bash
+python superset/build_eval_import.py
+```
+
+It needs `requests` and `pyyaml`, and the environment variable `SUPERSET_ADMIN_PASSWORD` if the password is not `admin`. The dashboard is at
+`http://localhost:8088/superset/dashboard/proving-ground/`. Under *Verdicts* one chooses a verdict and sees its classes and scenes, and a click on
+a class leaves only its scenes. *Policies* compares the newest run of every policy on a suite. What somebody has changed in these charts is
+replaced, so save your own ones under another name. The Helm chart has no Superset.
 
 ## Serving, budgeting and the episode space (added 2026-09-21)
 
@@ -684,6 +737,9 @@ because its clips are not in the on-disk subset.
 | `findings.py`, `drive.py` | how an answer is found, and a clip as arrays for it |
 | `run_suite.py` | runs policies on a suite, continues what was stopped, keeps the full record |
 | `gate.py`, `gates/` | compares a candidate with a baseline on terms that were registered before, and gives the verdict |
+| `intervals.py` | what the drives that were seen say about all others, for one interval and for many at once |
+| `classes.py` | the classes of clips that results are broken down by |
+| `scorecard.py`, `scorecard.html` | the page of a verdict: classes, scenes, drawings |
 | `policy_server.py`, `policy_client.py` | a policy in a process and Python of its own, behind AlpaSim's driver protocol |
 | `protocol.py`, `proto/`, `frames.py` | that protocol: AlpaSim's message files, and vehicle frames in both conventions |
 | `closed_loop.py` | the closed-loop evaluator: outcome and score of every drive |

@@ -198,3 +198,14 @@ You can verify the installed software versions using the following commands:
       the statements. Do not add `PURGE` and do not drop them from Trino, for the tables
       refer to the dataset's own files. While `nvidia_runner` is in use, keep them: its
       Gold tables are built from these Silver views.
+
+6. **Look at the results of driving policies in Superset (optional)**
+
+    ```bash
+    python superset/build_eval_import.py
+    ```
+
+    puts a dashboard over the `eval` tables there ([Scorecard](evaluation/README.md#scorecard)). It
+    needs `requests` and `pyyaml`. `superset/build_nvidia_import.py` and
+    `superset/setup_nvidia_dashboard.py` belong to an earlier layout of the tables, and their charts
+    find nothing in a lakehouse that `nvidia_ingestion/pipeline.py` has built.

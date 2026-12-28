@@ -38,10 +38,10 @@ def _rate(happens, n, values, p, q):
 @pytest.mark.parametrize("margin,n", [(0.10, 42), (0.10, 60), (0.10, 150), (0.05, 88), (0.05, 150), (0.20, 40)])
 def test_a_policy_that_is_worse_by_the_margin_hardly_ever_passes(evaluation, margin, n):
     """Exactly, not by drawing numbers: failing more often in `margin` of the drives, whatever share it wins back."""
-    import gate
+    import intervals
 
-    expect(n >= gate.fewest_drives(margin), "no pass is given for so few drives")
-    passes = {c: _rate(lambda d: gate.distance(d, margin) <= -gate.CRITICAL, n, (1.0, 0.0, -1.0), margin + c, c)
+    expect(n >= intervals.fewest_drives(margin), "no pass is given for so few drives")
+    passes = {c: _rate(lambda d: intervals.distance(d, margin) <= -intervals.CRITICAL, n, (1.0, 0.0, -1.0), margin + c, c)
               for c in (0.0, 0.01, 0.03, 0.10, 0.25)}
     expect(max(passes.values()) <= 0.025, f"passes: {passes}")
     expect(max(passes.values()) >= 0.010, f"far stricter than it says: {passes}")
@@ -53,7 +53,7 @@ def test_a_policy_that_is_worse_by_the_margin_hardly_ever_passes(evaluation, mar
     ((0.5, 0.0, -1.0), 0.10, 56), ((1.0, 0.76, -1.0), 0.10, 46)])                                       # the worst that a search found
 def test_nor_does_it_with_scores_of_any_shape(evaluation, values, margin, n):
     """The usual interval lets the first three pass in up to 5% of the cases."""
-    import gate
+    import intervals
 
     first, middle, last = values
     if middle in (first, last):
@@ -61,23 +61,23 @@ def test_nor_does_it_with_scores_of_any_shape(evaluation, values, margin, n):
         shares = [(p, 1 - p) for p, _ in shares]
     else:
         shares = [((margin - middle - q * (last - middle)) / (first - middle), q) for q in (0.0, 0.02, 0.1, 0.2, 0.3, 0.38)]
-    rates = {q: _rate(lambda d: gate.distance(d, margin) <= -gate.CRITICAL, n, values, p, q)
+    rates = {q: _rate(lambda d: intervals.distance(d, margin) <= -intervals.CRITICAL, n, values, p, q)
              for p, q in shares if p >= 0 and p + q <= 1 + 1e-12}
     expect(rates and max(rates.values()) <= 0.025, f"{rates}")
 
 
 def test_an_equal_policy_is_hardly_ever_called_worse(evaluation):
-    import gate
+    import intervals
 
     for n in (21, 60, 150):
         for share in (0.05, 0.15, 0.5):
-            rate = _rate(lambda d: gate.distance(d, 0.0) >= gate.CRITICAL, n, (1.0, 0.0, -1.0), share, share)
+            rate = _rate(lambda d: intervals.distance(d, 0.0) >= intervals.CRITICAL, n, (1.0, 0.0, -1.0), share, share)
             expect(rate <= 0.03, f"{n} drives, differing in {2 * share:.0%}: {rate}")
 
 
 def test_drives_with_many_scenes_and_seeds(evaluation):
     """Scenes of one drive resemble each other. 2,000 made-up comparisons of a policy that fails 10 points more often."""
-    import gate
+    import intervals
 
     rng, passed = np.random.default_rng(3), 0
     for _ in range(2000):
@@ -85,7 +85,7 @@ def test_drives_with_many_scenes_and_seeds(evaluation):
         scenes = rng.integers(1, 6, 60)
         base = np.array([rng.binomial(3, 0.8 * h, k).mean() / 3 for h, k in zip(hard, scenes)])
         new = np.array([rng.binomial(3, 0.8 * h + 0.10, k).mean() / 3 for h, k in zip(hard, scenes)])
-        passed += gate.distance(new - base, 0.10) <= -gate.CRITICAL
+        passed += intervals.distance(new - base, 0.10) <= -intervals.CRITICAL
     expect(passed / 2000 <= 0.025, f"{passed / 2000}")
 
 
@@ -97,7 +97,7 @@ def _tango(b, c, n, margin):
 
 
 def test_the_distance_is_tangos(evaluation):
-    import gate
+    import intervals
 
     rng, compared = np.random.default_rng(5), 0
     for _ in range(300):
@@ -110,30 +110,30 @@ def test_the_distance_is_tangos(evaluation):
         theirs, plain = _tango(b, c, n, margin), (d.mean() - margin) / math.sqrt(max(d.var(), 1e-12) / n)
         compared += 1
         # Ours takes the larger of two standard errors, so it lies nearer to zero than either.
-        expect(abs(gate.distance(d, margin) - max(theirs, plain)) < 1e-9, f"{b} {c} {n} {margin}: {gate.distance(d, margin)} {theirs} {plain}")
+        expect(abs(intervals.distance(d, margin) - max(theirs, plain)) < 1e-9, f"{b} {c} {n} {margin}: {intervals.distance(d, margin)} {theirs} {plain}")
     expect(compared > 100, f"{compared}")
 
 
 def test_the_interval_is_what_the_distance_says(evaluation):
-    import gate
+    import intervals
 
     rng = np.random.default_rng(7)
     for _ in range(60):
         n = int(rng.integers(5, 200))
         d = np.clip(rng.normal(rng.uniform(-0.3, 0.3), 0.3, n), -1, 1) * (rng.random(n) < rng.uniform(0.1, 1))
-        low, high = gate.interval(d)
+        low, high = intervals.interval(d)
         expect(-1 <= low <= d.mean() <= high <= 1, f"{low} {d.mean()} {high}")
         for end, sign in ((low, 1), (high, -1)):
             if abs(end) < 1:
-                expect(abs(gate.distance(d, end) - sign * gate.CRITICAL) < 1e-6, f"{gate.distance(d, end)}")
-        out = [gate.distance(d, m) for m in np.linspace(high, 1, 20)[1:-1]]
-        expect(all(x <= -gate.CRITICAL + 1e-9 for x in out) and out == sorted(out, reverse=True), "beyond its end the interval goes on")
-        mirrored = gate.interval(-d)
+                expect(abs(intervals.distance(d, end) - sign * intervals.CRITICAL) < 1e-6, f"{intervals.distance(d, end)}")
+        out = [intervals.distance(d, m) for m in np.linspace(high, 1, 20)[1:-1]]
+        expect(all(x <= -intervals.CRITICAL + 1e-9 for x in out) and out == sorted(out, reverse=True), "beyond its end the interval goes on")
+        mirrored = intervals.interval(-d)
         expect(abs(mirrored[0] + high) < 1e-9 and abs(mirrored[1] + low) < 1e-9, "better and worse are not treated alike")
     # Where all drives end alike, it is Wilson's interval for something that has not been seen.
-    unseen = gate.CRITICAL ** 2 / (60 + gate.CRITICAL ** 2)
+    unseen = intervals.CRITICAL ** 2 / (60 + intervals.CRITICAL ** 2)
     for d, ends in ((np.zeros(60), (-unseen, unseen)), (np.ones(60), (1 - 2 * unseen, 1)), (-np.ones(60), (-1, 2 * unseen - 1))):
-        expect(np.allclose(gate.interval(d), ends, atol=1e-9), f"{gate.interval(d)} {ends}")
+        expect(np.allclose(intervals.interval(d), ends, atol=1e-9), f"{intervals.interval(d)} {ends}")
 
 
 # ── from rows to a verdict ───────────────────────────────────────────────────────────────
@@ -238,9 +238,9 @@ def written(evaluation, tmp_path):
 class Runs:
     """In the place of run_suite.run. `fails` says in which part of the cases a policy fails, `scores` what it scores else."""
 
-    def __init__(self, folder, fails, scores=(), incomplete=()):
+    def __init__(self, folder, fails, scores=(), incomplete=(), converted=(), withdrawn=()):
         self.folder, self.fails, self.scores, self.incomplete, self.asked = folder, dict(fails), dict(scores), incomplete, []
-        self.version = 1
+        self.version, self.converted, self.withdrawn = 1, dict(converted), withdrawn
 
     def __call__(self, suite, policy, *, seeds=1, runs=None, registration=None, **how):
         import registry
@@ -249,13 +249,16 @@ class Runs:
         self.asked.append((policy, suite["name"], registration, how))
         expect(registered.exists(), f"{policy} runs before the gate has been registered")
         share = self.fails.get((policy, suite["name"]), self.fails.get(policy, 0.0))
-        rows = [{"episode_id": c["episode_id"], "drive_id": suite["clips"][c["clip_id"]]["drive"], "seed": 1, "reason": None,
-                 "situation": suite["clips"][c["clip_id"]]["situation"], "failed": k < share * len(suite["cases"]),
-                 "score": 0.0 if k < share * len(suite["cases"]) else self.scores.get(
-                     (policy, suite["name"]), self.scores.get(policy, 0.9))}
-                for k, c in enumerate(suite["cases"])]
+        rows = [{"episode_id": c["episode_id"], "clip_id": c["clip_id"], "drive_id": suite["clips"][c["clip_id"]]["drive"], "seed": 1,
+                 "reason": None, "failed": failed, "takeover_us": c.get("takeover_us"), "outcome": "collision" if failed else "clean",
+                 "end_us": c.get("takeover_us", 0) + (3_500_000 if failed else 12_000_000), "collision_track": "lead" if failed else None,
+                 "score": 0.0 if failed else self.scores.get((policy, suite["name"]), self.scores.get(policy, 0.9))}
+                for k, c in enumerate(suite["cases"]) for failed in [k < share * len(suite["cases"])]]
+        if policy in self.withdrawn:                            # all clips of the suite, before this policy ran
+            rows = [{**row, **dict.fromkeys(("failed", "score", "outcome", "end_us", "collision_track")), "reason": "withdrawn"} for row in rows]
         return {"run_id": f"{suite['name']}--{policy}--{self.version if registration else 0}", "complete": policy not in self.incomplete,
                 "missing": {"simulation_failed": 2}, "rows": rows, "policy": policy, "adapted": registry.policy(policy)["adapted"],
+                "converted": self.converted.get(policy, {}),
                 "remarks": ["it may know the clips"] if policy == "route_idm" else [], "checks": {"dataset": {"remarks": []}}}
 
 
@@ -288,7 +291,9 @@ def test_a_gate_goes_from_its_terms_to_a_verdict(written, decide):
     expect({a[0]: a[2] is not None for a in asked} == {"replay_human": False, "constant_velocity": False, "route_idm": True}, f"{asked}")
     expect(asked[4][2] == done["sha256"] and asked[2][3] == asked[3][3] == {"horizon_s": 4.0, "step_s": 0.5}, f"{asked}")
     expect(done["suite_sha256"] == suites.load("synthetic-closed")["sha256"] and done["runs"]["candidate"].endswith("--1"), f"{done['runs']}")
-    expect(set(done["situations"]) == {"lead", "braking", "standing", "crossing", "bend"} and done["situations"]["lead"]["drives"] == 12, "situations")
+    expect([(x["aspect"], x["class"], x["drives"]) for x in done["classes"]] == [("all", "all", 60), *(
+        ("situation", name, 12) for name in ("bend", "braking", "crossing", "lead", "standing"))], f"{done['classes']}")
+    expect(len(done["scenes"]) == 60 and {x["fails"] for x in done["scenes"]} == {"baseline", "neither"}, f"{done['scenes'][0]}")
     expect(done["remarks"] == ["route_idm: it may know the clips"] and not done["earlier"], f"{done['remarks']}")
     expect(done["release"] is None and not any("release" in line for line in decide.said), f"{decide.said}")
 
@@ -302,6 +307,18 @@ def test_a_verdict_repeats_where_its_suite_comes_from_and_what_makes_it_uncertai
     expect(done["verdict"] == "pass" and done["remarks"] == [suites.NO_DRIVES, "route_idm: it may know the clips"], f"{done['remarks']}")
     expect(done["release"] == "2027-01" and "constant_velocity on synthetic-closed of the Gold release 2027-01; measured" in
            "\n".join(decide.said), f"{decide.said}")
+
+
+def test_policies_that_see_through_different_cameras_are_not_compared_as_policies(written, decide):
+    """Images that are converted are worse than those a policy was trained on. Two versions of one policy get the same ones."""
+    wide, narrow = ({"front": {"covered": share, "from": [{"camera": "front_wide"}]}} for share in (0.8, 1.0))
+    says = "says which one drives better with the cameras of synthetic, not which one is the better policy"
+    for converted, who in (({}, None), ({"route_idm": wide, "constant_velocity": wide}, None), ({"route_idm": wide}, "for route_idm. So"),
+                           ({"constant_velocity": wide}, "for constant_velocity. So"),
+                           ({"route_idm": wide, "constant_velocity": narrow}, "for route_idm and constant_velocity. So")):
+        done, _ = decide(written(), {"constant_velocity": 0.8}, converted=converted)
+        told = [remark for remark in done["remarks"] if "converted" in remark]
+        expect(len(told) == (who is not None) and all(who in remark and says in remark for remark in told), f"{converted}: {told}")
 
 
 def test_what_is_measured_depends_on_how_often_the_baseline_fails(written, decide):
@@ -323,6 +340,20 @@ def test_a_gate_stops_when_it_cannot_judge(written, decide):
     expect(behind["verdict"] == "stopped" and behind["screen"]["stops"] and len(asked) == 4 and "constant_velocity" in behind["why"], f"{behind['why']}")
     unfinished, _ = decide(terms, {}, version=3, incomplete=("route_idm",))
     expect(unfinished["verdict"] == "stopped" and "incomplete" in unfinished["why"] and unfinished["result"] is None, f"{unfinished['why']}")
+
+
+def test_two_runs_that_share_no_case_are_not_compared(written, decide, capsys):
+    """Every clip of the suite has been withdrawn since the baseline ran."""
+    import gate
+
+    terms = written()
+    done, asked = decide(terms, {"constant_velocity": 0.8}, withdrawn=("route_idm",))
+    expect(done["verdict"] == "inconclusive" and done["why"] == "the two runs share no case" and len(asked) == 5, f"{done['why']}")
+    expect(not done["screen"]["stops"] and not done["scenes"] and [(x["class"], x["drives"], x["says"]) for x in done["classes"]] == [
+        (name, 0, "too few drives") for name in ("all", "bend", "braking", "crossing", "lead", "standing")], f"{done['classes']}")
+    gate.report(terms, done)
+    said = "\n".join(decide.said) + capsys.readouterr().out
+    expect("open loop         the two runs share no case" in said and "INCONCLUSIVE" in said and "None" not in said, said)
 
 
 def test_doing_well_in_open_loop_counts_for_nothing(written, decide):

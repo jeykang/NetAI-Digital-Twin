@@ -1099,7 +1099,7 @@ def test_upgrade_replaces_the_pods_that_read_what_has_changed(tmp_path):
 
 
 @pytest.mark.parametrize("script, login", [("setup_nvidia_dashboard.py", "init_session"),
-                                           ("build_nvidia_import.py", "main")])
+                                           ("build_nvidia_import.py", "main"), ("build_eval_import.py", "main")])
 def test_dashboard_scripts_log_in_with_the_configured_password(tmp_path, monkeypatch, script, login):
     pytest.importorskip("yaml")
     account = {"username": "admin", "password": "changed"}
@@ -1117,9 +1117,10 @@ def test_dashboard_scripts_log_in_with_the_configured_password(tmp_path, monkeyp
             return self.answer(200, access_token="fixture")
 
         def get(self, url, **_):
-            return self.answer(200, result="fixture")
+            return self.answer(200, result=[] if url.endswith("/database/") else "fixture")
 
     monkeypatch.setitem(sys.modules, "requests", SimpleNamespace(Session=Superset))
+    monkeypatch.setattr(sys, "argv", [script])
     (tmp_path / "superset").mkdir()         # build_nvidia_import leaves a copy of its bundle there
     monkeypatch.chdir(tmp_path)
 

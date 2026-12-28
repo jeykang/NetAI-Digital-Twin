@@ -42,6 +42,7 @@ from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import check_inputs
 import check_policy
+import classes
 import closed_loop
 import evaluator
 import policies
@@ -289,7 +290,7 @@ def _write_table(path: str, rows: Sequence[dict], level: str):
 
 def summary(rows: Sequence[dict]) -> dict:
     """Shares and means over the judged cases. Reported only: a verdict comes from gate.py, which counts
-    drives, not cases."""
+    drives, not cases, and so does everything that is said about a class (classes.py)."""
     judged = [r for r in rows if r["failed"] is not None]
     if not judged:
         return {"cases": 0, "failed": None, "score": None}
@@ -297,14 +298,6 @@ def summary(rows: Sequence[dict]) -> dict:
            "score": sum(r["score"] for r in judged) / len(judged)}
     ends = collections.Counter(r["outcome"] for r in judged if r.get("outcome"))
     return {**out, "outcomes": dict(ends.most_common())} if ends else out
-
-
-def by_situation(rows: Sequence[dict]) -> Dict[str, List[dict]]:
-    out: Dict[str, List[dict]] = {}
-    for row in rows:
-        if row["situation"] is not None:
-            out.setdefault(row["situation"], []).append(row)
-    return out
 
 
 # ── a run ────────────────────────────────────────────────────────────────────────────────
@@ -376,7 +369,11 @@ def _run(suite, sheet, found, checks, asked, identity, run_id, folder, code, abo
         with open(path, encoding="utf-8") as fh:
             before = json.load(fh)
     if before.get("complete") and not todo:
-        return {**before, "folder": folder, "rows": [rows[c["episode_id"], c["seed"]] for c in cases]}
+        ordered = [rows[c["episode_id"], c["seed"]] for c in cases]
+        if "classes" not in before:             # it is older than the classes
+            before["classes"] = classes.of_run(suite, ordered)
+            write_json(path, before)
+        return {**before, "folder": folder, "rows": ordered}
 
     record = {
         "run_id": run_id, "complete": False, "suite": suite["name"], "suite_sha256": suite["sha256"], "level": level,
@@ -421,7 +418,7 @@ def _run(suite, sheet, found, checks, asked, identity, run_id, folder, code, abo
         policy_faults=dict(collections.Counter(filter(None, map(_fault, ordered)))),
         withdrawn=sum(r["reason"] == "withdrawn" for r in ordered), missing=dict(missing),
         plan_s=round(statistics.median(timed), 4) if timed else None, summary=summary(ordered),
-        situations={name: summary(some) for name, some in by_situation(ordered).items()},
+        classes=classes.of_run(suite, ordered),
         renderer_version=next((r["renderer_version"] for r in ordered if r.get("renderer_version")), None))
     if record["complete"]:
         _write_table(os.path.join(folder, "cases.parquet"), ordered, level)
@@ -432,15 +429,23 @@ def _run(suite, sheet, found, checks, asked, identity, run_id, folder, code, abo
 # ── what is printed ──────────────────────────────────────────────────────────────────────
 
 def table(results: Sequence[dict]) -> str:
-    """The results of several policies on one suite, side by side: failed cases and mean score."""
-    situations = list(dict.fromkeys(name for r in results for name in r["situations"]))
-    wide = max(len(r["policy"]) for r in results)
-    lines = [f"{'':{wide}}  {'all':>14}" + "".join(f"{name:>14.13}" for name in situations)]
-    for r in results:
-        cells = [r["summary"], *(r["situations"].get(name) for name in situations)]
-        lines.append(f"{r['policy']:{wide}}  " + "".join(
-            f"{'-':>14}" if not c or not c["cases"] else f"{c['failed']:>7.0%} {c['score']:.3f} " for c in cells))
-    return "\n".join(lines) + f"\n{'':{wide}}  share of failed cases, and mean score"
+    """The results of several policies on one suite, side by side: share of failed cases and mean score, by class."""
+    wide = [max(len(r["policy"]), 12) for r in results]
+
+    def cells(parts):
+        def cell(part):
+            return f"{part['failed']:.0%} {part['score']:.3f}" if part["cases"] else "-"
+        most = max(parts, key=lambda part: part["drives"])
+        return f"{most['drives']:6d}{'*' if most['few'] else ' '}" + "".join(f"  {cell(part):>{w}}" for part, w in zip(parts, wide))
+
+    # They are on one suite, so all have the same classes in the same order
+    whole, *parts = [{**some[0], "of": some} for some in zip(*(r["classes"] for r in results))]
+    lines = [f"{'':18}{'drives':>6} " + "".join(f"  {r['policy']:>{w}}" for r, w in zip(results, wide)), f"  {'all':<15} {cells(whole['of'])}",
+             *classes.lines(parts, lambda part: cells(part["of"])),
+             "  share of failed cases and mean score, averaged over drives"]
+    if any(part["few"] for part in (whole, *parts)):
+        lines.append(f"  * too few drives: without a single failure, a policy could still fail in more than {classes.SEEN:.0%} of its kind")
+    return "\n".join(lines)
 
 
 def report(results: Sequence[dict]):

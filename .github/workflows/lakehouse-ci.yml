@@ -25,7 +25,7 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm]       # the DGX Spark is an ARM machine
     runs-on: ${{ matrix.os }}
     env:
-      SKIPS_ALLOWED: "pyspark|OLD_PYTHON|ALPASIM_PYTHON|Git history"
+      SKIPS_ALLOWED: "pyspark|OLD_PYTHON|ALPASIM_PYTHON|no browser|Git history"        # an ARM machine may have none
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -91,11 +91,14 @@ jobs:
         run: python evaluation/gate.py synthetic --expect pass
       - name: a worse one does not
         run: python evaluation/gate.py synthetic-worse --expect fail
+      - name: each verdict has its page                         # the gate ends as it does without one, too
+        run: ls -l user_data/runs/gates/synthetic/scorecard.html user_data/runs/gates/synthetic-worse/scorecard.html
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: runs-${{ matrix.os }}
           path: |
+            Lakehouse/Iceberg/user_data/runs/**/*.html
             Lakehouse/Iceberg/user_data/runs/**/*.json
             Lakehouse/Iceberg/user_data/runs/**/*.parquet
             Lakehouse/Iceberg/user_data/runs/**/*.log

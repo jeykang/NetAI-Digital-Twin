@@ -105,15 +105,21 @@ def frame(spark, rows, columns):
         ", ".join(f"`{name}` {kind}" for name, kind in columns.items()))
 
 
-def land(spark, table, rows, key):
-    """Put `rows` in the place of those that `table` has for the same `key`, in one commit. All
-    other rows stay as they are, and null in a column that only `rows` has. A column that only the
-    table has is null in the new rows. The table is created if it is not there."""
+def fit_table(spark, table, rows):
+    """See to it that the table is there and can take these rows."""
     ensure_table(spark, table, rows.schema)
     for _, change in changes_for(spark, table, rows):
         print(f"  [LAYOUT] {table}: {change}")
         spark.sql(f"ALTER TABLE {table} {change}")
-    replace_groups(spark, table, rows, key, rows)
+
+
+def land(spark, table, rows, key, groups=None):
+    """Put `rows` in the place of those that `table` has for the same `key`, in one commit. All
+    other rows stay as they are, and null in a column that only `rows` has. A column that only the
+    table has is null in the new rows. The table is created if it is not there. `groups` has the
+    keys whose rows are replaced, if some of them have no row any more."""
+    fit_table(spark, table, rows)
+    replace_groups(spark, table, rows, key, rows if groups is None else groups)
 
 
 class StagedLoad:

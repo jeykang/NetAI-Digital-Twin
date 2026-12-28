@@ -30,6 +30,7 @@ single mid-latitude location and was not part of the nine-country check.
 """
 
 import math
+import re
 from typing import Dict, Optional, Tuple
 
 # Darkness score of full daylight. Kept at the previous table's midday value so the
@@ -197,10 +198,21 @@ def clip_darkness(hour, month, country: Optional[str], sky=None, placeholder: bo
     return score, info
 
 
-def condition_label(hour, month, country: Optional[str], sky=None) -> str:
+def when(recorded_at: Optional[str]) -> Tuple[Optional[str], Optional[int]]:
+    """(date, hour) of the time that a dataset adapter gives for a clip (ClipInfo.recorded_at
+    in evaluation/scenario.py), each None if it is not in there."""
+    if not recorded_at:
+        return None, None
+    found = re.fullmatch(r"(\d{4}-(?:0\d|1[0-2])-[0-3]\d)(?:[T ]([01]\d|2[0-3])\b.*)?", recorded_at)
+    if not found:
+        raise ValueError(f"recorded_at is {recorded_at!r}, which is not a time in ISO 8601")
+    return found.group(1), None if found.group(2) is None else int(found.group(2))
+
+
+def condition_label(hour, month, country: Optional[str], sky=None, placeholder: bool = True) -> str:
     """"night", "dawn_dusk", "day" or "unknown" for one clip, from the same
-    darkness estimate the scorer uses."""
-    _, info = clip_darkness(hour, month, country, sky)
+    darkness estimate the scorer uses. For `placeholder` see sun_dark_fraction."""
+    _, info = clip_darkness(hour, month, country, sky, placeholder)
     fraction = info["dark_fraction"]
     if fraction is None:
         return "unknown"

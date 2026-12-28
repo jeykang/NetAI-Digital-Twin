@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<!-- scorecard.py fills this in. The page needs nothing from the network. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}}</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666; --grid: #e7e7e7; --axis: #c2c2c2; --edge: rgba(11,11,11,.10);
+  --candidate: #257de0; --baseline: #f47230; --others: #c2c2c2;
+  --good: #0aac23; --bad: #dc3c3d; --open: #fbb315; --neutral: #666666; --chosen: #cce3fd;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c; --grid: #303030; --axis: #474747; --edge: rgba(255,255,255,.10);
+    --candidate: #338ced; --baseline: #e76624; --others: #5c5c5c; --neutral: #9c9c9c; --chosen: #0e3d7e;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1240px; margin: 0 auto; padding: 24px 20px 48px; }
+h1 { font-size: 24px; line-height: 1.25; margin: 2px 0 8px; } h2 { font-size: 17px; margin: 0 0 4px; }
+p { margin: 0 0 8px; max-width: 80ch; } .quiet, th { color: var(--ink-2); } .small { font-size: 12.5px; }
+section { background: var(--surface); border: 1px solid var(--edge); border-radius: 8px; padding: 16px 18px; margin-top: 16px; }
+.verdict { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 16px; }
+.dot { width: 12px; height: 12px; border-radius: 50%; display: inline-block; flex: none; }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px 20px; margin: 14px 0 0; }
+.facts dt { color: var(--ink-2); font-size: 12.5px; } .facts dd { margin: 0; overflow-wrap: anywhere; } .facts .big { font-size: 22px; font-weight: 600; }
+table { border-collapse: collapse; width: 100%; } th { font-weight: 500; text-align: left; font-size: 12.5px; }
+th, td { padding: 5px 10px 5px 0; vertical-align: middle; } td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.classes td { border-top: 1px solid var(--grid); height: 30px; } .classes .group td { border-top: 0; padding-top: 14px; height: auto; }
+.classes svg { display: block; width: 100%; height: 30px; overflow: visible; } .classes td.plot, .classes th.plot { padding: 0 18px 0 20px; width: 38%; min-width: 260px; }
+.scroll { overflow-x: auto; }
+button, select, input { font: inherit; color: inherit; }
+button.link { background: none; border: 0; padding: 0; cursor: pointer; text-align: left; text-decoration: underline; text-decoration-color: var(--axis); text-underline-offset: 3px; }
+button.link:hover { text-decoration-color: currentColor; }
+.filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; align-items: center; }
+.filters button, .player button, select { background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+.filters button[aria-pressed=true], .player button[aria-pressed=true] { background: var(--chosen); border-color: var(--candidate); }
+.scenes { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 460px); gap: 20px; align-items: start; }
+.list { max-height: 720px; overflow: auto; } .list thead th { position: sticky; top: 0; background: var(--surface); }
+.list td { border-top: 1px solid var(--grid); } .list td:first-child, .list th:first-child { padding-left: 8px; } .list tr.shown td { background: var(--chosen); }
+.view svg { width: 100%; display: block; background: var(--page); border-radius: 6px; } .view { position: sticky; top: 12px; }
+.player { display: flex; gap: 8px; align-items: center; margin: 8px 0; flex-wrap: wrap; } .player input { flex: 1 1 140px; accent-color: var(--candidate); }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 8px 0; color: var(--ink-2); font-size: 12.5px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; } .key { width: 14px; height: 10px; border-radius: 2px; } .key.line { height: 2px; border-radius: 0; } .key.ring { width: 12px; height: 12px; border: 2px solid var(--bad); border-radius: 50%; }
+.tip { position: fixed; pointer-events: none; background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; padding: 8px 10px; max-width: 320px; z-index: 9; box-shadow: 0 2px 10px rgba(0,0,0,.18); font-size: 12.5px; }
+.tip b { display: block; font-size: 14px; } summary { cursor: pointer; } .nowrap { white-space: nowrap; } ul { margin: 8px 0 0; padding-left: 18px; } li { max-width: 90ch; } code { font-size: 12.5px; overflow-wrap: anywhere; }
+:focus-visible { outline: 2px solid var(--candidate); outline-offset: 2px; }
+@media (max-width: 900px) { .scenes { grid-template-columns: minmax(0, 1fr); } .view { position: static; } }
+</style>
+</head>
+<body>
+<main></main>
+<script type="application/json" id="data">{{data}}</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("data").textContent);
+const main = document.querySelector("main"), WHO = ["candidate", "baseline"];
+
+// ── small helpers. Whatever comes from the data becomes text, never markup ──
+function el(tag, attributes, ...children) {
+  const node = tag.startsWith("svg:") ? document.createElementNS("http://www.w3.org/2000/svg", tag.slice(4)) : document.createElement(tag);
+  for (const [name, value] of Object.entries(attributes || {})) {
+    if (value === null || value === undefined || value === false) continue;
+    if (name.startsWith("on")) node.addEventListener(name.slice(2), value); else node.setAttribute(name, value === true ? "" : value);
+  }
+  node.append(...children.flat().filter(child => child !== null && child !== undefined));
+  return node;
+}
+const points = share => (share > 0 ? "+" : share < 0 ? "−" : "") + Math.abs(100 * share).toFixed(1);
+const value = share => share === null ? "" : D.measure === "failed" ? (100 * share).toFixed(1) + "%" : share.toFixed(3);
+const css = name => `var(--${name})`;
+const SAYS = {"worse": ["bad", "✕"], "better": ["good", "✓"], "within the margin": ["neutral", "≈"], "too few drives": ["neutral", "?"]};
+const VERDICT = {pass: ["good", "✓"], fail: ["bad", "✕"], inconclusive: ["open", "?"], stopped: ["open", "■"]};
+const named = (aspect, name) => aspect === "condition" && name === "dawn_dusk" ? "dawn or dusk" : name;
+const full = part => part.aspect === "all" ? "all clips" : `${D.aspects[part.aspect][0]}: ${named(part.aspect, part.class)}`;
+const time = text => text ? text.replace("T", " ").replace(/:\d\dZ$/, " UTC") : "";
+
+const tip = el("div", {class: "tip", hidden: true, role: "status"});
+document.body.append(tip);
+function tells(node, lines) {
+  const show = (x, y) => {
+    tip.replaceChildren(el("b", {}, lines[0]), ...lines.slice(1).map(line => el("div", {}, line)));
+    tip.hidden = false;
+    tip.style.left = Math.max(8, Math.min(x + 14, innerWidth - tip.offsetWidth - 8)) + "px";
+    tip.style.top = Math.max(8, Math.min(y + 14, innerHeight - tip.offsetHeight - 8)) + "px";
+  };
+  node.addEventListener("pointermove", event => show(event.clientX, event.clientY));
+  node.addEventListener("pointerleave", () => { tip.hidden = true; });
+  node.addEventListener("focusin", () => { const box = node.getBoundingClientRect(); show(box.left + box.width / 3, box.bottom - 10); });
+  node.addEventListener("focusout", () => { tip.hidden = true; });
+  return node;
+}
+
+// ── the verdict ──
+const [tone, sign] = VERDICT[D.verdict];
+const fact = (name, text, big, small) => text === null || text === undefined || text === "" ? null :
+  el("div", {}, el("dt", {}, name), el("dd", {class: big && "big"}, text), small ? el("dd", {class: "quiet small"}, small) : null);
+main.append(
+  el("div", {class: "quiet"}, `Scorecard of the gate ${D.gate}`),
+  el("h1", {}, `${D.candidate.policy} against ${D.baseline.policy}`),
+  el("div", {class: "verdict"}, el("span", {class: "dot", style: `background:${css(tone)}`}), `${sign} ${D.verdict}`),
+  el("p", {style: "margin-top:4px"}, D.why),
+  D.question ? el("p", {class: "quiet"}, D.question) : null,
+  el("section", {}, el("dl", {class: "facts", style: "margin:0"},
+    D.result && fact(D.candidate.policy, value(D.result.candidate), true, `candidate: ${D.candidate.title}`),
+    D.result && fact(D.baseline.policy, value(D.result.baseline), true, `baseline: ${D.baseline.title}`),
+    D.result && D.result.interval && fact("difference in points", points(D.result.worse_by), true, `95% interval ${points(D.result.interval[0])} to ${points(D.result.interval[1])}`),
+    D.result && fact("drives", String(D.result.drives), true, `${D.result.cases} cases`),
+    fact("measured", D.result && {failed: "share of failed cases, averaged over drives", score: "score, averaged over drives"}[D.measure]),
+    fact("allowed", D.result && `${(100 * D.result.margin).toFixed(1)} points worse`),
+    fact("suite", D.suite), fact("Gold release", D.release), fact("dataset", D.dataset), fact("level", D.level),
+    fact("judged", time(D.finished_at)))),
+  D.remarks.length ? el("section", {}, el("h2", {}, "What to know before reading it"), el("ul", {}, D.remarks.map(text => el("li", {}, text)))) : null);
+
+// ── the classes: a table, one column of which is the plot ──
+let chosen = null, group = null, shown = null, timer = null, redraw = () => {};
+if (D.classes.some(part => part.interval)) {
+  const ends = D.classes.flatMap(part => part.interval || []), reach = Math.max(D.result.margin, ...ends.map(Math.abs));
+  const step = [.01, .02, .05, .1, .25, .5].find(size => reach / size <= 4) || .5, far = Math.min(1, Math.ceil(reach / step - 1e-9) * step);
+  const at = share => 50 + 50 * share / far + "%", ticks = [];
+  for (let k = -Math.round(far / step); k <= Math.round(far / step); k++) ticks.push(k * step);
+  const frame = () => [
+    ...ticks.map(t => el("svg:line", {x1: at(t), x2: at(t), y1: 0, y2: "100%", stroke: css(t === 0 ? "axis" : "grid"), "stroke-width": t === 0 ? 1.5 : 1})),
+    el("svg:line", {x1: at(D.result.margin), x2: at(D.result.margin), y1: 0, y2: "100%", stroke: css("ink-2"), "stroke-width": 1.5, "stroke-dasharray": "6 4"})];
+  const rows = [];
+  let before = "all";
+  for (const part of D.classes) {
+    if (part.aspect !== before) rows.push(el("tr", {class: "group"}, el("td", {colspan: 7}, el("b", {}, D.aspects[part.aspect][0]), el("span", {class: "quiet"}, " – " + D.aspects[part.aspect][1]))));
+    before = part.aspect;
+    const [color, mark] = SAYS[part.says], plot = el("svg:svg", {"aria-hidden": "true"}, frame()), all = part.aspect === "all";
+    if (part.interval) plot.append(
+      el("svg:line", {x1: at(part.interval[0]), x2: at(part.interval[1]), y1: "50%", y2: "50%", stroke: css(color), "stroke-width": all ? 3 : 2, "stroke-linecap": "round"}),
+      el("svg:circle", {cx: at(part.worse_by), cy: "50%", r: all ? 6 : 5, fill: css(color), stroke: css("surface"), "stroke-width": 2}));
+    const name = all ? el("b", {}, "all") : el("button", {class: "link", title: "show its scenes", onclick: () => pick(part)}, named(part.aspect, part.class));
+    const difference = part.interval ? `${points(part.worse_by)} (${points(part.interval[0])} to ${points(part.interval[1])})` : "";
+    const row = el("tr", {}, el("td", {}, name), el("td", {class: "n"}, String(part.drives)), WHO.map(who => el("td", {class: "n"}, value(part[who]))),
+      el("td", {class: "plot"}, plot), el("td", {class: "n"}, difference), el("td", {class: "nowrap"}, el("span", {style: `color:${css(color)}`, "aria-hidden": "true"}, mark + " "), part.says));
+    rows.push(tells(row, [`${difference || "no drives"}${part.interval ? " points" : ""}`, `${full(part)}, ${part.drives} drives`,
+      part.interval ? `${D.candidate.policy} ${value(part.candidate)}, ${D.baseline.policy} ${value(part.baseline)}` : "", part.says]));
+  }
+  const axis = el("svg:svg", {"aria-hidden": "true", style: "height:34px"},
+    ticks.filter((_, k) => ticks.length <= 7 || (k - (ticks.length - 1) / 2) % 2 === 0).map(t => el("svg:text", {x: at(t), y: 30, "text-anchor": "middle", "font-size": 11.5, fill: css("ink-2")}, String(Math.round(1000 * t) / 10).replace("-", "−"))),
+    el("svg:text", {x: at(D.result.margin), y: 12, "text-anchor": D.result.margin > far / 2 ? "end" : "start", "font-size": 11.5, fill: css("ink-2")}, `margin ${points(D.result.margin)}`),
+    el("svg:text", {x: 0, y: 12, "font-size": 11.5, fill: css("ink-2")}, `← ${D.candidate.policy} better`));
+  main.append(el("section", {}, el("h2", {}, "By class"),
+    el("p", {class: "quiet"}, "How much worse the candidate is, in points. To the right of zero it is worse."),
+    el("div", {class: "scroll"}, el("table", {class: "classes"},
+      el("thead", {}, el("tr", {}, el("th", {}, "class"), el("th", {class: "n"}, "drives"), WHO.map(who => el("th", {class: "n"}, D[who].policy)),
+        el("th", {class: "plot"}, axis), el("th", {class: "n"}, "difference (interval)"), el("th", {}, "what can be said"))),
+      el("tbody", {}, rows))),
+    el("p", {class: "quiet small", style: "margin-top:12px"}, `Only the first line decides. The intervals of the classes are wider, because only then are all of them right at the same time in 95% of such tables. ` +
+      `“Too few drives” means that nobody can tell from this class whether the candidate is worse by more than the margin.`),
+    D.unknown.length ? el("p", {class: "quiet small"}, `The suite says nothing about these of its clips: ${D.unknown.map(aspect => D.aspects[aspect][0]).join(", ")}.`) : null));
+}
+
+// ── the scenes behind it ──
+const GROUPS = {candidate: `only ${D.candidate.policy} fails`, both: "both fail", baseline: `only ${D.baseline.policy} fails`, neither: "nobody fails"};
+function ending(end) {
+  if (end.failed === 0) return "no failure";
+  const seeds = end.failed < 1 ? ` in ${Math.round(100 * end.failed)}% of the seeds` : "";
+  return `${end.outcome || "failed"}${end.after_s === null ? "" : ` after ${end.after_s.toFixed(1)} s`}${end.partner ? `, with ${end.partner}${end.label && end.label !== end.partner ? ` (${end.label})` : ""}` : ""}${seeds}`;
+}
+function pick(part) {
+  chosen = part && !(chosen && chosen.aspect === part.aspect && chosen.class === part.class) ? part : null;
+  group = null;
+  redraw();
+  document.getElementById("scenes").scrollIntoView({behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"});
+}
+if (D.scenes.length) {
+  const body = el("tbody"), filters = el("div", {class: "filters", role: "group", "aria-label": "which scenes"}), view = el("div", {class: "view"});
+  const ranks = D.scenes.some(scene => scene.traffic !== null), light = D.scenes.some(scene => scene.condition !== null);
+  const inClass = scene => !chosen || scene.classes[chosen.aspect] === chosen.class;
+  const head = ["clip", "situation", light && "light", ranks && "traffic", ranks && "perception", D.candidate.policy, D.baseline.policy].filter(Boolean);
+  main.append(el("section", {id: "scenes"}, el("h2", {}, "The scenes behind it"),
+    el("p", {class: "quiet"}, "Those come first in which the candidate does worse. Choose a clip to see it from above."),
+    filters, el("div", {class: "scenes"}, el("div", {class: "list"}, el("table", {}, el("thead", {}, el("tr", {}, head.map(name => el("th", {}, name)))), body)), view)));
+  redraw = () => {
+    const there = D.scenes.filter(inClass), some = there.filter(scene => !group || scene.fails === group);
+    const options = D.classes.filter(part => part.aspect !== "all"), select = el("select", {"aria-label": "class", onchange: () => { chosen = options[select.value] || null; redraw(); }},
+      el("option", {value: ""}, "all classes"), options.map((part, k) => el("option", {value: k, selected: chosen && part.aspect === chosen.aspect && part.class === chosen.class}, full(part))));
+    filters.replaceChildren(options.length ? select : "", ...[null, ...Object.keys(GROUPS)].map(key => el("button", {"aria-pressed": String(group === key), onclick: () => { group = key; redraw(); }},
+      `${key ? GROUPS[key] : "all"} (${there.filter(scene => !key || scene.fails === key).length})`)));
+    body.replaceChildren(...some.map(scene => el("tr", {class: scene === shown && "shown"},
+      el("td", {class: scene.clip_id.length < 20 && "nowrap"}, el("button", {class: "link", onclick: () => { shown = scene; redraw(); }}, scene.clip_id)), el("td", {}, scene.situation || ""),
+      light ? el("td", {class: "nowrap"}, named("condition", scene.condition) || "") : null, ranks ? ["traffic", "perception"].map(k => el("td", {}, scene[k] === null ? "" : scene[k].toFixed(2))) : null,
+      WHO.map(who => el("td", {title: `score ${scene[who].score.toFixed(3)}`}, ending(scene[who]))))));
+    draw(view, shown);
+  };
+  shown = D.scenes.find(scene => scene.drawing) || D.scenes[0];
+  redraw();
+}
+
+// ── one of them from above ──
+function draw(view, scene) {
+  clearInterval(timer);
+  const heading = el("h2", {}, scene.clip_id), g = scene.drawing, files = WHO.filter(who => scene[who].drive);
+  const facts = el("div", {},
+    el("dl", {class: "facts"}, WHO.map(who => fact(D[who].policy, ending(scene[who]), false, `score ${scene[who].score.toFixed(3)}`))),
+    el("p", {class: "quiet small", style: "margin-top:10px"}, `Episode ${scene.episode_id}, drive ${scene.drive_id}`),
+    files.length ? el("details", {class: "small"}, el("summary", {}, "files of the two drives"), files.map(who => el("div", {}, el("code", {}, scene[who].drive)))) : null);
+  if (!g) return view.replaceChildren(heading, el("p", {class: "quiet"}, scene.no_drawing || "It is not drawn."), facts);
+
+  const SIDE = 64, last = g.times.length - 1, svg = el("svg:svg", {viewBox: `0 0 ${SIDE} ${SIDE}`, role: "img", "aria-label": `${scene.clip_id} from above`});
+  const over = Object.fromEntries(WHO.map(who => [who, scene[who].after_s === null ? last : g.times.indexOf(scene[who].after_s)]));       // when its drive is over
+  let follow = scene.fails === "baseline" ? "baseline" : "candidate", k = over[follow];
+  const line = (path, color, width) => el("svg:polyline", {points: path.map(p => `${p[0]},${p[1]}`).join(" "), fill: "none", stroke: css(color), "stroke-width": width, "stroke-linejoin": "round", "stroke-linecap": "round"});
+  const box = (p, length, width, center, color) => el("svg:rect", {x: center - length / 2, y: -width / 2, width: length, height: width, rx: .25,
+    transform: `translate(${p[0]} ${p[1]}) rotate(${p[2]})`, fill: css(color), stroke: css("page"), "stroke-width": Math.min(.3, width / 6)});
+  const halt = () => { clearInterval(timer); timer = null; play.textContent = "play"; };
+  const slider = el("input", {type: "range", min: 0, max: last, value: k, "aria-label": "seconds since the policy took over", oninput: () => { halt(); k = Number(slider.value); show(); }});
+  const clock = el("span", {class: "quiet", style: "font-variant-numeric:tabular-nums;min-width:4em;text-align:right"});
+  const play = el("button", {onclick: () => {
+    if (timer) return halt();
+    if (k >= over[follow]) k = 0;
+    show();
+    play.textContent = "pause";
+    timer = setInterval(() => { k += 1; show(); if (k >= over[follow]) halt(); }, 250);
+  }}, "play");
+  const follows = WHO.map(who => el("button", {onclick: () => { halt(); follow = who; k = over[who]; show(); }}, `follow ${D[who].policy}`));
+  function show() {
+    const now = who => g[who][Math.min(k, over[who])], middle = now(follow), hit = WHO.filter(who => scene[who].partner && k >= over[who]).map(who => scene[who].partner);
+    const others = Object.entries(g.others).filter(([, other]) => other.at[k]).map(([name, other]) => {
+      const struck = hit.includes(name), place = other.at[k], node = el("svg:g", {}, el("svg:title", {}, `${name}, ${other.label}`), box(place, other.size[0], other.size[1], 0, struck ? "bad" : "others"));
+      if (struck) node.append(el("svg:circle", {cx: place[0], cy: place[1], r: Math.hypot(...other.size) / 2 + .8, fill: "none", stroke: css("bad"), "stroke-width": .3}));     // a person alone would be too small to see
+      return [struck, node];
+    });
+    // Widest first, so that three paths on one line can all be seen. Whoever is hit lies on top
+    svg.replaceChildren(el("svg:g", {transform: `translate(${SIDE / 2 - middle[0]} ${SIDE * .6 - middle[1]})`}, g.edges.map(edge => line(edge, "ink-2", .2)),
+        line(g.recorded, "others", 1), line(g.baseline.slice(0, over.baseline + 1), "baseline", .6), line(g.candidate.slice(0, over.candidate + 1), "candidate", .25),
+        others.filter(([struck]) => !struck).map(([, node]) => node), ["baseline", "candidate"].map(who => box(now(who), g.size[0], g.size[1], g.center, who)),
+        others.filter(([struck]) => struck).map(([, node]) => node)),
+      el("svg:line", {x1: 2, x2: 12, y1: SIDE - 2, y2: SIDE - 2, stroke: css("ink-2"), "stroke-width": .3}), el("svg:text", {x: 2, y: SIDE - 3, "font-size": 2, fill: css("ink-2")}, "10 m"));
+    slider.value = k;
+    clock.textContent = `${g.times[k].toFixed(1)} s`;
+    follows.forEach((button, n) => button.setAttribute("aria-pressed", String(WHO[n] === follow)));
+  }
+  show();
+  const key = (color, text, thin) => el("span", {}, el("span", {class: thin ? "key line" : "key", style: `background:${css(color)}`}), text);
+  view.replaceChildren(heading, svg, el("div", {class: "player"}, play, slider, clock), el("div", {class: "player"}, follows),
+    el("div", {class: "legend"}, key("candidate", D.candidate.policy), key("baseline", D.baseline.policy), key("others", "others, and the path of the recorded driver"), el("span", {}, el("span", {class: "key ring"}), "who is hit"),
+      g.edges.length ? key("ink-2", "edge of the road", true) : null), facts);
+}
+
+// ── where it comes from ──
+main.append(el("section", {}, el("h2", {}, "What it rests on"),
+  el("div", {class: "scroll"}, el("table", {style: "min-width:900px"}, el("thead", {}, el("tr", {}, ["run", "policy", "commit", "machine", "finished"].map(name => el("th", {}, name)))),
+    el("tbody", {}, D.runs.map(run => el("tr", {}, el("td", {class: "nowrap"}, el("code", {}, run.run_id)), el("td", {}, run.policy_title || run.role), el("td", {}, (run.code_sha || "").slice(0, 10)), el("td", {}, run.machine || ""), el("td", {class: "nowrap"}, time(run.finished_at))))))),
+  D.earlier.length ? el("p", {style: "margin-top:12px"}, `This gate has judged ${D.earlier.length} other version(s) before: ` +
+    D.earlier.map(one => `${one.verdict} on ${time(one.finished_at)}${one.result && one.result.candidate !== null ? ` (${one.result.measure === "failed" ? (100 * one.result.candidate).toFixed(1) + "%" : one.result.candidate.toFixed(3)})` : ""}`).join(", ") + ".") : null,
+  el("p", {class: "quiet small", style: "margin-top:12px"}, `Made from ${D.dataset_title}. Licence: ${D.licence.name}${D.licence.until ? `, until ${D.licence.until}` : ""}. It applies to the drawings and to this page as well.`)));
+</script>
+</body>
+</html>

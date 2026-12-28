@@ -28,7 +28,6 @@ import hashlib
 import json
 import math
 import os
-import re
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -37,6 +36,7 @@ _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO not in sys.path:
     sys.path.append(_REPO)
 from nvidia_ingestion.config import NVIDIA  # noqa: E402
+from nvidia_ingestion.daylight import when  # noqa: E402
 from planning import signals  # noqa: E402
 
 # As canonical_bronze.py builds them
@@ -60,16 +60,6 @@ LOOK_US = 10_000                # a reader is asked for its latest picture this 
 
 def _json(value):
     return json.dumps(value, separators=(",", ":"))
-
-
-def _when(recorded_at):
-    """(date, hour) of ClipInfo.recorded_at, each None if it is not in there."""
-    if not recorded_at:
-        return None, None
-    found = re.fullmatch(r"(\d{4}-(?:0\d|1[0-2])-[0-3]\d)(?:[T ]([01]\d|2[0-3])\b.*)?", recorded_at)
-    if not found:
-        raise ValueError(f"recorded_at is {recorded_at!r}, which is not a time in ISO 8601")
-    return found.group(1), None if found.group(2) is None else int(found.group(2))
 
 
 def _rotation(pose):
@@ -185,7 +175,7 @@ def run(dataset, root=None, workers=1):
     for clip_id in clips:
         info = adapter.clip_info(clip_id)
         try:
-            date, hour = _when(info.recorded_at)
+            date, hour = when(info.recorded_at)
         except ValueError as error:
             raise SystemExit(f"{clip_id}: {error}. Nothing was written") from error
         drive = drives.setdefault(info.drive_id or clip_id, [])

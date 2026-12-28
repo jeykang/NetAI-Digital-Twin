@@ -23,26 +23,34 @@ candidate's), averaged over drives, since clips of one drive resemble each other
   pass           it does not, its upper end is at most the margin, and there are enough drives for that to count
   inconclusive   anything else. This is a result, and it is not a pass
 
-A candidate that is worse by the margin passes in at most 2.5% of all tries (interval()). That is for one try: whoever
+A candidate that is worse by the margin passes in at most 2.5% of all tries (intervals.py). That is for one try: whoever
 sends one version after the other to the same gate will get one through at some time, so the verdict says how many
-there were before. The exit code is 0 for pass, 10 for fail, 11 for inconclusive and 12 when the gate was stopped. With
-`--expect fail` it is 0 for fail, and 1 for all others.
+there were before.
+
+The same comparison is made for every class of clips (classes.py). It is reported and decides nothing. Beside the verdict
+lies a page with the classes and the scenes behind them (scorecard.py).
+
+The exit code is 0 for pass, 10 for fail, 11 for inconclusive and 12 when the gate was stopped. With `--expect fail` it is
+0 for fail, and 1 for all others.
 """
 from __future__ import annotations
 
 import argparse
-import math
 import json
+import math
 import os
 import sys
-from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple
+from typing import FrozenSet, List, Optional, Sequence
 
 import numpy as np
 
+import classes
 import provenance
 import registry
 import run_suite
+import scorecard
 import suites
+from intervals import CRITICAL, fewest_drives, interval
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GATES = os.path.join(HERE, "gates")
@@ -51,8 +59,6 @@ MEASURES = {"failed": "share of failed cases", "score": "score"}
 COUNT_FAILURES_FROM = 0.10              # as often the baseline has to fail for `auto` to count failures
 RECORDED_MAY_FAIL = 0.05
 LARGEST_MARGIN = 0.20
-# How many standard errors away from the observed difference the interval ends. See interval().
-CRITICAL, FEWEST_DRIVES = 2.15, 40
 EXIT = {"pass": 0, "fail": 10, "inconclusive": 11, "stopped": 12}       # 1 and 2 are what Python ends with on an error
 
 
@@ -60,83 +66,12 @@ class GateError(ValueError):
     """The gate is not described as it has to be, or it was registered with other terms."""
 
 
-# ── the interval ─────────────────────────────────────────────────────────────────────────
-
-def distance(d: np.ndarray, mean: float) -> float:
-    """How many standard errors the differences `d` lie above the hypothesis that their true mean is `mean`.
-
-    The standard error is the larger of two: the one of the differences as they are, and the one they would
-    have if the hypothesis were true. For the second, take the distribution on [-1, 1] that has this mean and makes
-    the observed differences most likely. It counts the failures that have to be out there if the candidate is so
-    much worse, even if none has been seen. For cases that only fail or do not, this is Tango's test for paired
-    shares (Statistics in Medicine 17, 1998)."""
-    d = np.asarray(d, float)
-    observed, n = d.mean(), len(d)
-    if observed > mean:
-        return -distance(-d, -mean)
-    if observed == mean:
-        return 0.0
-    if mean >= 1.0:
-        return -math.inf
-    x, room = d - mean, 1.0 - mean      # of the likeliest distribution, x has the weight 1 / (n (1 - a x))
-    low, high = 0.0, 1.0 / room
-    with np.errstate(divide="ignore", invalid="ignore"):
-        unseen = not (d >= 1.0).any() and np.mean(x / (1.0 - high * x)) < 0.0
-        for _ in range(0 if unseen else 60):
-            a = (low + high) / 2
-            low, high = (a, high) if np.mean(x / (1.0 - a * x)) < 0.0 else (low, a)
-    weights = 1.0 / (n * (1.0 - (high if unseen else low) * x))
-    expected = float((weights * x * x).sum() + max(0.0, 1.0 - weights.sum()) * room * room)
-    return (observed - mean) * math.sqrt(n / max(expected, d.var()))
-
-
-def interval(d: Sequence[float]) -> Tuple[float, float]:
-    """The means that the differences do not contradict: a 95% interval for the true difference.
-
-    The usual interval, mean +- 1.96 standard errors, is wrong where it matters most. If a candidate gains a little in
-    most drives and crashes in a few, it passes far too often, because the few are easily missed. This one ends
-    where distance() reaches CRITICAL. That is somewhat more than 1.96, so that a candidate which is worse by the
-    margin passes in at most 2.5% of the cases for any number of drives a pass is given for (fewest_drives), and for any
-    distribution of the differences that a search has found (test_gate.py)."""
-    d = np.asarray(d, float)
-
-    def upper(d):
-        low, high = float(d.mean()), 1.0
-        for _ in range(50):
-            middle = (low + high) / 2
-            low, high = (middle, high) if distance(d, middle) > -CRITICAL else (low, middle)
-        return high
-    return -upper(-d), upper(d)
-
-
-def fewest_drives(margin: float) -> int:
-    """With fewer drives, a candidate that fails this much more often would too often show no failure at all."""
-    return max(FEWEST_DRIVES, math.ceil(CRITICAL ** 2 * (1 - margin) / margin - 1e-9))
-
-
 # ── the comparison ───────────────────────────────────────────────────────────────────────
 
-def _per_case(rows: Sequence[dict], measure: str) -> Dict[str, dict]:
-    """episode_id -> its drive, and the mean over the seeds. Cases that nobody can judge are not in it."""
-    found: Dict[str, dict] = {}
-    for row in rows:
-        if row["failed"] is not None:
-            case = found.setdefault(row["episode_id"], {"drive": row["drive_id"], "situation": row["situation"], "values": []})
-            case["values"].append(float(row[measure]))
-    return {key: {**case, "value": sum(case["values"]) / len(case["values"])} for key, case in found.items()}
-
-
-def _per_drive(cases: Dict[str, dict], values: Dict[str, float]) -> List[float]:
-    drives: Dict[str, list] = {}
-    for key, value in values.items():
-        drives.setdefault(cases[key]["drive"], []).append(value)
-    return [sum(v) / len(v) for v in drives.values()]
-
-
 def compare(candidate: Sequence[dict], baseline: Sequence[dict], measure: str, margin: float,
-            leave_out: FrozenSet[str] = frozenset()) -> dict:
+            leave_out: FrozenSet[str] = frozenset(), critical: float = CRITICAL) -> dict:
     """The verdict from the rows of two complete runs on one suite (run_suite.run)."""
-    ours, theirs = _per_case(candidate, measure), _per_case(baseline, measure)
+    ours, theirs = classes.per_case(candidate, measure), classes.per_case(baseline, measure)
     both = [key for key in theirs if key in ours and key not in leave_out]
     out = {"measure": measure, "margin": margin, "cases": len(both), "drives": 0, "left_out": len(leave_out),
            "not_in_both": len((set(ours) ^ set(theirs)) - leave_out), "candidate": None, "baseline": None, "worse_by": None,
@@ -144,12 +79,12 @@ def compare(candidate: Sequence[dict], baseline: Sequence[dict], measure: str, m
     if not both:
         return {**out, "verdict": "inconclusive", "why": "the two runs share no case"}
     sign = 1.0 if measure == "failed" else -1.0
-    worse = np.array(_per_drive(theirs, {k: sign * (ours[k]["value"] - theirs[k]["value"]) for k in both}))
-    low, high = interval(worse)
-    needed, n = fewest_drives(margin), len(worse)
+    worse = np.array(classes.per_drive(theirs, {k: sign * (ours[k]["value"] - theirs[k]["value"]) for k in both}))
+    low, high = interval(worse, critical)
+    needed, n = fewest_drives(margin, critical), len(worse)
     out.update(drives=n, worse_by=float(worse.mean()), interval=[low, high],
-               candidate=float(np.mean(_per_drive(theirs, {k: ours[k]["value"] for k in both}))),
-               baseline=float(np.mean(_per_drive(theirs, {k: theirs[k]["value"] for k in both}))))
+               candidate=float(np.mean(classes.per_drive(theirs, {k: ours[k]["value"] for k in both}))),
+               baseline=float(np.mean(classes.per_drive(theirs, {k: theirs[k]["value"] for k in both}))))
     if low > 0:
         return {**out, "verdict": "fail", "why": f"it is worse, by at least {_points(low)}"}
     if high <= margin and n >= needed:
@@ -165,8 +100,58 @@ def compare(candidate: Sequence[dict], baseline: Sequence[dict], measure: str, m
             "why": f"it could be {_points(high)} worse, and only {_points(margin)} are allowed{more}"}
 
 
+def by_class(suite: dict, candidate: Sequence[dict], baseline: Sequence[dict], measure: str, margin: float,
+             leave_out: FrozenSet[str] = frozenset()) -> List[dict]:
+    """The same comparison for each class of the suite (classes.py), the first of which is the whole suite. `says` is what
+    can be told of a class: "worse", "better", "within the margin", or that it has "too few drives" to tell."""
+    out = []
+    for part in classes.split(suite):
+        found = compare(classes.rows_in(part, candidate), classes.rows_in(part, baseline), measure, margin, leave_out, part["critical"])
+        low, high = found["interval"] or (None, None)
+        says = "too few drives" if low is None else "worse" if low > 0 else "better" if high < 0 else (
+            "within the margin" if found["verdict"] == "pass" else "too few drives")
+        out.append({**{k: part[k] for k in ("aspect", "class", "position")}, "says": says,
+                    **{k: found[k] for k in ("drives", "cases", "candidate", "baseline", "worse_by", "interval")}})
+    return out
+
+
+def scenes(suite: dict, candidate: Sequence[dict], baseline: Sequence[dict], measure: str,
+           leave_out: FrozenSet[str] = frozenset()) -> List[dict]:
+    """The cases that were compared, with what was known about the clip and how it ended for each of the two. Those come first in
+    which the candidate did worse. `fails` says for whom at least one seed failed: candidate, baseline, both or neither."""
+    def ends(rows):
+        cases = {}
+        for row in rows:
+            if row["failed"] is not None:
+                cases.setdefault(row["episode_id"], []).append(row)
+        return cases
+
+    def end(rows):
+        shown = next((row for row in rows if row["failed"]), rows[0])       # of several seeds, one that failed
+        after = shown["end_us"] is not None and shown["failed"]
+        return {**{k: sum(row[k] for row in rows) / len(rows) for k in ("failed", "score")}, "seed": shown["seed"],
+                "outcome": shown["outcome"], "partner": shown["collision_track"],
+                "after_s": (shown["end_us"] - shown["takeover_us"]) / 1e6 if after else None}
+
+    ours, theirs, sign, out = ends(candidate), ends(baseline), 1.0 if measure == "failed" else -1.0, []
+    for case in suite["cases"]:
+        key, about = case["episode_id"], suite["clips"][case["clip_id"]]
+        if key not in ours or key not in theirs or key in leave_out:
+            continue
+        new, old = end(ours[key]), end(theirs[key])
+        out.append({"episode_id": key, "clip_id": case["clip_id"], "drive_id": about["drive"], "takeover_us": case["takeover_us"],
+                    "fails": ("both" if old["failed"] else "candidate") if new["failed"] else "baseline" if old["failed"] else "neither",
+                    "worse_by": sign * (new[measure] - old[measure]), **{k: about.get(k) for k in classes.ASPECTS},
+                    "classes": classes.of_clip(about), "candidate": new, "baseline": old})
+    return sorted(out, key=lambda scene: (-scene["worse_by"], scene["fails"] == "neither"))
+
+
 def _points(share: float) -> str:
     return f"{100 * share:.1f} points"
+
+
+def _value(share: float, measure: str) -> str:
+    return f"{100 * share:.1f}%" if measure == "failed" else f"{share:.3f}"
 
 
 # ── a gate ───────────────────────────────────────────────────────────────────────────────
@@ -248,7 +233,7 @@ def decide(gate: dict, *, runs: str = run_suite.RUNS, baseline: Optional[dict] =
     out = {"gate": gate["name"], "sha256": registered["sha256"], "registered_at": registered["at"], "verdict": "stopped",
            "why": None, "suite": gate["suite"], "suite_sha256": gate["suite_sha256"], "release": suite.get("release"),
            "level": suite["level"], "baseline_policy": gate["baseline"], "candidate_policy": gate["candidate"], "seeds": gate["seeds"],
-           "runs": {}, "screen": None, "result": None, "situations": {},
+           "runs": {}, "screen": None, "result": None, "classes": [], "scenes": [],
            "remarks": [suite["note"]] if suite.get("note") else [], "earlier": [], "finished_at": None}
 
     def drive(role: str, name: str, suite: dict, **more) -> dict:
@@ -259,9 +244,6 @@ def decide(gate: dict, *, runs: str = run_suite.RUNS, baseline: Optional[dict] =
             raise _Stop(f"the run of {name} on {suite['name']} is incomplete ({done['missing']}). Start the gate again "
                         "to repeat what is missing. If a case never gets through, its clip has to be left out, in another suite")
         return done
-
-    def name_of(share: float, measure: str) -> str:
-        return f"{100 * share:.1f}%" if measure == "failed" else f"{share:.3f}"
 
     try:
         recorded = drive("recorded", RECORDED, suite)
@@ -285,22 +267,24 @@ def decide(gate: dict, *, runs: str = run_suite.RUNS, baseline: Optional[dict] =
             simple = drive("screen_constant_velocity", SIMPLE, screen, **length)
             seen = compare(ours["rows"], simple["rows"], "score", LARGEST_MARGIN)
             out["screen"] = {**seen, "stops": seen["verdict"] == "fail", "suite": screen["name"], **length}
-            say(f"  open loop         {gate['candidate']} {seen['candidate']:.3f}, {SIMPLE} {seen['baseline']:.3f}: " + (
-                "worse, so there is no need to go on" if out["screen"]["stops"] else "no reason to stop"))
+            say("  open loop         " + (f"{gate['candidate']} {seen['candidate']:.3f}, {SIMPLE} {seen['baseline']:.3f}: " + (
+                "worse, so there is no need to go on" if out["screen"]["stops"] else "no reason to stop") if seen["cases"] else seen["why"]))
             if out["screen"]["stops"]:
                 raise _Stop(f"in open loop it is worse than {SIMPLE}, by at least {seen['interval'][0]:.3f}")
 
         new = drive("candidate", gate["candidate"], suite, registration=registered["sha256"])
         result = compare(new["rows"], ruler["rows"], measure, gate["margin"][measure], unfit)
-        out.update(result=result, verdict=result["verdict"], why=result["why"])
-        say(f"  closed loop       {result['drives']} drives, {result['cases']} cases: {gate['candidate']} "
-            f"{name_of(result['candidate'], measure)}, {gate['baseline']} {name_of(result['baseline'], measure)}")
+        out.update(result=result, verdict=result["verdict"], why=result["why"],
+                   classes=by_class(suite, new["rows"], ruler["rows"], measure, gate["margin"][measure], unfit),
+                   scenes=scenes(suite, new["rows"], ruler["rows"], measure, unfit))
+        if result["cases"]:
+            say(f"  closed loop       {result['drives']} drives, {result['cases']} cases: {gate['candidate']} "
+                f"{_value(result['candidate'], measure)}, {gate['baseline']} {_value(result['baseline'], measure)}")
         if new["adapted"] != ruler["adapted"]:
             out["remarks"] += [f"{r['policy']} runs adapted: {', '.join(r['adapted'])}" for r in (new, ruler) if r["adapted"]]
-        by = [run_suite.by_situation(r["rows"]) for r in (new, ruler)]
-        for situation in by[1]:
-            part = compare(by[0].get(situation, []), by[1][situation], measure, gate["margin"][measure], unfit)
-            out["situations"][situation] = {k: part[k] for k in ("drives", "cases", "candidate", "baseline", "worse_by", "interval")}
+        if new["converted"] != ruler["converted"]:
+            out["remarks"].append(f"the images are converted for {' and '.join(r['policy'] for r in (new, ruler) if r['converted'])}. So this "
+                                  f"says which one drives better with the cameras of {suite['dataset']}, not which one is the better policy")
     except _Stop as stop:
         out["why"] = str(stop)
     path = os.path.join(folder, "verdict.json")
@@ -327,16 +311,28 @@ def _tried(done: dict) -> Optional[str]:
 
 def report(gate: dict, done: dict):
     result = done["result"]
-    if result:
-        unit = (lambda v: f"{100 * v:+.1f}")
-        for name, part in done["situations"].items():
-            print(f"    {name:<16.16}" + ("no case in both" if part["worse_by"] is None else
-                                          f"{part['drives']:4d} drives  {unit(part['worse_by']):>7} points"))
+    if result and result["cases"]:
+        def unit(share):
+            return f"{100 * share:+.1f}"
+
+        wide = [max(len(gate[who]), 6) for who in ("candidate", "baseline")]
+
+        def cells(part):
+            if not part["cases"]:
+                return f"{0:6d}"
+            low, high = part["interval"]
+            values = "".join(f"  {_value(part[who], result['measure']):>{w}}" for who, w in zip(("candidate", "baseline"), wide))
+            return f"{part['drives']:6d}{values}  {unit(part['worse_by']):>6} {f'({unit(low)} to {unit(high)})':<18}  {part['says']}"
+
         low, high = result["interval"]
         print(f"  difference        {unit(result['worse_by'])} points (above zero is worse), 95% interval {unit(low)} to {unit(high)}, "
               f"margin {unit(result['margin'])}")
         if result["not_in_both"]:
             print(f"  not in both       {result['not_in_both']} cases: their clips have been withdrawn in between")
+        lines = classes.lines(done["classes"], cells)
+        if lines:
+            print(f"{'':18}{'drives':>6}" + "".join(f"  {gate[who]:>{w}}" for who, w in zip(("candidate", "baseline"), wide)) + "  difference (interval)")
+            print("\n".join(lines))
     for remark in done["remarks"]:
         print(f"  note              {remark}")
     print(f"\n{done['verdict'].upper()}: {gate['candidate']} against {gate['baseline']}: {done['why']}\n"
@@ -362,6 +358,10 @@ def main(arguments: Optional[Sequence[str]] = None):
         print(error, file=sys.stderr)
         sys.exit(2)
     report(gate, done)
+    try:
+        print(scorecard.write(done["folder"], a.runs))
+    except Exception as error:              # the verdict stands without it
+        print(f"there is no scorecard: {type(error).__name__}: {error}", file=sys.stderr)
     sys.exit(EXIT[done["verdict"]] if a.expect is None else int(done["verdict"] != a.expect))
 
 

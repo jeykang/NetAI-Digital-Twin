@@ -1,5 +1,6 @@
 """A run on a suite ends with every case once, however often it was stopped, or it says what is missing."""
 import json
+import math
 import os
 import re
 import signal
@@ -39,6 +40,24 @@ def _identity(row):
     return row["episode_id"], row["seed"]
 
 
+def _store(sc, path, file):
+    """A drive in a file, as alpasim_drive.py writes it: where the scene lies and on its clock."""
+    import alpasim_scene
+
+    np = pytest.importorskip("numpy")
+    at, names = alpasim_scene.placement(sc), sorted(sc.agents)
+    actors = np.full((len(names), len(path), 3), np.nan)
+    for m, name in enumerate(names):
+        there = {box.t_us: (box.x - at.x, box.y - at.y, box.yaw) for box in sc.agents[name]}
+        for n, (t_us, *_) in enumerate(path):
+            actors[m, n] = there.get(t_us, np.nan)
+    os.makedirs(os.path.dirname(file), exist_ok=True)
+    np.savez_compressed(file, t_us=np.array([row[0] + at.later_us for row in path]), names=np.array(names, str), actors=actors,
+                        ego=np.array([[x - at.x, y - at.y, yaw] for _, x, y, yaw in path]),
+                        labels=np.array([sc.agents[name][0].label for name in names], str),
+                        sizes=np.array([(sc.agents[name][0].length, sc.agents[name][0].width) for name in names], float).reshape(-1, 2))
+
+
 def fake_drives(calls=None, broken=frozenset(), faults=frozenset()):
     """In the place of closed_loop.drives: the policy keeps speed and heading, or drives the recorded way. `broken`
     are episodes that the simulator cannot finish, `faults` those that the policy ends itself."""
@@ -59,8 +78,11 @@ def fake_drives(calls=None, broken=frozenset(), faults=frozenset()):
                 path.append([t, start.x + s * start.vx, start.y + s * start.vy, start.yaw] if policy == "constant_velocity"
                             else [t, e.x, e.y, e.yaw])
             fault = "plan_failed" if case["episode_id"] in faults else None
+            path = path[:20] if fault else path
+            drive = os.path.join("drives", closed_loop._file_name(f"{case['episode_id']}-{case['seed']}") + ".npz")
+            _store(sc, path, os.path.join(folder, drive))
             yield {**case, "status": "scored", "reason": None, "detail": None, **closed_loop.score_drive(
-                sc, case["takeover_us"], drive_s, path[:20] if fault else path, fault=fault), "path": path, "plans": 120, "plan_s": 0.1}
+                sc, case["takeover_us"], drive_s, path, fault=fault), "path": path, "plans": 120, "plan_s": 0.1, "drive": drive}
     return drives
 
 
@@ -116,7 +138,8 @@ def test_a_run_holds_every_case_and_what_it_was_made_with(suite, tmp_path):
     expect(record["fingerprint"] == registry.fingerprint(registry.policy("route_idm")) and record["horizon_s"] == 4.0
            and record["suite_sha256"] == suite["sha256"] and record["code_sha256"] == record["policy_code_sha256"], f"{record}")
     expect(abs(record["summary"]["score"] - sum(r["score"] for r in done["rows"]) / 15) < 1e-12, f"{record['summary']}")
-    expect(record["situations"]["lead"]["cases"] == 3, f"{record['situations']}")
+    expect([(x["class"], x["drives"], x["cases"]) for x in record["classes"]] == [("all", 5, 15), *(
+        (name, 1, 3) for name in ("bend", "braking", "crossing", "lead", "standing"))], f"{record['classes']}")
 
 
 KILLED = """
@@ -171,6 +194,16 @@ def test_a_finished_run_is_only_reported(suite, tmp_path, monkeypatch):
     monkeypatch.setattr(evaluator, "score_decision", lambda *a, **k: pytest.fail("it runs again"))
     second = run_suite.run(suite, "replay_human", runs=str(tmp_path))
     expect(second == first, "the report differs from the run")
+    # a run from before there were results per class gets them now
+    record = os.path.join(first["folder"], "run.json")
+    with open(record) as fh:
+        before = json.load(fh)
+    with open(record, "w") as fh:
+        json.dump({**{k: v for k, v in before.items() if k != "classes"}, "situations": {}}, fh)
+    third = run_suite.run(suite, "replay_human", runs=str(tmp_path))
+    expect(third["classes"] == first["classes"] and len(third["classes"]) == 6, f"{third.get('classes')}")
+    with open(record) as fh:
+        expect(json.load(fh)["classes"] == first["classes"], "they are not stored")
 
 
 def test_what_can_change_a_score_makes_another_run(suite, evaluation, tmp_path, monkeypatch):
@@ -226,7 +259,7 @@ def test_the_hash_of_the_code_covers_all_of_it_that_can_change_a_score(evaluatio
     # Suites and sheets have hashes of their own. run_suite.py hands out cases and writes down what comes back. The input check
     # says whether anything is scored, and not how high.
     rest = {"provenance.py", "registry.py", "run_suite.py", "suites.py", "check_inputs.py", "check_dataset.py", "check_images.py",
-            "check_policy.py", "drive.py", "findings.py"}
+            "check_policy.py", "drive.py", "findings.py", "classes.py", "intervals.py"}
     expect(seen == {*provenance.SCORING_CODE, *rest}, f"on neither side: {seen - rest - set(provenance.SCORING_CODE)}")
 
 
@@ -404,7 +437,8 @@ def test_the_command_says_what_came_out(suite, tmp_path, capsys, monkeypatch):
     with pytest.raises(SystemExit) as end:
         run_suite.main(["--suite", file, "--policy", "replay_human,stationary", "--runs", str(tmp_path / "runs")])
     said = capsys.readouterr().out
-    expect(end.value.code == 0 and re.search(r"^replay_human +0% 1\.000", said, re.M) and re.search(r"^stationary +0% 0\.6", said, re.M), said)
+    expect(end.value.code == 0 and re.search(r"^ +drives +replay_human +stationary\n  all +5\* +0% 1\.000 +0% 0\.6\d\d$", said, re.M), said)
+    expect(re.search(r"^  by situation\n    bend +1\* +0% 1\.000 +0% 0\.6\d\d$", said, re.M), said)
     with pytest.raises(SystemExit) as end:
         run_suite.main(["--suite", file, "--policy", "replay_human,vavam", "--runs", str(tmp_path / "runs")])
     expect("vavam cannot run on five" in str(end.value.code) and "replay_human: 15 cases; complete" in capsys.readouterr().out, f"{end.value.code}")
@@ -433,9 +467,21 @@ def test_the_packages_that_the_readme_names_are_enough(suite, tmp_path):
     expect(done.returncode == 0 and "route_idm: 15 cases; complete" in done.stdout, done.stdout[-1500:] + done.stderr[-1500:])
 
 
+def apart_at_the_end(drawing, end):
+    """How far the front of the candidate is from the edge of the road user that it hits, when it does, in a drawing of the
+    scorecard. For a policy that drives straight on, which is up the page: there y is negative."""
+    k, other = drawing["times"].index(end["after_s"]), drawing["others"][end["partner"]]
+    x, y, _ = drawing["candidate"][k]
+    front = y - (drawing["center"] + drawing["size"][0] / 2)
+    return math.hypot(max(0, abs(other["at"][k][0] - x) - drawing["size"][1] / 2), max(0, front - other["at"][k][1])) - math.hypot(*other["size"]) / 2
+
+
 @pytest.mark.skipif("ALPASIM_PYTHON" not in os.environ, reason="ALPASIM_PYTHON does not name a Python with AlpaSim")
 def test_a_suite_is_driven_in_alpasim(driven, tmp_path, monkeypatch):
+    import gate
     import run_suite
+    import scorecard
+    from synthetic import SyntheticAdapter
 
     monkeypatch.setattr(run_suite, "SCENES_AT_ONCE", 3)
     done = run_suite.run(driven, "constant_velocity", runs=str(tmp_path))
@@ -444,3 +490,14 @@ def test_a_suite_is_driven_in_alpasim(driven, tmp_path, monkeypatch):
     expect(answers["speed"] == "passed" and {*answers.values()} == {"passed", "does not apply"}, f"the server that AlpaSim asks has not been checked: {answers}")
     expect(done["simulator_version"].startswith("alpasim_runtime ") and done["rows"][0]["simulator_version"] == done["simulator_version"], "version")
     expect(all(os.path.exists(os.path.join(done["folder"], r[k])) for r in done["rows"] for k in ("drive", "log")), "the logs are elsewhere")
+    # The scorecard can draw them. For all other tests, the drives are made up
+    rows, hit = dict.fromkeys(scorecard.WHO, run_suite.rows_of(done["folder"])), 0
+    for scene in gate.scenes(driven, done["rows"], done["rows"], "failed"):
+        for who in scorecard.WHO:
+            scene[who]["run"] = done["run_id"]
+        scene = scorecard._with_drawing(scene, driven, SyntheticAdapter(), str(tmp_path), rows)
+        expect("drawing" in scene and scene["drawing"]["others"], f"{scene['clip_id']}: {scene.get('no_drawing')}")
+        if scene["candidate"]["partner"]:
+            hit, apart = hit + 1, apart_at_the_end(scene["drawing"], scene["candidate"])
+            expect(-3 < apart <= 0.05, f"{scene['clip_id']}: {scene['candidate']['partner']} is {apart:.2f} m away when it is hit")
+    expect(hit == 3, f"{hit} of 3 collisions are drawn")

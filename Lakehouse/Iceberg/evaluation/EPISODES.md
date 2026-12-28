@@ -83,7 +83,8 @@ policy fails, not metric names.
 `eval.run`, `rollout` the repetition and `seed` what the policy was given. They are scored by
 `closed_loop.py`, not by AlpaSim: `score` and its parts `score_ttc`, `score_ep`, `score_hc` and `score_ec`, the
 driven `path`, and `outcome`, which can also be `no-progress` or `policy-fault`; both count as
-failed. A case without a result has a `reason` instead. `condition` is that of the clip. `scenario_id`
+failed. A case without a result has a `reason` instead. `condition` is the one that the suite of the run
+names for the clip, else the one in `nvidia_gold.episode`. `scenario_id`
 and `kind` are null, because `nvidia_gold.episode` does not list these episodes yet.
 
 ## Caveats
@@ -132,7 +133,8 @@ In a container that cannot read the dataset (no mount in `docker-compose.overrid
 builds the tables: each clip gets the condition that the newest file has for it. The job prints which
 of the two it did, how many clips are `unknown`, and how many had another condition in one of the
 files. The figure follows the same rules. `eval.rollout` takes its condition from
-`nvidia_gold.episode`, so step 3 has to follow step 2.
+`nvidia_gold.episode`, so step 3 has to follow step 2. The runs of `run_suite.py` keep the condition that
+their suite names.
 
 **Run by run.** Step 3 replaces the rows of the runs that it lands and leaves all others in
 `eval.rollout`. A run whose folder is gone therefore stays in the table until it is deleted there:

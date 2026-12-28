@@ -55,16 +55,20 @@ def read_columns(path, columns):
     return list(zip(*(t[c] for c in columns)))
 
 
+def measured_sky(sky, read=read_columns):
+    """clip_id -> sky brightness, from the file of sky_brightness_runner.py. Empty if no footage has been measured yet."""
+    try:
+        return dict(read(sky, ["clip_id", "sky_value"]))
+    except FileNotFoundError:
+        return {}
+
+
 def clip_conditions(clips, meta, sky, read=read_columns):
     """clip_id -> recording condition for each of `clips` (daylight.condition_label): from the
     measured sky where there is a value, else from the sun's position for the clip's country,
     month and hour. A clip that is not in the metadata is "unknown". Raises OSError when the
     metadata cannot be opened."""
-    try:
-        measured = dict(read(sky, ["clip_id", "sky_value"]))
-    except FileNotFoundError:
-        measured = {}           # no footage measured yet: the sun decides
-    out = dict.fromkeys(clips, "unknown")
+    measured, out = measured_sky(sky, read), dict.fromkeys(clips, "unknown")
     out.update((c, condition_label(h, m, co, measured.get(c)))
                for c, h, m, co in read(meta, ["clip_id", "hour_of_day", "month", "country"])
                if c in out)

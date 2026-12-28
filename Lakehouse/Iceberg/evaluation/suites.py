@@ -42,6 +42,7 @@ import sys
 from typing import List, Optional, Sequence
 
 import alpasim_scene
+import classes
 import closed_loop
 import evaluator
 from provenance import text_hash
@@ -209,6 +210,10 @@ def build(adapter, name: str, level: str, clips, *, title: str = "", horizon_s: 
              **({"horizon_s": horizon_s} if level == "open_loop" else {"takeover_s": takeover_s, "drive_s": drive_s}),
              **({"lead_s": lead_s} if release and level != "open_loop" else {}),
              "history_s": history_s, "clips": {}, "cases": [], "left_out": []}
+    try:
+        light = classes.conditions(adapter, clips)
+    except ValueError as error:
+        raise SuiteError(str(error)) from error
     for clip_id in _at_random(adapter, clips) if draw else clips:
         if draw and len(suite["clips"]) == draw:
             break
@@ -221,8 +226,9 @@ def build(adapter, name: str, level: str, clips, *, title: str = "", horizon_s: 
         drive = adapter.clip_info(clip_id).drive_id
         if drive is None:
             suite["note"] = NO_DRIVES
+        known = {"condition": light.get(clip_id), "traffic": clip.get("traffic"), "perception": clip.get("perception")}
         suite["clips"][clip_id] = {"drive": drive or clip_id, "situation": sc.meta.get("kind") or clip.get("why"),
-                                   "content": content(sc)}
+                                   **{k: v for k, v in known.items() if v is not None}, "content": content(sc)}
         suite["cases"] += cases
     if not suite["cases"] or draw and len(suite["clips"]) < draw:
         raise SuiteError(f"{len(suite['clips']) or 'none'} of {len(clips)} clips {'has' if len(suite['clips']) < 2 else 'have'} "
@@ -286,7 +292,7 @@ def cases_of(suite: dict) -> List[dict]:
     length = {k: suite[k] for k in ("horizon_s", "drive_s", "history_s") if k in suite}
     return [{"suite": suite["name"], "suite_sha256": suite["sha256"], "dataset": suite["dataset"],
              "level": suite["level"], **case, "drive_id": suite["clips"][case["clip_id"]]["drive"],
-             "situation": suite["clips"][case["clip_id"]]["situation"], **length} for case in suite["cases"]]
+             **{k: suite["clips"][case["clip_id"]].get(k) for k in classes.ASPECTS}, **length} for case in suite["cases"]]
 
 
 def _count(suite: dict) -> str:

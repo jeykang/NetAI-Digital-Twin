@@ -36,12 +36,21 @@ def test_a_skip_nobody_has_allowed_is_a_failure(tmp_path, line):
     expect(not passes("pyspark") and not passes(""), "a test that is switched off goes unseen")
 
 
-def test_what_needs_alpasim_is_run_where_it_is_installed():
-    """All other jobs may skip these tests. A file that is missing here would never run, and nobody would see it."""
+def _jobs():
     import yaml
 
-    workflow = yaml.safe_load((LAKEHOUSE.parents[1] / ".github/workflows/lakehouse-ci.yml").read_text(encoding="utf-8"))
-    run = " ".join(step.get("run", "") for step in workflow["jobs"]["proving-ground"]["steps"]).split()
+    return yaml.safe_load((LAKEHOUSE.parents[1] / ".github/workflows/lakehouse-ci.yml").read_text(encoding="utf-8"))["jobs"]
+
+
+def test_what_one_job_may_skip_another_one_has_to_run():
+    """Two jobs run all tests. What neither has: a clone with the whole history, and AlpaSim, for which there is a third."""
+    whole = [set(job["env"]["SKIPS_ALLOWED"].split("|")) for job in _jobs().values() if any("pytest tests/ " in step.get("run", "") for step in job["steps"])]
+    expect(len(whole) == 2 and set.intersection(*whole) == {"ALPASIM_PYTHON", "Git history"}, f"nobody runs what needs {set.intersection(*whole)}")
+
+
+def test_what_needs_alpasim_is_run_where_it_is_installed():
+    """All other jobs may skip these tests. A file that is missing here would never run, and nobody would see it."""
+    run = " ".join(step.get("run", "") for step in _jobs()["proving-ground"]["steps"]).split()
     need = {f"tests/audit/{path.name}" for path in (LAKEHOUSE / "tests/audit").glob("test_*.py")
             if "ALPASIM_PYTHON" in path.read_text(encoding="utf-8")} - {"tests/audit/test_ci.py"}
     expect(len(need) >= 3 and need <= set(run), f"not in the job proving-ground: {need - set(run)}")

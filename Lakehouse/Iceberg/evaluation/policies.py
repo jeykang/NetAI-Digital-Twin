@@ -27,7 +27,7 @@ import importlib
 import math
 from typing import Callable, List, Optional, Sequence, Tuple
 
-from scenario import Observation
+from scenario import ROUTE_LENGTH_M, ROUTE_POINTS, Observation
 
 
 class NoPlan(Exception):
@@ -157,7 +157,8 @@ class ReactiveIDM(Policy):
 
 
 class Way:
-    """A path of (x, y) points, addressed by the distance along it. It goes on straight at its end."""
+    """A path of (x, y) points, addressed by the distance along it. It goes on straight at both ends: what lies
+    before its first point has a distance below zero."""
 
     def __init__(self, points: Sequence[Tuple[float, float]]):
         self.points = [points[0]]
@@ -185,8 +186,9 @@ class Way:
         for i, ((ax, ay), heading) in enumerate(zip(self.points, self.headings)):
             c, s = math.cos(heading), math.sin(heading)
             ahead, aside = c * (x - ax) + s * (y - ay), c * (y - ay) - s * (x - ax)
-            last = i == len(self.headings) - 1
-            inside = max(0.0, ahead if last else min(ahead, self.along[i + 1] - self.along[i]))
+            inside = ahead if i == 0 else max(0.0, ahead)
+            if i < len(self.headings) - 1:
+                inside = min(inside, self.along[i + 1] - self.along[i])
             distance = math.hypot(ahead - inside, aside)
             if best is None or distance < best[0]:
                 best = (distance, self.along[i] + inside, aside, heading)
@@ -205,13 +207,14 @@ class Way:
 
 
 def follow_path(path: Sequence[Tuple[float, float]], speed: float, n_steps: int, dt_s: float, free: float,
-                obstacle: Callable[[float, float, float], Optional[Tuple[float, float]]]
-                ) -> List[Tuple[float, float]]:
+                obstacle: Callable[[float, float, float], Optional[Tuple[float, float]]],
+                end: float = math.inf) -> List[Tuple[float, float]]:
     """A plan along a path in the vehicle frame, for a vehicle at (0, 0) that faces along x.
 
     It steers for a point ahead on the path, as far away as it drives in a second, goes at most
     `free` and slower in bends, and keeps its distance to `obstacle(t, along, speed)`: (gap ahead
-    of the front bumper, speed) of whatever is in the way then, or None."""
+    of the front bumper, speed) of whatever is in the way then, or None. It stops at `end`, so far
+    along the path."""
     way, parts = Way(path), max(1, round(dt_s / 0.1))
     step, x, y, yaw, out = dt_s / parts, 0.0, 0.0, 0.0, []
     for k in range(n_steps * parts):
@@ -222,6 +225,9 @@ def follow_path(path: Sequence[Tuple[float, float]], speed: float, n_steps: int,
             gap, going = ahead
             wanted = 4.0 + max(0.0, 1.4 * speed + speed * (speed - going) / (2 * math.sqrt(1.5 * 2.5)))
             a -= 1.5 * (wanted / max(gap, 0.1)) ** 2
+        left = end - along
+        if speed * speed > 2 * 1.5 * left:                          # brake no harder than it has to
+            a = min(a, -min(2.5, speed * speed / (2 * left)) if left > 0 else -2.5)
         faster = max(0.0, speed + max(-7.0, a) * step)
         tx, ty = way.at(along + max(5.0, speed))
         dx, dy = tx - x, ty - y
@@ -235,8 +241,9 @@ def follow_path(path: Sequence[Tuple[float, float]], speed: float, n_steps: int,
 
 
 class RouteIDM(Policy):
-    """Follows the route, keeps its distance to what is in its lane, and lets those pass who will
-    be in it when it gets there. Everybody else is expected to go on as they do now.
+    """Follows the route to its end and stops there, keeps its distance to what is in its lane, and lets those
+    pass who will be in it when it gets there. Everybody is expected to go on as they do now, but for those behind
+    it in its lane: they have to keep their distance, and it does not brake for them.
 
     The strongest of the policies here that learn nothing, and the only one that can drive
     through a bend in closed loop: the others know the road from what the vehicle did so far."""
@@ -246,7 +253,7 @@ class RouteIDM(Policy):
     BEFORE_S, AFTER_S = 1.5, 1.0    # nobody may be in the lane so long before and after it passes
 
     def plan(self, obs):
-        if not obs.route:
+        if obs.route is None:
             raise ValueError("route_idm needs a route")
         e = obs.ego_state
         c, s = math.cos(e.yaw), math.sin(e.yaw)
@@ -254,9 +261,20 @@ class RouteIDM(Policy):
         def turn(x, y):
             return c * x + s * y, c * y - s * x
 
-        way = Way([turn(x - e.x, y - e.y) for x, y in obs.route])
+        way = Way([turn(x - e.x, y - e.y) for x, y in obs.route] or [(0.0, 0.0)])
+        past = [(0.0, 0.0)]
+        for q in reversed(obs.ego_history):
+            place = turn(q.x - e.x, q.y - e.y)
+            if math.dist(place, past[-1]) >= 2.0:
+                past.append(place)
+        road = Way([*past[:0:-1], *way.points])             # the way it has come, and the route
+        so_far = road.along[-1] - way.along[-1]
+        end = math.inf
+        if len(obs.route) < ROUTE_POINTS:                   # it ends, somewhere before the next point would have been
+            end = sum(map(math.dist, obs.route, obs.route[1:])) + (ROUTE_LENGTH_M / ROUTE_POINTS / 2 if obs.route else 0.0)
         speed = math.hypot(e.vx, e.vy)
-        others = []
+        front = obs.ego_center + obs.ego_length / 2
+        others, bumper = [], way.locate(0.0, 0.0)[0] + front
         for track in obs.agent_history.values():
             b = track[-1]
             if obs.t0_us - b.t_us > ReactiveIDM.MAX_BOX_AGE_US:
@@ -264,14 +282,16 @@ class RouteIDM(Policy):
             before = next((q for q in reversed(track[:-1]) if b.t_us - q.t_us >= 300_000), track[0])
             age = max(1e-3, (b.t_us - before.t_us) / 1e6)
             vx, vy = turn((b.x - before.x) / age, (b.y - before.y) / age)
-            along, aside, heading = way.locate(*turn(b.x - e.x, b.y - e.y))
+            along, aside, heading = road.locate(*turn(b.x - e.x, b.y - e.y))
+            along -= so_far
             across = b.yaw - e.yaw - heading
             cos_, sin_ = abs(math.cos(across)), abs(math.sin(across))
+            half = (cos_ * b.length + sin_ * b.width) / 2
+            room = (sin_ * b.length + cos_ * b.width) / 2 + obs.ego_width / 2 + self.HALF_LANE_M
+            if along + half < bumper and abs(aside) < room:
+                continue                                    # follows the vehicle
             others.append((along, aside, vx * math.cos(heading) + vy * math.sin(heading),
-                           vy * math.cos(heading) - vx * math.sin(heading),
-                           (cos_ * b.length + sin_ * b.width) / 2,
-                           (sin_ * b.length + cos_ * b.width) / 2 + obs.ego_width / 2 + self.HALF_LANE_M))
-        front = obs.ego_center + obs.ego_length / 2
+                           vy * math.cos(heading) - vx * math.sin(heading), half, room))
 
         def obstacle(t, along, going):
             closest = None
@@ -288,7 +308,7 @@ class RouteIDM(Policy):
             return closest
 
         fastest = max(math.hypot(q.vx, q.vy) for q in obs.ego_history)
-        return follow_path(way.points, speed, obs.n_steps, obs.dt_s, max(self.FREE_MPS, fastest), obstacle)
+        return follow_path(way.points, speed, obs.n_steps, obs.dt_s, max(self.FREE_MPS, fastest), obstacle, end)
 
 
 class ReplayHuman(Policy):

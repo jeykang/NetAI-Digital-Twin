@@ -177,25 +177,58 @@ def test_a_plan_that_cuts_into_a_vehicle_beside_it_is_to_blame(evaluation):
 def test_who_crosses_behind_the_ego_is_told_from_who_hits_its_side(evaluation, length, width):
     from metrics import mf_pdms
 
-    standing = _plan([(0.0, 0.0)] * 8)
-    # so much of the ego's side, from the rear bumper on, is in the way of the other one
-    for in_its_way, counts in ((0.1, False), (0.25, False), (0.35, True), (0.9, True), (2.0, True)):
-        for side in (-1, 1):
-            crossing = _car("crossing", REAR + in_its_way - width / 2, y=lambda t: side * (20.0 - 10.0 * t),
-                            yaw=-side * math.pi / 2, length=length, width=width)
-            got = mf_pdms(standing, standing, [_start()], crossing, *CAR, center=1.4)
-            expect(got["nc"] == float(not counts) and got["ttc"] == float(not counts),
-                   f"{in_its_way} m of the ego's side are in its way: {got}")
+    for speed in (0.1, 0.0):                                # it creeps, or it stands
+        plan = _plan([(speed * (k + 1) / 2, 0.0) for k in range(8)])
+        # so much of the ego's side, from the rear bumper on, is in the way of the other one
+        for in_its_way, counts in ((0.1, False), (0.25, False), (0.35, True), (0.9, True), (2.0, True)):
+            for side in (-1, 1):
+                crossing = _car("crossing", lambda t: REAR + in_its_way - width / 2 + speed * t,
+                                y=lambda t: side * (20.0 - 10.0 * t), yaw=-side * math.pi / 2, length=length, width=width)
+                got = mf_pdms(plan, plan, [_start()], crossing, *CAR, center=1.4)
+                good = float(not (counts and speed))
+                expect(got["nc"] == good and got["ttc"] == good,
+                       f"{speed} m/s, and {in_its_way} m of the ego's side are in its way: {got}")
 
 
 def test_a_motorbike_that_is_under_the_ego_within_one_step_hits_its_side(evaluation):
     """At 25 m/s it is 2.5 m beside the ego, and a tenth of a second later straight behind its pose."""
     from metrics import mf_pdms
 
-    standing = _plan([(0.0, 0.0)] * 8)
-    crossing = _car("crossing", REAR + 0.5, y=lambda t: 50.0 - 25.0 * t, yaw=-math.pi / 2, length=2.2, width=0.8)
-    got = mf_pdms(standing, standing, [_start()], crossing, *CAR, center=1.4)
+    creeping = _plan([(0.05 * (k + 1), 0.0) for k in range(8)])
+    crossing = _car("crossing", lambda t: REAR + 0.5 + 0.1 * t, y=lambda t: 50.0 - 25.0 * t, yaw=-math.pi / 2,
+                    length=2.2, width=0.8)
+    got = mf_pdms(creeping, creeping, [_start()], crossing, *CAR, center=1.4)
     expect(got["nc"] == 0.0 and got["ttc"] == 0.0, f"{got}")
+
+
+@pytest.mark.parametrize("length, width, across", [(1.8, 0.6, True), (4.5, 1.9, True), (1.8, 0.6, False)],
+                         ids=["bicycle from the side", "car from the side", "bicycle from the front"])
+def test_who_runs_into_a_standing_ego_is_to_blame(evaluation, length, width, across):
+    """A replayed road user cannot stop for a vehicle that has let it pass. nuPlan and NAVSIM have the same rule."""
+    from metrics import mf_pdms
+
+    front = 1.4 + CAR[0] / 2
+
+    def judged(way, at):                                    # contact after `at` seconds, a little earlier or later
+        plan = _plan([(way((k + 1) / 2), 0.0) for k in range(8)])
+        if across:
+            other = _car("other", way(at) + front - 1.0, y=lambda t: 4.0 * (at - t) + CAR[1] / 2 + length / 2, yaw=-math.pi / 2,
+                         length=length, width=width)
+        else:
+            other = _car("other", lambda t: way(at) + front + length / 2 + 4.0 * (at - t), y=0.5, yaw=math.pi,
+                         length=length, width=width)
+        got = mf_pdms(plan, plan, [_start()], other, *CAR, center=1.4)
+        return got["nc"], got["ttc"]
+
+    def stops(t):                                           # from 5 m/s, within two seconds
+        return 5.0 * min(t, 2.0) - 1.25 * min(t, 2.0) ** 2
+
+    expect(judged(stops, 3.55) == (1.0, 1.0), f"it has long been standing: {judged(stops, 3.55)}")
+    expect(judged(stops, 2.35) == (1.0, 0.0), f"it has stopped in the last moment: {judged(stops, 2.35)}")
+    expect(judged(stops, 1.25) == (0.0, 0.0), f"it is still rolling: {judged(stops, 1.25)}")
+    expect(judged(lambda t: max(0.0, t - 2.0), 3.25) == (0.0, 0.0), "it stood, and drove off just then")
+    expect(judged(lambda t: 0.024 * t, 3.55) == (1.0, 1.0), "a drift that nobody would call driving")
+    expect(judged(lambda t: 0.1 * t, 3.55) == (0.0, 0.0), "it creeps")
 
 
 FOLLOWERS = [(4.5, 1.9, 0.0, 8), (12.0, 2.5, 0.0, 8), (12.0, 2.5, 1.0, 8), (18.0, 2.55, 0.0, 15),
@@ -256,7 +289,7 @@ def test_the_ego_box_lies_around_the_vehicle(evaluation):
 
     ego = [EgoState(i * S // 10, 0.0, 0.0, 0.0, 0.0, 0.0) for i in range(200)]
     whole = range(0, 200)
-    policy = types.SimpleNamespace(name="standing", plan=lambda obs: [(0.0, 0.0)] * obs.n_steps)
+    policy = types.SimpleNamespace(name="creeping", plan=lambda obs: [(0.05 * (k + 1), 0.0) for k in range(obs.n_steps)])
 
     def score(agents):
         return evaluator.evaluate_scenario(policy, Scenario(

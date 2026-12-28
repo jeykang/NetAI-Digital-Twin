@@ -9,7 +9,7 @@ The others drive as they did in the recording: they do not react. AlpaSim has a 
 
 A drive ends in one of these, whichever comes first (`outcome`):
 
-  collision      the vehicle runs into somebody. Contacts from behind do not count, as in open loop
+  collision      the vehicle runs into somebody. Contacts from behind and while it stands do not count, as in open loop
   off-road       its box crosses the edge of the road, where the dataset says where that is
   policy-fault   the policy raises an error or returns no usable plan (`fault`, one of evaluator.REASONS)
   no-progress    by the end it has covered less than a fifth of the distance of the recorded driver
@@ -52,6 +52,9 @@ WINDOW_S, WINDOW_STEP_S = 4.0, 0.5      # the windows are scored like a decision
 # nuPlan's rule: a planner that covers less than this part of the expert's way does not make progress.
 MIN_PROGRESS = 0.2
 MIN_RECORDED_M = 5.0                    # unless the recorded driver has hardly moved
+# At most so many drives at a time. Each keeps a core busy with its controller. Two of them share a process of
+# AlpaSim's, but another one only pays when it gets so many drives to do.
+PARALLEL, DRIVES_PER_PROCESS = 8, 20
 # How a drive is served, and the word for it in an episode_id (episodes.py).
 SERVING_MODE = {"tracks": "closedloop-tracks", "standin": "closedloop-standin"}
 
@@ -234,10 +237,12 @@ def drives(adapter, cases: Sequence[dict], *, policy: str, folder: str, drive_s:
                      "policy_start_us": alpasim_scene.policy_start_us(sc, case["takeover_us"])})
     if not todo:
         return
+    parallel = parallel or min(PARALLEL, os.cpu_count() or 1)
     job = {"run": run, "folder": folder, "scenes": os.path.join(folder, "scenes"), "policy": policy, "cases": todo,
            "cameras": [{"logical_id": n, "width": w, "height": h} for n, (w, h) in lens.items()], "image_format": "png",
            "send_recording": send_recording, "warmup_steps": round(warmup_s * 10), "steps": round(drive_s * 10),
-           "parallel": parallel or min(4, os.cpu_count() or 1), "scorers": 2 if alpasim_scores else 0}
+           "parallel": parallel, "processes": min(math.ceil(parallel / 2), math.ceil(len(todo) / DRIVES_PER_PROCESS)),
+           "scorers": 2 if alpasim_scores else 0}
     draw = started("the stand-in renderer", [sys.executable, os.path.join(HERE, "stand_in.py"), "--dataset", adapter.name,
                                              *(["--camera-set", camera_set] if camera_set else [])],
                    log=os.path.join(folder, "renderer.log")) if cameras and renderer is None else (

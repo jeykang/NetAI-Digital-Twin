@@ -76,12 +76,18 @@ def register(terms: dict, folder: str, what: str) -> dict:
 
 # ── the runs ─────────────────────────────────────────────────────────────────────────────
 
-def run(out: dict, what: str, role: str, policy: str, suite: dict, **how) -> dict:
-    """run_suite.run. The verdict `out` gets to know which run this is and what it says about itself."""
-    done = run_suite.run(suite, policy, **how)
+def run(out: dict, what: str, role: str, policy: str, suite: dict, undrivable: Dict[str, str], **how) -> dict:
+    """run_suite.run. The verdict `out` gets to know which run this is and what it says about itself. `undrivable` gets to know what the
+    simulator cannot finish with the recorded driver, and nobody else drives that."""
+    done = run_suite.run(suite, policy, undrivable=undrivable, **how)
     out["runs"][role] = done["run_id"]
+    never = {row["episode_id"]: row["detail"] for row in done["rows"] if row["reason"] == "undrivable"}
+    undrivable.update(never)
     of = f"{suite['name']}: " if what == "comparison" else ""       # which of its two suites a remark is about
     remarks = [*(f"{policy}: {x}" for x in done["remarks"]), *(of + x for x in done["checks"]["dataset"]["remarks"])]
+    if never:
+        remarks.append(f"{of}the simulator cannot finish {len(never):,} of {len(suite['cases']):,} cases, not even with the recorded driver, and "
+                       f"nobody is judged by them. It says of the first one: {next(iter(never.values()))}")
     out["remarks"] += [r for r in remarks if r not in out["remarks"]]
     if not done["complete"]:
         raise Stop(f"the run of {policy} on {suite['name']} is incomplete ({done['missing']}). Start the {what} again "
@@ -90,12 +96,15 @@ def run(out: dict, what: str, role: str, policy: str, suite: dict, **how) -> dic
 
 
 def unfit(recorded: dict, suite: dict, say, of: str = "") -> FrozenSet[str]:
-    """The cases in which even the recorded driver fails, by which no policy is judged. With many of them, the evaluation is at fault."""
-    found, n = frozenset(row["episode_id"] for row in recorded["rows"] if row["failed"]), len(suite["cases"])
-    say(f"  recorded driver   fails in {len(found)} of {n} cases{of}" + (", which are left out" if found else ""))
+    """The cases by which no policy is judged: even the recorded driver fails in them, or the simulator cannot finish them even with it.
+    With many of them, the evaluation is at fault."""
+    failed, never = (frozenset(row["episode_id"] for row in recorded["rows"] if of_those(row)) for of_those in (
+        lambda row: row["failed"], lambda row: row["reason"] == "undrivable"))
+    n, found = len(suite["cases"]), failed | never
+    said = f"fails in {len(failed)} of {n} cases{of}" + (f", and the simulator cannot finish {len(never)}" if never else "")
+    say(f"  recorded driver   {said}" + (", which are left out" if found else ""))
     if len(found) > RECORDED_MAY_FAIL * n:
-        raise Stop(f"the recorded driver fails in {len(found)} of {n} cases{of}: something is wrong with the suite or with the "
-                   "simulation, and no policy can be judged by it")
+        raise Stop(f"the recorded driver {said}: something is wrong with the suite or with the simulation, and no policy can be judged by it")
     return found
 
 

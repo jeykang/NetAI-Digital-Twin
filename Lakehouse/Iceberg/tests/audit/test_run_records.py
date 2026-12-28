@@ -102,7 +102,7 @@ def test_no_reason_is_left_without_a_test(evaluation):
     here = {"withdrawn", "load_failed", "no_data", "no_actor_labels", "no_actors", "too_short", "clip_failed",
             "no_images", "plan_failed", "no_plan", "short_plan", "bad_plan", "score_failed", "no_history",
             "not_covered"}
-    here |= {"simulation_failed"}               # in test_closed_loop.py
+    here |= {"simulation_failed", "undrivable"}               # in test_closed_loop.py and test_run_suite.py
     expect(set(evaluator.REASONS) == here, f"new or gone: {set(evaluator.REASONS) ^ here}")
     expect(evaluator.ERRORS | evaluator.POLICY_FAULTS <= here, "a group names a reason that does not exist")
 
@@ -173,7 +173,7 @@ def test_a_row_names_what_made_it(run):
         expect(row["code_sha"] == code["code_sha"] and row["code_sha256"] == code["code_sha256"], f"{row}")
         expect(row["machine"] == provenance.machine()["machine"] and row["machine"], f"{row}")
         expect(started <= row["evaluated_at"] <= provenance.now(), f"{row['evaluated_at']}")
-        expect(row["evaluator_version"] == 2 and row["checkpoint_sha256"] is None, f"{row}")
+        expect(row["evaluator_version"] == 3 and row["checkpoint_sha256"] is None, f"{row}")
     expect(meta["command"][1:3] == ["--dataset", "synthetic"], f"{meta['command']}")
 
 

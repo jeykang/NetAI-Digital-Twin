@@ -14,7 +14,17 @@ What differs from the clip (AlpaSim 0.224.0, commit ALPASIM_COMMIT):
     between a car on a hill and boxes at height zero.
   * The path goes on after the clip, along the route. AlpaSim makes the route that it sends to a
     policy from the recorded path. Ending it with the clip would tell every policy where the recorded
-    driver stopped. The points after the clip carry times at which nobody drives any more.
+    driver stopped.
+  * It has at most 16 poses a second. AlpaSim takes the speed and the acceleration at the takeover from
+    the path, and smooths it over about two poses, however close they are. Argoverse 2 has 170 a second,
+    each a centimetre or two off. From these it got accelerations that were wrong by 5 m/s2 in the median
+    of 147 clips and by up to 28, and the vehicle began with a kick. Now they are wrong by 0.4 at most.
+  * It goes on as evenly as in the clip, because AlpaSim smooths more the longer a path lasts for the
+    number of its poses. With a pause before the points of the route, a drive in data with ten poses a
+    second began up to 0.8 m/s too slow, because the recorded driver was about to brake.
+  * It never turns back after the clip. AlpaSim refuses a path that does (turns_back), so it stops
+    before that. Where the recorded driver reverses within the clip, nothing can be done about it, and
+    suites.py leaves the clip out.
   * Nobody disappears for a while. Where a track has a gap, AlpaSim moves its owner in a straight
     line from one box to the next. In open loop, they are gone from 0.2 s after the one box until
     0.2 s before the next (metrics.agent_at). Before its first box and after its last one, nobody is
@@ -30,19 +40,26 @@ import math
 import uuid
 import zipfile
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import List, Optional, Sequence, Tuple
+
+import numpy as np
 
 import provenance
-from scenario import ROUTE_LENGTH_M, ROUTE_POINTS, Scenario, route_ahead
+from scenario import ROUTE_LENGTH_M, ROUTE_POINTS, EgoState, Scenario, route_ahead
 
 ALPASIM_COMMIT = "8f5b8941db56cf3aaaa6bfdb5f5a565ed35fc90d"     # what this was written and tried with
 HEIGHT_M = 1.6                  # of every box, since no dataset here says. Nobody asks for it either
 EARLIEST_US = 1_000_000
+APART_US = 60_000               # between two poses of the vehicle, at least
 # How far the path goes on after the clip: the route that a policy gets, and what a policy can be
 # ahead of the recorded driver by the end of a drive.
 ONWARD_M = 200.0
 ONWARD_SPACING_M = 2.0
-NOBODY_DRIVES_US = 100_000_000
+# The recorded driver as a policy (replay_human) plans less far ahead than this. For as long, the path
+# is what has been recorded after the clip or, if there is nothing, the place where the recording ends.
+PLANS_US = 5_000_000
+# When a path turns back (turns_back). AlpaSim's limit is 150 degrees.
+THINNED_TO_M, MAX_TURN_DEG = 0.2, 145.0
 
 
 @dataclass(frozen=True)
@@ -71,23 +88,88 @@ def span_us(sc: Scenario) -> Tuple[int, int]:
                                default=sc.ego[0].t_us)
 
 
+def _apart(ego: Sequence[EgoState]) -> List[EgoState]:
+    """The first of these poses, and then always the next one that is APART_US later."""
+    kept: List[EgoState] = []
+    for e in ego:
+        if not kept or e.t_us - kept[-1].t_us >= APART_US:
+            kept.append(e)
+    return kept
+
+
+def recorded(sc: Scenario) -> List[EgoState]:
+    """The poses that the scene has of the clip: the first and the last one within span_us(), and _apart() in between."""
+    until = span_us(sc)[1]
+    clip = [e for e in sc.ego if e.t_us <= until]
+    kept = _apart(clip)
+    if kept[-1].t_us < until:
+        kept[max(1, len(kept) - 1):] = [next(e for e in clip if e.t_us == until)]
+    return kept
+
+
+def turns_back(points: Sequence[Tuple[float, float]]) -> Optional[int]:
+    """The first of these points at which AlpaSim would find that the path turns back on itself, or None.
+
+    It makes the route from points of the path that are at least THINNED_TO_M apart, and refuses the scene
+    if three of them turn by more than 150 degrees (RouteGenerator). Which points it takes depends on where
+    the drive begins. Here it may begin at any of them, and turn a little less, because AlpaSim rounds."""
+    at = np.asarray(points, dtype=float).reshape(-1, 2)
+    then = np.full(len(at), -1)                         # the next point that is far enough from each
+    near = np.arange(len(at))
+    for ahead in range(1, len(at)):
+        near = near[near + ahead < len(at)]
+        if not len(near):
+            break
+        far = np.hypot(*(at[near + ahead] - at[near]).T) >= THINNED_TO_M
+        then[near[far]] = near[far] + ahead
+        near = near[~far]
+    first = np.flatnonzero(then >= 0)
+    first = first[then[then[first]] >= 0]
+    second, third = then[first], then[then[first]]
+    a, b = at[second] - at[first], at[third] - at[second]
+    back = third[(a * b).sum(axis=1) < math.cos(math.radians(MAX_TURN_DEG)) * np.hypot(*a.T) * np.hypot(*b.T)]
+    return int(back.min()) if len(back) else None
+
+
 def _path(sc: Scenario) -> Tuple[List[tuple], int]:
     """[(t_us, x, y, yaw)] of the vehicle, and how many of them belong to span_us(). What has been
     recorded after that is the best route there is, and the route of the dataset the next best."""
-    until = span_us(sc)[1]
-    path = [(e.t_us, e.x, e.y, e.yaw) for e in sc.ego if e.t_us <= until]
-    n, onward = len(path), 0.0
-    for e in sc.ego[n:]:
-        step = math.dist(path[-1][1:3], (e.x, e.y))
-        if step >= ONWARD_SPACING_M and onward < ONWARD_M:
-            path.append((e.t_us, e.x, e.y, e.yaw))
-            onward += step
-    if sc.route and onward < ONWARD_M:
+    clip = recorded(sc)
+    until, n = clip[-1].t_us, len(clip)
+    after = _apart([clip[-1], *(e for e in sc.ego if e.t_us > until)])[1:]
+    path = [(e.t_us, e.x, e.y, e.yaw) for e in clip]
+    every = max(1, (path[-1][0] - path[0][0]) // max(1, n - 1))
+    close = next((i for i in range(n - 1, -1, -1) if math.dist(path[i][1:3], path[-1][1:3]) > 1.0), 0)
+
+    def go_on(points: List[tuple]) -> bool:
+        """Add these to the path, but none from where it would turn back. Were they all added?"""
+        known = path[close:]                            # turns_back() does not need more of it
+        back = turns_back([p[1:3] for p in known + points])
+        path.extend(points if back is None else points[:max(0, back - len(known))])
+        return back is None
+
+    def onward() -> float:
+        return sum(math.dist(a[1:3], b[1:3]) for a, b in zip(path[n - 1:], path[n:]))
+
+    soon = [(e.t_us, e.x, e.y, e.yaw) for e in after if e.t_us <= until + PLANS_US]
+    later = after[len(soon):] if go_on(soon) else []
+    while path[-1][0] < until + PLANS_US:
+        path.append((path[-1][0] + every, *path[-1][1:]))
+    more, last, so_far = [], path[-1], onward()
+    for e in later:
+        step = math.dist(last[1:3], (e.x, e.y))
+        if step >= ONWARD_SPACING_M and so_far < ONWARD_M:
+            last, so_far = (last[0] + every, e.x, e.y, e.yaw), so_far + step
+            more.append(last)
+    go_on(more)
+    if sc.route and onward() < ONWARD_M:
         spacing = ROUTE_LENGTH_M / (ROUTE_POINTS - 1)
-        points = route_ahead(sc.route, *path[-1][1:3], n_points=round((ONWARD_M - onward) / spacing) + 1)
-        for k, (x, y) in enumerate(points[1:]):         # the first one is beside the vehicle
-            _, x0, y0, _ = path[-1]
-            path.append((sc.ego[-1].t_us + NOBODY_DRIVES_US + k * 1_000_000, x, y, math.atan2(y - y0, x - x0)))
+        points = route_ahead(sc.route, *path[-1][1:3], n_points=round((ONWARD_M - onward()) / spacing) + 1)
+        more, last = [], path[-1]
+        for x, y in points[1:]:                         # the first one is beside the vehicle
+            last = (last[0] + every, x, y, math.atan2(y - last[2], x - last[1]))
+            more.append(last)
+        go_on(more)
     return path, n
 
 

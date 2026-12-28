@@ -247,10 +247,14 @@ def match(p: dict, d: dict, level: str) -> dict:
         cannot.append("the simulator has no lidar")
     elif needs["lidar"] and not d["lidar"]:
         cannot.append("the dataset has no lidar")
-    cannot += [f"the dataset has no {what}" for key, what in WORDS.items() if needs[key] and not d[key]]
+    # In closed loop, the simulator makes a route of the path of the recorded driver (alpasim_scene.py)
+    recorded = needs["route"] and not d["route"] and level != "open_loop"
+    cannot += [f"the dataset has no {what}" for key, what in WORDS.items() if needs[key] and not d[key] and not (recorded and key == "route")]
     remarks = [text for name, text in p["seen"].items() if name == d["name"]]
     if cannot:
         return {"answer": CANNOT, "reasons": cannot, "remarks": remarks, "converted": {}, "sensors": []}
+    if recorded:
+        remarks.append("its route is the path of the recorded driver, since the dataset has none")
     same = needs["camera_set"] == d["camera_set"]
     adapted = [*(_made_from(name, view) for name, view in converted.items()
                  if not (same and [part["camera"] for part in view["from"]] == [name])), *p["adapted"]]

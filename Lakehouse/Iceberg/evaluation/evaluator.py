@@ -42,7 +42,9 @@ DT_S = float(os.environ.get("EVAL_DT_S", "0.5"))
 #      lidar cloud is in the vehicle frame, a frame that cannot be decoded is an error,
 #      no longer a black image; reactive_idm ignores boxes older than 0.2 s and measures
 #      the gap from the front bumper
-EVALUATOR_VERSION = 2
+#   3  metrics: whoever runs into the ego while it stands counts neither as a collision nor
+#      for the time to one. A replayed road user cannot stop for a vehicle that has let it pass
+EVALUATOR_VERSION = 3
 # A decision the policy or the metrics cannot handle is skipped, not fatal. But this
 # many failures before a single clip has been scored means the policy itself is
 # broken, and the run stops with the error instead of grinding through every clip.
@@ -69,6 +71,7 @@ REASONS = {
     "bad_plan": "the policy returned something else than numbers",
     "score_failed": "the metrics raised an error",
     "simulation_failed": "the simulator could not finish the drive",
+    "undrivable": "the simulator cannot finish the drive, not even with the recorded driver",
 }
 # The ones that say that the policy or the evaluation is broken, and the ones that are the
 # policy's own doing: leaving these out of a comparison would reward a policy for failing where

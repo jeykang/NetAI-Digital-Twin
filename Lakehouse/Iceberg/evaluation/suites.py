@@ -16,7 +16,8 @@ so the cases are chosen once, for all policies, and kept in suites/<name>.json:
   * Every case begins at a recorded pose. Between two poses, the start of a plan and the start of the
     recorded path would be different places.
   * A closed-loop case is left out, with the reason, when the recorded drive itself fails in it. If the
-    driver hits somebody's box, no policy can be blamed for it.
+    driver hits somebody's box, no policy can be blamed for it. It is also left out when the recorded
+    driver reverses: AlpaSim makes the route from the recorded path, and refuses one that turns back.
   * `content` of a clip is a hash of its poses, boxes, route, road edges and cameras, not of its
     images. The runner refuses a clip that has changed, and a list that does not match its `sha256`.
   * `drive` is the recording that a clip was cut from. Clips of one drive resemble each other, so the
@@ -52,7 +53,8 @@ from scenario import Scenario
 HERE = os.path.dirname(os.path.abspath(__file__))
 FOLDER = os.path.join(HERE, "suites")
 REASONS = {**evaluator.REASONS, "recorded_failure": "the recorded drive itself fails here",     # not to take a clip
-           "early_peak": "the heaviest traffic comes too early in the clip"}
+           "early_peak": "the heaviest traffic comes too early in the clip",
+           "turns_back": "the recorded driver reverses, and AlpaSim makes no route of such a path"}
 # The longest plan of a policy with a sheet is 6.4 s, the longest history 3.5 s of images.
 HORIZON_S, HISTORY_S = 6.4, 3.5
 LEAD_S = 3.0        # from the takeover to the heaviest traffic, at least: time to notice it and to react
@@ -141,6 +143,11 @@ def _takeover(sc: Scenario, suite: dict, peak_us: Optional[int] = None):
     why = missing(start)
     if why:
         return "not_covered", why
+    first = _pose_before(sc, start - round(suite["history_s"] * 1e6))
+    poses = [e for e in alpasim_scene.recorded(sc) if e.t_us >= first]
+    back = alpasim_scene.turns_back([(e.x, e.y) for e in poses])
+    if back is not None:
+        return "turns_back", f"{(poses[back].t_us - sc.ego[0].t_us) / 1e6:.1f} s after its start"
     end = start + round(suite["drive_s"] * 1e6)
     path = [[t, e.x, e.y, e.yaw] for t in range(start, end + 1, closed_loop.STEP_US) for e in (sc.ego_at(t),)]
     recorded = closed_loop.score_drive(sc, start, suite["drive_s"], path)

@@ -53,7 +53,7 @@ Of several reasons the table names one. `registry.py check` lists them all.
 | `image_follower_nuplan` | cannot run: it knows drawings, not photographs | cannot run: it drives by images | cannot run: nothing here can draw this dataset's scenes yet |
 | `reactive_idm` | runs | runs | cannot run: nothing here can draw this dataset's scenes yet |
 | `replay_human` | runs | runs | cannot run: nothing here can draw this dataset's scenes yet |
-| `route_idm` | cannot run: the dataset has no route | cannot run: the dataset has no route | cannot run: nothing here can draw this dataset's scenes yet |
+| `route_idm` | cannot run: the dataset has no route | runs | cannot run: nothing here can draw this dataset's scenes yet |
 | `stationary` | runs | runs | cannot run: nothing here can draw this dataset's scenes yet |
 | `alpamayo2_super` | runs | cannot run: it drives by images | cannot run: nothing here can draw this dataset's scenes yet |
 | `alpamayo_1_5` | runs | cannot run: it drives by images | cannot run: nothing here can draw this dataset's scenes yet |

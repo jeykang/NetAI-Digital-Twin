@@ -22,8 +22,10 @@ run.json.
 
 A case is over when it has a score, or when the policy itself has failed in it: an error or no usable plan
 counts as failed, with the score 0, because leaving it out would reward it. A clip that the dataset has withdrawn is
-left out. Whatever else keeps a case from being scored (`reason`) says nothing about the policy: the case is tried
-again next time, and until then the run is incomplete and the exit code is 1.
+left out. Whatever else keeps a case from being scored (`reason`) says nothing about the policy, and the case is tried
+again: at once if there are few of them (A_FEW), else next time. Until then the run is incomplete and the exit code is 1.
+A case that the simulator cannot finish with the recorded driver either is over as well. A gate or a comparison, which
+lets the recorded driver go first, leaves it out for everybody.
 """
 from __future__ import annotations
 
@@ -59,6 +61,9 @@ HORIZON_S, STEP_S = 4.0, 0.5            # of a plan in open loop, unless the pol
 # So many errors of a policy without a single plan mean that it is not set up right.
 ABORT_AFTER = 10
 SCENES_AT_ONCE = 200                    # in closed loop. AlpaSim starts anew for every batch, which takes about 15 s
+# If more than this share of the cases got no score, something is wrong that has to be mended first. Nothing is tried again at once then.
+A_FEW = 0.05
+FOR_GOOD = frozenset({"withdrawn", "undrivable"})       # why a case never gets a score
 
 NUMBERS, POINTS = "float64", "list<list<float64>>"
 COMMON = {"run_id": "string", "suite": "string", "dataset": "string", "level": "string", "policy": "string",
@@ -223,7 +228,7 @@ def _closed_loop(suite: dict, sheet: dict, address: str, todo: List[dict], folde
 
 
 def _over(row: dict) -> bool:
-    return row["failed"] is not None or row["reason"] == "withdrawn"
+    return row["failed"] is not None or row["reason"] in FOR_GOOD
 
 
 def _fault(row: dict) -> Optional[str]:
@@ -304,11 +309,13 @@ def summary(rows: Sequence[dict]) -> dict:
 
 def run(suite: dict, policy: str, *, seeds: int = 1, horizon_s: Optional[float] = None, step_s: Optional[float] = None,
         workers: int = 1, parallel: Optional[int] = None, runs: str = RUNS, policy_python: Optional[str] = None,
-        policy_at: Optional[str] = None, alpasim_python: Optional[str] = None, registration: Optional[str] = None) -> dict:
+        policy_at: Optional[str] = None, alpasim_python: Optional[str] = None, registration: Optional[str] = None,
+        undrivable: Optional[Dict[str, str]] = None) -> dict:
     """Run a policy on a suite, or what is missing of the run. Returns run.json as a dict, and in it as well the
     `folder` and the `rows`, one per case and seed in the order of the suite.
 
-    `registration` is the hash of a gate that was registered before this run (gate.py)."""
+    `registration` is the hash of a gate that was registered before this run (gate.py). `undrivable` are the episodes that
+    the simulator could not finish with the recorded driver, and why. Nobody else is asked to drive them."""
     sheet, level = registry.policy(policy), suite["level"]
     found, asked = suited(suite, sheet), plan_length(suite, sheet, horizon_s, step_s)
     if sheet["seeded"] is None:
@@ -341,7 +348,7 @@ def run(suite: dict, policy: str, *, seeds: int = 1, horizon_s: Optional[float] 
                     _keep_log(log, os.path.join(folder, "policy.log"))
                 return _run(suite, sheet, found, checks, asked, identity, run_id, folder, code, about,
                             registry.with_own_cameras(asker, sheet, found["converted"]), address, level, seeds,
-                            workers=workers, parallel=parallel, python=alpasim_python)
+                            workers=workers, parallel=parallel, python=alpasim_python, undrivable=undrivable or {})
     finally:
         if os.path.exists(log):
             os.remove(log)
@@ -355,14 +362,18 @@ def _keep_log(log: str, kept: str):
 
 
 def _run(suite, sheet, found, checks, asked, identity, run_id, folder, code, about, asker, address, level, seeds, *, workers,
-         parallel, python) -> dict:
+         parallel, python, undrivable) -> dict:
     cases = [{**case, "seed": seed, "policy_seed": derive_seed(seed, case["episode_id"]),
               "drive_id": suite["clips"][case["clip_id"]]["drive"], "situation": suite["clips"][case["clip_id"]]["situation"]}
              for seed in range(1, seeds + 1) for case in suite["cases"]]
     rows = rows_of(folder)
     if not any(row["failed"] is not None and not _fault(row) for row in rows.values()):
         rows = {}                       # the policy never worked here, so nothing it did wrong counts
-    todo = [c for c in cases if (c["episode_id"], c["seed"]) not in rows or not _over(rows[c["episode_id"], c["seed"]])]
+
+    def left() -> List[dict]:
+        return [c for c in cases if (c["episode_id"], c["seed"]) not in rows or not _over(rows[c["episode_id"], c["seed"]])]
+
+    todo = left()
     path = os.path.join(folder, "run.json")
     before = {}
     if os.path.exists(path):
@@ -389,25 +400,44 @@ def _run(suite, sheet, found, checks, asked, identity, run_id, folder, code, abo
     write_json(os.path.join(folder, "suite.json"), suite)
     write_json(path, record)
     print(f"[suite] {run_id}: {len(todo)} of {len(cases)} cases to do", flush=True)
-    made = _open_loop(suite, asker, asked, todo, workers) if level == "open_loop" else _closed_loop(
-        suite, sheet, address, todo, folder, run=run_id, python=python, parallel=parallel)
     told, faults = time.monotonic(), 0
-    with contextlib.closing(made), open(os.path.join(folder, "rows.jsonl"), "a", encoding="utf-8") as out:
-        for n, row in enumerate(made, 1):
+    with open(os.path.join(folder, "rows.jsonl"), "a", encoding="utf-8") as out:
+        def note(row: dict) -> dict:
             row = {**evaluator.judged(row), "run_id": run_id, "suite": suite["name"], "dataset": suite["dataset"], "level": level,
                    "policy": sheet["name"], "machine": about.get("machine"), "finished_at": provenance.now()}
-            row = {k: row.get(k) for k in columns(level)}
+            row = rows[row["episode_id"], row["seed"]] = {k: row.get(k) for k in columns(level)}
             out.write(json.dumps(row) + "\n")
             out.flush()
             os.fsync(out.fileno())
-            rows[row["episode_id"], row["seed"]] = row
-            faults += _fault(row) is not None
-            if faults >= ABORT_AFTER and not any(r["failed"] is not None and not _fault(r) for r in rows.values()):
-                raise RunError(f"{sheet['name']} has failed in all of the first {faults} cases, the last time with "
-                               f"{_fault(row)}: {row['detail']}. It is probably not set up right; {folder}/policy.log may say more")
-            if time.monotonic() - told > 30:
-                told = time.monotonic()
-                print(f"[suite] {n} of {len(todo)}", flush=True)
+            return row
+
+        def do(some: List[dict]):
+            nonlocal told, faults
+            made = _open_loop(suite, asker, asked, some, workers) if level == "open_loop" else _closed_loop(
+                suite, sheet, address, some, folder, run=run_id, python=python, parallel=parallel)
+            with contextlib.closing(made):
+                for n, row in enumerate(made, 1):
+                    row = note(row)
+                    faults += _fault(row) is not None
+                    if faults >= ABORT_AFTER and not any(r["failed"] is not None and not _fault(r) for r in rows.values()):
+                        raise RunError(f"{sheet['name']} has failed in all of the first {faults} cases, the last time with "
+                                       f"{_fault(row)}: {row['detail']}. It is probably not set up right; {folder}/policy.log may say more")
+                    if time.monotonic() - told > 30:
+                        told = time.monotonic()
+                        print(f"[suite] {n} of {len(some)}", flush=True)
+
+        for case in todo:
+            if case["episode_id"] in undrivable:
+                note({**case, "status": "dropped", "reason": "undrivable", "detail": undrivable[case["episode_id"]]})
+        do(left())
+        again = left()
+        if 0 < len(again) <= A_FEW * len(cases):
+            print(f"[suite] {len(again)} of {len(cases)} cases got no score, and are tried once more", flush=True)
+            do(again)
+            for case in left() if sheet["needs"]["recording"] else ():
+                row = rows[case["episode_id"], case["seed"]]
+                if row["reason"] == "simulation_failed":
+                    note({**row, "reason": "undrivable"})
 
     ordered = [rows[key] for key in ((c["episode_id"], c["seed"]) for c in cases) if key in rows]
     missing = collections.Counter(r["reason"] for r in ordered if not _over(r))
@@ -416,7 +446,8 @@ def _run(suite, sheet, found, checks, asked, identity, run_id, folder, code, abo
         complete=not missing and len(ordered) == len(cases), finished_at=provenance.now(),
         cases=len(cases), scored=sum(r["failed"] is not None for r in ordered),
         policy_faults=dict(collections.Counter(filter(None, map(_fault, ordered)))),
-        withdrawn=sum(r["reason"] == "withdrawn" for r in ordered), missing=dict(missing),
+        withdrawn=sum(r["reason"] == "withdrawn" for r in ordered), undrivable=sum(r["reason"] == "undrivable" for r in ordered),
+        missing=dict(missing),
         plan_s=round(statistics.median(timed), 4) if timed else None, summary=summary(ordered),
         classes=classes.of_run(suite, ordered),
         renderer_version=next((r["renderer_version"] for r in ordered if r.get("renderer_version")), None))
@@ -452,7 +483,7 @@ def report(results: Sequence[dict]):
     for r in results:
         said = [f"{r['cases']} cases"] + [f"{n} x {text}" for text, n in (
             *((evaluator.REASONS[k] + " (counts as failed)", n) for k, n in r["policy_faults"].items()),
-            ("withdrawn from the dataset", r["withdrawn"]),
+            ("withdrawn from the dataset", r["withdrawn"]), (evaluator.REASONS["undrivable"], r.get("undrivable")),
             *((evaluator.REASONS[k] + " (to be repeated)", n) for k, n in r["missing"].items())) if n]
         print(f"\n{r['policy']}: {', '.join(said)}; {'complete' if r['complete'] else 'INCOMPLETE'}\n  {r['folder']}")
         for line in [*(f"adapted: {x}" for x in r["adapted"]), *(f"note: {x}" for x in (*r["remarks"], *r["checks"]["dataset"]["remarks"]))]:
@@ -493,7 +524,7 @@ def add_places(ap: argparse.ArgumentParser, policy: bool = True):
         ap.add_argument("--policy-at", help="host:port of a policy server that runs already, here or on another machine")
     ap.add_argument("--alpasim-python", help="closed loop: the interpreter that has AlpaSim (ALPASIM_PYTHON)")
     ap.add_argument("--workers", type=int, default=1, help="open loop: processes that load clips and score plans (%(default)s)")
-    ap.add_argument("--parallel", type=int, help="closed loop: drives at the same time (up to 4)")
+    ap.add_argument("--parallel", type=int, help="closed loop: drives at the same time (as many as there are cores, up to 8)")
     ap.add_argument("--runs", default=RUNS, help="the folder of all runs (%(default)s)")
 
 

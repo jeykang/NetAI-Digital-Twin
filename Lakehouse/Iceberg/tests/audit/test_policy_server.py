@@ -105,6 +105,17 @@ def test_hills_map_coordinates_and_an_early_clock_change_nothing(ask, clip):
     expect(not any(wrong), "\n".join(filter(None, wrong)))
 
 
+def test_the_end_of_a_route_reaches_the_policy_through_the_server(ask, evaluation):
+    from scenario import EgoState, Observation
+
+    seen = []
+    remote = ask(_probe(lambda obs: seen.append(obs.route) or [(1.0, 0.0)] * obs.n_steps))
+    past = [EgoState(k * 100_000, 0.8 * (k - 20), 0.0, 0.0, 8.0, 0.0) for k in range(1, 21)]
+    for route in ([], None, [(4.0, 0.0), (8.0, 0.5)]):
+        remote.plan(Observation("a", "", 2_000_000, past, {}, 4.8, 2.0, 4.0, 0.5, route=route))
+        expect(seen[-1] == route or route and np.allclose(seen[-1], route, atol=1e-4), f"{route}: {seen[-1]}")
+
+
 def test_a_policy_sees_the_same_through_the_server(ask):
     """Everything in an observation, in the frame of the vehicle: that is what must not differ."""
     import evaluator
@@ -282,7 +293,7 @@ def _drive(server, wire, poses, *, tracks=(), route=None, seed=7, now=None):
             for t, x, y, yaw in boxes:
                 actor.trajectory.poses.add(timestamp_us=t, pose=wire.pose((x, y, 0.7), heading(yaw)))
         server.submit_vectorized_observation(seen, _Context())      # before the pose, which AlpaSim allows
-    if route:
+    if route is not None:
         server.submit_route(wire.driver.RouteRequest(session_uuid="s", route=wire.driver.Route(
             timestamp_us=now, waypoints=[wire.common.Vec3(x=x, y=y) for x, y in route])), _Context())
     motion = wire.driver.RolloutEgoTrajectory(session_uuid="s")
@@ -305,7 +316,7 @@ def _curve(n=16, speed=8.0, turn=0.2, start=5_000_000):
 
 @pytest.mark.parametrize("n", [2, 3, 16])
 def test_a_speed_that_is_missing_is_read_from_the_positions(evaluation, n):
-    """AlpaSim reports none as long as it drives the recorded path itself."""
+    """AlpaSim 0.134.0 reports none as long as it drives the recorded path itself."""
     import policy_server
     import protocol
 
@@ -342,6 +353,87 @@ def test_tracks_and_route_are_read_in_the_frame_of_the_vehicle(evaluation):
            (x + 10 * math.cos(yaw) + 0.5 * math.sin(yaw), y + 10 * math.sin(yaw) - 0.5 * math.cos(yaw))]
     expect(np.allclose(obs.route, way, atol=1e-4), f"{obs.route} {way}")
     expect((obs.ego_length, obs.ego_width, obs.ego_center) == pytest.approx((4.8, 2.0, 1.4)), f"{obs}")
+    # Where the route has ended, AlpaSim sends points that are none. That is something else than no route.
+    for sent, seen_as, command in (([(nan, nan)] * 20, [], "straight"), ([], [], "straight"), (None, None, None)):
+        _drive(policy_server.PolicyServer(policy, 4.0, 0.1), protocol, poses, route=sent)
+        expect((seen[-1].route, seen[-1].command) == (seen_as, command), f"{sent}: {seen[-1].route}, {seen[-1].command}")
+
+
+def _on_route(speed, route, horizon_s=10.0, **more):
+    """What route_idm plans from (0, 0) along x: its places, and its speed on the way to each."""
+    from policies import RouteIDM
+    from scenario import EgoState, Observation
+
+    past = [EgoState(k * 100_000, speed * (k - 20) / 10, 0.0, 0.0, speed, 0.0) for k in range(21)]
+    plan = RouteIDM().plan(Observation("a", "", 2_000_000, past, {}, 4.8, 2.0, horizon_s, 0.1, ego_center=1.4, route=route, **more))
+    return plan, [math.dist(a, b) * 10 for a, b in zip([(0.0, 0.0), *plan], plan)]
+
+
+def test_a_route_that_ends_is_followed_to_its_end(evaluation):
+    """A route has 20 points over 80 m. With fewer, it ends less than 4 m after the last of them."""
+    whole = [(4.0 * k, 0.0) for k in range(20)]
+    for speed in (3.0, 8.0, 11.0):
+        free = _on_route(speed, whole)[1]
+        expect(min(free) >= speed - 0.01, f"with 80 m ahead, nobody brakes for the end of it: {min(free)} m/s")
+        for n in (12, 6, 3):
+            plan, speeds = _on_route(speed, whole[:n])
+            brakes = max((a - b) * 10 for a, b in zip(speeds, speeds[1:]))
+            enough = speed ** 2 / (2 * 2.5) < 4.0 * (n - 1) + 2.0
+            expect(speeds[-1] < 0.6 and brakes < 2.6, f"{n} points at {speed} m/s: {speeds[-1]} m/s at the end, brakes with {brakes}")
+            expect(not enough or 4.0 * (n - 1) - 0.1 < plan[-1][0] < 4.0 * n, f"{n} points at {speed} m/s: it stands at {plan[-1][0]}")
+        for gone in ([], whole[:1]):            # at its end: it stops, and no harder than it is comfortable
+            plan, speeds = _on_route(speed, gone)
+            brakes = max((a - b) * 10 for a, b in zip([speed, *speeds], speeds))
+            expect(speeds[-1] < 0.6 and brakes < 2.6 and plan[-1][0] < speed ** 2 / (2 * 2.5) + 2.5 and abs(plan[-1][1]) < 1e-6,
+                   f"{len(gone)} points at {speed} m/s: {plan[-1]}, brakes with {brakes}")
+    with pytest.raises(ValueError, match="needs a route"):
+        _on_route(8.0, None)
+    # Whoever stands in the way before that is still what it brakes for.
+    from scenario import AgentBox
+
+    from policies import RouteIDM
+    from scenario import EgoState, Observation
+
+    past = [EgoState(k * 100_000, 0.8 * (k - 20), 0.0, 0.0, 8.0, 0.0) for k in range(21)]
+    stands = {"car": [AgentBox(k * 100_000, "car", 25.0, 0.0, 0.0, 4.6, 1.9, "car") for k in range(21)]}
+    plan = RouteIDM().plan(Observation("a", "", 2_000_000, past, stands, 4.8, 2.0, 10.0, 0.1, ego_center=1.4, route=whole[:9]))
+    expect(plan[-1][0] + 1.4 + 2.4 < 25.0 - 2.3, f"it runs into the car, at {plan[-1][0]}")
+
+
+@pytest.mark.parametrize("bend", [0.0, 1 / 20, -1 / 20, 1 / 60], ids=["straight on", "left", "right", "a wide bend"])
+def test_who_comes_from_behind_is_not_braked_for_and_who_cuts_in_is(evaluation, bend):
+    """In a recording the others close up on a vehicle that is slower than the recorded one, and drive on through it."""
+    from policies import RouteIDM
+    from scenario import AgentBox, EgoState, Observation
+
+    def place(way, aside=0.0):
+        turn = way * bend
+        x, y = (math.sin(turn) / bend, (1 - math.cos(turn)) / bend) if bend else (way, 0.0)
+        return x - aside * math.sin(turn), y + aside * math.cos(turn), turn
+
+    def driven(way=None, speed=0.0, aside=0.0, over=0.0, length=4.6, width=1.9, own=5.0):
+        """How far it plans to go within four seconds, with another one whose middle is so far ahead, or behind."""
+        now, times = 2_000_000, range(-20, 1)
+        past = [EgoState(now + k * 100_000, x, y, yaw, own * math.cos(yaw), own * math.sin(yaw))
+                for k in times for x, y, yaw in [place(own * k / 10)]]
+        other = {} if way is None else {"other": [AgentBox(now + k * 100_000, "other", *place(way + speed * k / 10, aside + over * k / 10),
+                                                           length, width, "car") for k in times]}
+        plan = RouteIDM().plan(Observation("a", "", now, past, other, 4.8, 2.0, 4.0, 0.1, ego_center=1.4,
+                                           route=[place(4.0 * k)[:2] for k in range(20)]))
+        return sum(math.dist(a, b) for a, b in zip([(0.0, 0.0), *plan], plan))
+
+    alone = driven()
+    expect(alone > 20.0, f"on a free road it drives {alone} m")
+    for what, other in {
+            "a car, 8 m behind": (-8.0, 10.0), "a car, 14 m behind": (-14.0, 10.0), "a car at its bumper": (-4.0, 6.0),
+            "a bus": (-10.5, 9.0, 0.0, 0.0, 12.0, 2.5), "a bicycle beside its door": (0.0, 7.0, 1.5, 0.0, 1.8, 0.6),
+            "a car in the next lane": (-9.0, 10.0, 3.5), "a car in the lane on the other side": (-9.0, 10.0, -3.5)}.items():
+        expect(abs(driven(*other) - alone) < 0.01, f"it brakes for {what}: {driven(*other)} and not {alone} m")
+    expect(abs(driven(-10.5, 6.0, length=12.0, width=2.5, own=0.0) - driven(own=0.0)) < 0.01, "it does not drive off, because of a bus behind it")
+    for what, other in {
+            "a car that stands": (15.0,), "a car that is slower": (15.0, 2.0), "a car that cuts in": (-5.0, 13.0, 3.5, -1.5),
+            "a bus that cuts in": (-1.5, 9.0, 3.6, -1.2, 12.0, 2.5), "a person who walks into the lane": (12.0, 0.0, -3.0, 1.4, 0.6, 0.6)}.items():
+        expect(driven(*other) < alone - 3.0, f"it does not brake for {what}: {driven(*other)} of {alone} m")
 
 
 def test_the_answer_starts_where_the_vehicle_is_and_turns_with_the_path(evaluation):

@@ -7,8 +7,9 @@ dt 0.5 s, 3 decision points per clip. Raw records in `.results_*.runmeta.json`
 > **All scores below come from version 1 of the evaluator** (result files without an
 > `evaluator_version` column). Version 2 (2026-12-23) corrects the collision and comfort rules,
 > places the ego's box around the vehicle instead of its rear axle, and corrects the inputs of
-> DiffusionDrive and `reactive_idm`. See `EVALUATOR_VERSION` in `evaluator.py` for the list. No
-> run has been repeated with version 2 yet: do not compare new scores with these, and do not
+> DiffusionDrive and `reactive_idm`. Version 3 (2026-12-28) no longer blames the ego for who runs into
+> it while it stands. See `EVALUATOR_VERSION` in `evaluator.py` for the list. No
+> run has been repeated with a newer version yet: do not compare new scores with these, and do not
 > read the differences between policies as confirmed. Costs, memory and feasibility are not
 > affected. Since 28 December 2026, VaVAM and DiffusionDrive also get images converted to nuPlan's
 > cameras, with which they were trained ([README.md](README.md#converted-images)). Here they saw NVIDIA's.

@@ -192,7 +192,7 @@ def _told(obs: Observation, later: int, local: Frame):
             actor.trajectory.poses.add(timestamp_us=b.t_us + later, pose=wire.pose(
                 place, turned(back(vehicle.attitude), heading(b.yaw))))
     yield "submit_vectorized_observation", others
-    if obs.route:
+    if obs.route is not None:
         yield "submit_route", wire.driver.RouteRequest(route=wire.driver.Route(
             timestamp_us=obs.t0_us + later,
             waypoints=map(wire.vector, vehicle.into([(x, y, now.z) for x, y in obs.route]))))

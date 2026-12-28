@@ -237,14 +237,16 @@ def written(evaluation, tmp_path):
 
 class Runs:
     """In the place of run_suite.run. `fails` says in which part of the cases a policy fails, `scores` what it scores else. Both, and
-    `withdrawn`, may name a policy, or a policy on one suite. `checked` is what the input check has to say about the dataset."""
+    `withdrawn`, may name a policy, or a policy on one suite. `checked` is what the input check has to say about the dataset. `never` says
+    how many cases of a suite the simulator cannot finish with the recorded driver."""
     place, started = "gates", "2999-01-01T00:00:00Z"
 
-    def __init__(self, folder, fails, scores=(), incomplete=(), converted=(), withdrawn=(), checked=()):
+    def __init__(self, folder, fails, scores=(), incomplete=(), converted=(), withdrawn=(), checked=(), never=()):
         self.folder, self.fails, self.scores, self.incomplete, self.asked, self.seeds = folder, dict(fails), dict(scores), incomplete, [], []
         self.version, self.converted, self.withdrawn, self.checked = 1, dict(converted), withdrawn, list(checked)
+        self.never, self.given_up = dict(never), []
 
-    def __call__(self, suite, policy, *, seeds=1, runs=None, registration=None, **how):
+    def __call__(self, suite, policy, *, seeds=1, runs=None, registration=None, undrivable=None, **how):
         import registry
 
         registered = self.folder / self.place / "mine" / "registered.json"
@@ -260,6 +262,10 @@ class Runs:
         gone = policy in self.withdrawn or (policy, suite["name"]) in self.withdrawn
         if gone:                                                # all clips of the suite, before this policy ran
             rows = [{**row, **dict.fromkeys(("failed", "score", "outcome", "end_us", "collision_track")), "reason": "withdrawn"} for row in rows]
+        self.given_up.append((policy, suite["name"], dict(undrivable)))
+        never = {row["episode_id"]: "ValueError: it turns" for row in rows[len(rows) - self.never.get(suite["name"], 0):]} if policy == "replay_human" else undrivable
+        rows = [{**row, **dict.fromkeys(("failed", "score", "outcome", "end_us", "collision_track")), "reason": "undrivable", "detail": never[row["episode_id"]]}
+                if row["episode_id"] in never else row for row in rows]
         return {"run_id": f"{suite['name']}--{policy}--{self.version if registration else 0}", "complete": policy not in self.incomplete,
                 "missing": {"simulation_failed": 2}, "rows": rows, "policy": policy, "adapted": registry.policy(policy)["adapted"],
                 "started": [{"at": self.started}], "withdrawn": len(rows) if gone else 0,
@@ -345,6 +351,19 @@ def test_a_gate_stops_when_it_cannot_judge(written, decide):
     expect(behind["verdict"] == "stopped" and behind["screen"]["stops"] and len(asked) == 4 and "constant_velocity" in behind["why"], f"{behind['why']}")
     unfinished, _ = decide(terms, {}, version=3, incomplete=("route_idm",))
     expect(unfinished["verdict"] == "stopped" and "incomplete" in unfinished["why"] and unfinished["result"] is None, f"{unfinished['why']}")
+
+
+def test_what_the_simulator_cannot_finish_counts_for_neither(written, decide):
+    terms = written()
+    done, asked = decide(terms, {"constant_velocity": 0.8}, never={"synthetic-closed": 3})
+    expect(done["verdict"] == "pass" and done["result"]["cases"] == 57 == len(done["scenes"]) and len(asked) == 5, f"{done['why']} {done['result']}")
+    expect("  recorded driver   fails in 0 of 60 cases, and the simulator cannot finish 3, which are left out" in decide.said, f"{decide.said}")
+    expect([r for r in done["remarks"] if "simulator" in r] == ["the simulator cannot finish 3 of 60 cases, not even with the recorded driver, and nobody is "
+                                                                "judged by them. It says of the first one: ValueError: it turns"], f"{done['remarks']}")
+    # together with those that the recorded driver fails, they can be too many
+    many, asked = decide(terms, {"replay_human": 0.02, "constant_velocity": 0.8}, never={"synthetic-closed": 3}, version=2)
+    expect(many["verdict"] == "stopped" and len(asked) == 1 and "the recorded driver fails in 2 of 60 cases, and the simulator cannot finish 3: something is wrong"
+           in many["why"], f"{many['why']}")
 
 
 def test_two_runs_that_share_no_case_are_not_compared(written, decide, capsys):

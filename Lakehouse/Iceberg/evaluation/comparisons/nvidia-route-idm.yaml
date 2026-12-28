@@ -1,0 +1,11 @@
+# The same two suites as in nvidia-constant-velocity.yaml, which says how they are built, for a policy that yields. The dataset has no
+# route, so it follows the path of the recorded driver. If Gold is harder for this policy, too, it holds situations that are not
+# solved by braking for whoever is in the way. On real traffic, the policy fails in only one or two drives in a hundred. A suite with
+# 5 points more would be several times as hard, so the margin is smaller here.
+name: nvidia-route-idm
+question: Does a policy that yields to everybody in its way fail more often on Gold than on random clips from outside Gold?
+suite: gold-tracks
+control: control-tracks
+policy: route_idm
+measure: failed
+margin: 0.02

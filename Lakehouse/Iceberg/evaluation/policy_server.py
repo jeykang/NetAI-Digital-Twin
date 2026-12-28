@@ -156,10 +156,10 @@ class Session:
     def _way(self) -> Optional[list]:
         if self.route is None:
             return None
-        # AlpaSim fills up a route that ends with points that are not a number.
+        # AlpaSim fills up a route that ends with points that are not a number. Beyond the end, there is nothing else.
         points = [q for q in ((p.x, p.y, p.z) for p in self.route.waypoints) if all(map(math.isfinite, q))]
         frame = self._vehicle(self.route.timestamp_us)
-        return [(float(x), float(y)) for x, y, _ in frame.out(points)] if points else None
+        return [(float(x), float(y)) for x, y, _ in frame.out(points)] if points else []
 
     def observation(self, now_us: int) -> Observation:
         past = [e for e in self.ego if now_us - int(HISTORY_S * 1e6) <= e.t_us <= now_us]
@@ -178,19 +178,20 @@ class Session:
         if self.recorded is None:
             raise ValueError("the caller does not send the recorded drive")
         frame, ego = self._vehicle(self.recorded.timestamp_us), [now]
-        for p in self.recorded.trajectory.poses:
-            if p.timestamp_us > now.t_us:
-                attitude = turned(frame.attitude, wire.attitude_of(p.pose))
-                x, y, z = map(float, frame.out([wire.position_of(p.pose)])[0])
-                ego.append(EgoState(int(p.timestamp_us), x, y, yaw_of(attitude), 0.0, 0.0, z, *attitude))
+        # As far as a plan goes, and a second more for recordings with few poses. A whole one can have thousands.
+        until = now.t_us + round((self.horizon_s + 1.0) * 1e6)
+        ahead = [p for p in self.recorded.trajectory.poses if now.t_us < p.timestamp_us <= until]
+        for p, (x, y, z) in zip(ahead, frame.out([wire.position_of(p.pose) for p in ahead])):
+            attitude = turned(frame.attitude, wire.attitude_of(p.pose))
+            ego.append(EgoState(int(p.timestamp_us), float(x), float(y), yaw_of(attitude), 0.0, 0.0, float(z), *attitude))
         return Scenario(self.clip_id, "", ego, {}, self.length, self.width, ego_center=self.center)
 
 
 def _with_speed(past: List[EgoState]) -> List[EgoState]:
     """The same states, with a speed from the positions around it for each that has none.
 
-    AlpaSim reports zero for as long as it drives the recorded path itself, that is, in the history
-    of a policy's first plans. A policy that believed it would brake to a standstill."""
+    AlpaSim 0.134.0 reports zero for as long as it drives the recorded path itself, that is, in the
+    history of a policy's first plans. A policy that believed it would brake to a standstill."""
     out = []
     for e in past:
         near = [q for q in past if abs(q.t_us - e.t_us) <= 300_000]

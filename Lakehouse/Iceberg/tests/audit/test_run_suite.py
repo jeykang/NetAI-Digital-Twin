@@ -58,9 +58,12 @@ def _store(sc, path, file):
                         sizes=np.array([(sc.agents[name][0].length, sc.agents[name][0].width) for name in names], float).reshape(-1, 2))
 
 
-def fake_drives(calls=None, broken=frozenset(), faults=frozenset()):
+def fake_drives(calls=None, broken=frozenset(), faults=frozenset(), why="simulation_failed"):
     """In the place of closed_loop.drives: the policy keeps speed and heading, or drives the recorded way. `broken`
-    are episodes that the simulator cannot finish, `faults` those that the policy ends itself."""
+    are episodes that the simulator cannot finish, or cannot so many times, or that get no score because of `why`. `faults` are those
+    that the policy ends itself."""
+    broken = dict(broken) if isinstance(broken, dict) else dict.fromkeys(broken, math.inf)
+
     def drives(adapter, cases, *, policy, folder, drive_s, **how):
         import closed_loop
         import evaluator
@@ -69,8 +72,9 @@ def fake_drives(calls=None, broken=frozenset(), faults=frozenset()):
             if calls is not None:
                 calls.append((case["episode_id"], case["seed"]))
             sc, reason, detail = evaluator.load_clip(adapter, case["clip_id"])
-            if sc is None or case["episode_id"] in broken:
-                yield {**case, "status": "dropped", "reason": reason or "simulation_failed", "detail": detail}
+            if sc is None or broken.get(case["episode_id"], 0) > 0:
+                broken[case["episode_id"]] = broken.get(case["episode_id"], 0) - 1
+                yield {**case, "status": "dropped", "reason": reason or why, "detail": detail or "ValueError: it turns"}
                 continue
             start, path = sc.ego_at(case["takeover_us"]), []
             for t in range(case["takeover_us"], case["takeover_us"] + round(drive_s * 1e6) + 1, 100_000):
@@ -88,7 +92,7 @@ def fake_drives(calls=None, broken=frozenset(), faults=frozenset()):
 
 @pytest.fixture
 def pretend(evaluation, monkeypatch):
-    """A closed loop without AlpaSim and without a policy server: pretend(calls, broken, faults). There is nobody to ask, so
+    """A closed loop without AlpaSim and without a policy server: pretend(calls, broken, faults, why). There is nobody to ask, so
     the policy does not go through the input check."""
     import contextlib
 
@@ -412,6 +416,47 @@ def test_drives_are_repeated_only_when_the_simulator_failed(driven, tmp_path, pr
     stored = pq.read_table(os.path.join(second["folder"], "cases.parquet"))
     expect(stored.column_names == list(run_suite.columns("closed_loop_tracks")) and stored.to_pylist() == second["rows"], "the table")
     expect(not any(str(kind) == "null" for kind in stored.schema.types), "a column without a type")
+
+
+def test_a_few_drives_without_an_end_are_repeated_at_once(driven, tmp_path, pretend, monkeypatch, capsys):
+    """Nobody has to start a run again in the morning because one drive went wrong in the night."""
+    import run_suite
+
+    monkeypatch.setattr(run_suite, "A_FEW", 0.4)                # two of the five cases
+    ids, calls = [c["episode_id"] for c in driven["cases"]], []
+
+    def run(policy, name, broken=(), why="simulation_failed", **more):
+        calls.clear()
+        pretend(calls, broken=broken, why=why)
+        done = run_suite.run(driven, policy, runs=str(tmp_path / name), **more)
+        return done, [ids.index(key) for key, _ in calls]
+
+    done, asked = run("constant_velocity", "once", {ids[1]: 1, ids[3]: 1})
+    expect(done["complete"] and done["scored"] == 5 and asked == [0, 1, 2, 3, 4, 1, 3], f"{asked} {done['missing']}")
+    # What fails again may be the policy's doing, unless the recorded driver does not get through either
+    done, asked = run("constant_velocity", "again", {ids[1]})
+    expect(not done["complete"] and done["missing"] == {"simulation_failed": 1} and not done["undrivable"] and asked == [0, 1, 2, 3, 4, 1], f"{asked} {done['missing']}")
+    done, asked = run("replay_human", "again", {ids[1]})
+    row = done["rows"][1]
+    expect(done["complete"] and (done["undrivable"], done["scored"], done["missing"]) == (1, 4, {}) and asked == [0, 1, 2, 3, 4, 1], f"{asked} {done['missing']}")
+    expect((row["reason"], row["detail"], row["failed"], row["score"]) == ("undrivable", "ValueError: it turns", None, None), f"{row}")
+    expect(done["summary"]["cases"] == 4 and done["classes"][0]["cases"] == 4, "it counts")
+    done, asked = run("replay_human", "again")
+    expect(done["complete"] and done["undrivable"] == 1 and not asked, "it is over")
+    done, _ = run("replay_human", "unreadable", {ids[1]}, why="load_failed")
+    expect(not done["complete"] and done["missing"] == {"load_failed": 1} and not done["undrivable"], "a file that could not be read says nothing about the simulator")
+    # With many of them, something else is wrong. They are repeated next time, and none is given up
+    done, asked = run("replay_human", "many", ids[:3])
+    expect(not done["complete"] and done["missing"] == {"simulation_failed": 3} and not done["undrivable"] and asked == [0, 1, 2, 3, 4], f"{asked} {done['missing']}")
+    done, asked = run("replay_human", "many")
+    expect(done["complete"] and done["scored"] == 5 and asked == [0, 1, 2], f"{asked}")
+    # Nobody else is asked to drive what the recorded driver could not
+    done, asked = run("constant_velocity", "others", undrivable={ids[1]: "why", "another": "of another suite"}, seeds=1)
+    expect(done["complete"] and asked == [0, 2, 3, 4] and [r["detail"] for r in done["rows"] if r["reason"] == "undrivable"] == ["why"], f"{asked}")
+    expect(pq.read_table(os.path.join(done["folder"], "cases.parquet")).to_pylist() == done["rows"], "the table")
+    capsys.readouterr()
+    run_suite.report([done])
+    expect("5 cases, 1 x the simulator cannot finish the drive, not even with the recorded driver; complete" in capsys.readouterr().out, "it is not said")
 
 
 def test_a_large_suite_is_driven_in_batches(driven, tmp_path, pretend, monkeypatch, capsys):

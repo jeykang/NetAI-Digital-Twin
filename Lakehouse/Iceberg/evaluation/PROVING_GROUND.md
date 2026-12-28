@@ -56,7 +56,7 @@ Five findings set the order of work:
    So closed loop decides, and "Gold is harder" is a registered test with a random control. The program for
    it is ready ✓; the test itself needs a dataset (E2).
 5. **Older results cannot be compared with new ones.** The published scores come from version 1 of the
-   evaluator (`README.md:96`), which is now at version 2, and the older rollouts do not say which
+   evaluator (`README.md:98`), which is now at version 3, and the older rollouts do not say which
    version or seed produced them. Runs made with `run_suite.py` do.
 
 The order that follows: close the old dataset (0), make results comparable (A), accept any dataset
@@ -110,7 +110,7 @@ section 8). Whether that covers what was derived from it is for NVIDIA to say.
 |---|---|---|
 | 0.1 | Ask NVIDIA: do scores, labels, twins, Cosmos variants and lists of clip identifiers count as the dataset? Do the NuRec scenes (NVIDIA's neural reconstructions), which have an agreement of their own ([card][nurec-data]), end on their own date? | the answers decide how much has to go |
 | 0.2 | List every copy: file share, MinIO with old snapshots and tags, Gold releases, slices, converted clips, twins and scenes, variants, runs and scorecards (`user_data/runs/`: the pages have drawings of its scenes), download and container caches on every machine, sample frames in this repository | the licence asks for such a list anyway (section 4.8) |
-| 0.3 | If the data can still be reached: score the five reference policies that run on it with version 2 of the evaluator on the published slices. CPU only, ≈0.5 s per clip. All it needs is there | otherwise the version 1 tables have to be marked as final for this dataset |
+| 0.3 | If the data can still be reached: score the five reference policies that run on it with version 3 of the evaluator on the published slices. CPU only, ≈0.5 s per clip. All it needs is there | otherwise the version 1 tables have to be marked as final for this dataset |
 | 0.4 | If time allows: test whether Gold is harder than random clips (E2). Constant velocity drives the 3,174 Gold clips and as many random ones in closed loop on tracks. CPU only. All it needs is there | shows on thousands of clips whether the traffic-conflict axis finds harder situations. The axis carries over to the next dataset |
 | 0.5 | Say in the documents what will not run any more: `rerun_after_fixes.sh`, the registered triage test (`SKIP.md:155`), the nine-clip HUGSIM comparison (`HUGSIM.md:410`) | nobody should wait for them |
 | 0.6 | Delete, and keep a log. Replace the sample frames | `DROP TABLE` alone leaves the files in place ([Iceberg][iceberg-ddl]), so check that the storage is empty |
@@ -128,7 +128,7 @@ R=../user_data/releases/nvidia/2027-01.json
 python suites.py build gold-tracks --release $R --level closed_loop_tracks --clips gold
 python suites.py build control-tracks --release $R --level closed_loop_tracks --clips control --draw 3174
 python compare_suites.py nvidia-constant-velocity
-python compare_suites.py nvidia-reactive-idm        # optional
+python compare_suites.py nvidia-route-idm           # optional
 ```
 
 Each run begins with the [input check](README.md#input-check) of NVIDIA's adapter, which looks at 12 clips. So far the
@@ -139,15 +139,16 @@ sheet says why it may fail.
 The test in 0.4 counts failed cases, and a suite with at most 5 points more of them counts as equally hard
 ([how it decides](README.md#comparing-two-suites)). These terms are in `comparisons/` and can be edited until the first
 start registers them. Including the recorded driver, there are at most 12,696 drives. On four x86 cores they take
-≈4 hours in light traffic and ≈8 hours with 80 road users per clip, plus the time to load the clips, and leave up to
-90 GB of logs, which may be deleted. With `--draw 1000` for both suites it is a third of that. In 4 of 5 tries this
-still finds a difference of 7 points, and with all clips one of 4 points. Times and sizes were measured on synthetic
-clips in NVIDIA's file layout, on up to 240 scenes; nobody has tried it on the dataset, on a file share, or on
-thousands of clips.
+≈9 hours in light traffic and ≈13 hours with 80 road users per clip, less with more cores, plus the time to load the
+clips. They leave up to 90 GB of logs, which may be deleted. With `--draw 1000` for both suites it is a third of that. In
+4 of 5 tries this still finds a difference of 7 points, and with all clips one of 4 points. Times and sizes were measured
+on up to 120 synthetic clips; nobody has tried it on the dataset, on a file share, or on thousands of clips.
 
-The second comparison, for `reactive_idm`, takes half as long again and may tell little. This policy brakes for whoever
-is ahead, but so gently that on the 60 synthetic clips it fails as often as constant velocity
-([table](README.md#closed-loop)). `route_idm` yields properly, but it needs a route, and the dataset has none.
+The second comparison is for `route_idm`, which keeps its distance and lets others pass. It takes half as long again and
+asks something else: does Gold hold situations that are not solved by braking for whoever is in the way? The policy needs a
+route, and in closed loop [the path of the recorded driver is one](README.md#closed-loop). On real traffic it fails in only
+one or two drives in a hundred, so here only 2 points more count as equally hard. With all clips, a difference of 1.5 points
+is then found in 4 of 5 tries.
 
 ## What exists, and what carries over
 
@@ -222,7 +223,7 @@ repository reads the outcome from the path instead, and leaves it empty where no
   and a verdict is less certain than it says.
 - **Leakage.** A public dataset may be the one a policy learned from: UniAD was trained on nuScenes
   ([guide][uniad-train]), NAVSIM's policies on nuPlan recordings ([splits][navsim-splits]), VaVAM on
-  both (`BENCHMARKS.md:158`). With a dataset that none of them knows, every clip counts for every
+  both (`BENCHMARKS.md:159`). With a dataset that none of them knows, every clip counts for every
   policy.
 - **Tools.** Loaders for scene reconstruction exist for Waymo, nuScenes, nuPlan, Argoverse, PandaSet
   and KITTI ([DriveStudio][drivestudio]).
@@ -363,7 +364,7 @@ served from an x86 machine (`run_suite.py --policy-at host:port`), which AlpaSim
 ### Records ✓
 
 `run_suite.py`, `gate.py` and `compare_suites.py` write files only, because the evaluation deliberately does not depend on
-Spark (`README.md:846`). `nvidia_ingestion/land_runs.py` lands them, and landing a run again replaces its
+Spark (`README.md:868`). `nvidia_ingestion/land_runs.py` lands them, and landing a run again replaces its
 own rows and no others.
 
 | table | a row per | holds |
@@ -399,9 +400,10 @@ Two things wait for the renderer: a lock on the GPU, and batches of scenes that 
 
 A gate compares a candidate with a baseline on the same cases. Suite, measure, margin and seeds are
 registered before the candidate runs, as this project already did for its earlier tests (`SKIP.md:133`,
-`HUGSIM.md:456`). Before that, the recorded driver drives the suite: where even that fails, the case is
-left out, and if it fails in more than one case in twenty, the gate stops. Then the candidate's share of
-failed cases minus the baseline's decides, averaged over drives, with a 95% interval:
+`HUGSIM.md:456`). Before that, the recorded driver drives the suite. A case in which even that fails, or
+that the simulator cannot finish with it, is left out. If these are more than one case in twenty, the gate
+stops. Then the candidate's share of failed cases minus the baseline's decides, averaged over drives, with a
+95% interval:
 
 - **fail**: the whole interval lies above zero;
 - **pass**: it does not, its upper end is at most the margin, and there are enough drives for that to count;
@@ -512,7 +514,7 @@ by tests in CI.
 | | work | done when | needs |
 |---|---|---|---|
 | E1 ✓ | Converter from the adapter's `Scenario` to AlpaSim's scene file; AlpaSim without a renderer; the stand-in renderer as a test of the image path | the synthetic suite runs in CI, on x86 and ARM | – |
-| E2 | Registered test on tracks: do policies fail more often on Gold than on the control? The program (`compare_suites.py`) and the terms for NVIDIA's dataset (`comparisons/nvidia-constant-velocity.yaml`, `comparisons/nvidia-reactive-idm.yaml`) are ready ✓ | reported either way | the dataset; CPU |
+| E2 | Registered test on tracks: do policies fail more often on Gold than on the control? The program (`compare_suites.py`) and the terms for NVIDIA's dataset (`comparisons/nvidia-constant-velocity.yaml`, `comparisons/nvidia-route-idm.yaml`) are ready ✓ | reported either way | the dataset; CPU |
 | E3 | Renderer trial on one scene of the new dataset, with a time limit set beforehand. First choice is [gsplat][gsplat], an open library whose current version supports the PyTorch and CUDA versions of the Spark. Fallback is re-projecting the recorded frames, as [VISTA][vista] does, which works only near the recorded path; `cameras.py` is a start for it | image quality on held-out frames and time per image are known, and one of the [three ways](#what-runs-where) is chosen | the dataset, the Spark |
 | E4 | Scenes for `gold-closed` and its control; replay of the recorded drive in each | failing scenes are left out, with the reason | the way chosen in E3 |
 | E5 | Registered tests with a camera policy: is Gold harder than the control, and does level 3 agree with level 4? | reported either way; a "no" changes Gold's quotas, or level 3 stays a report | E4 |
@@ -542,9 +544,9 @@ by tests in CI.
 
 | step | measured | on |
 |---|---|---|
-| open loop, reference policy | ≈0.5 s per clip (`README.md:210`) | CPU, 8 workers |
+| open loop, reference policy | ≈0.5 s per clip (`README.md:215`) | CPU, 8 workers |
 | open loop, VaVAM | 11.6 s per clip (`nvidia_ingestion/STORAGE_SIZING.md:79`) | A10 |
-| closed loop on tracks, 12 s per drive | ≈4 core-seconds with a few other road users, ≈9 with 80; loading the clip comes on top | x86 CPU |
+| closed loop on tracks, 12 s per drive | ≈10 core-seconds with a few other road users, ≈14 with 80; loading the clip comes on top | x86 CPU |
 | the whole gate `synthetic`: 180 drives, 360 open-loop decisions | 2 to 4 min, on x86 as on ARM | GitHub's machines in CI |
 | closed loop with images, VaVAM | 38 s per rollout (`ALPASIM.md:300`) | A10 |
 | reconstructing a scene with NuRec | 5.8 h with our pipeline (`nvidia_ingestion/STORAGE_SIZING.md:89`); 55 min with NVIDIA's ([how to reproduce][nurec-repro]) | A10; L40S |

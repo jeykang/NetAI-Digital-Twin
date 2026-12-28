@@ -16,7 +16,7 @@ cameras:                        # under the names that the adapter uses
     hz: 10
 lidar: false
 tracks: true                    # boxes of the other road users
-route: false                    # where the driver was asked to go
+route: false                    # where the driver was asked to go. Without it, closed loop uses the path of the recorded driver
 road_edges: false               # needed to say whether a policy left the road
 map: false                      # lanes and traffic lights
 renderer: null                  # what can draw its scenes from any place. null: nothing yet

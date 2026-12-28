@@ -278,8 +278,10 @@ def test_they_are_driven_in_closed_loop(files, tmp_path):
     if not os.environ.get("ALPASIM_PYTHON"):
         pytest.skip("ALPASIM_PYTHON does not name a Python with AlpaSim")
     adapter, original, _ = files
-    suite = suites.build(adapter, "driven-files", "closed_loop_tracks", list(CLIPS))
-    same = suites.build(original, "driven", "closed_loop_tracks", list(CLIPS.values()))
+    # The labels begin up to 0.7 s into these files
+    suite = suites.build(adapter, "driven-files", "closed_loop_tracks", list(CLIPS), takeover_s=4.5)
+    same = suites.build(original, "driven", "closed_loop_tracks", list(CLIPS.values()), takeover_s=4.5)
+    expect(len(suite["cases"]) == len(same["cases"]) == len(CLIPS), f"{suite['left_out']}")
     results = []
     for one in (suite, same):
         done = run_suite.run(one, "constant_velocity", runs=str(tmp_path / "runs"))
@@ -291,3 +293,8 @@ def test_they_are_driven_in_closed_loop(files, tmp_path):
         wanted = real["outcome"] if real["outcome"] == "collision" else None
         expect(row["outcome"] == wanted and row["failed"] == (wanted is not None), f"{name}: {row['outcome']}, and {real['outcome']} in the original")
         expect(abs(row["dist_m"] - real["dist_m"]) < 0.5 or real["outcome"] == "off-road", f"{name}: {row['dist_m']} m, not {real['dist_m']}")
+    # They have no route either. A policy that needs one follows the path of the recorded driver, and brakes for whoever is on it
+    done = run_suite.run(suite, "route_idm", runs=str(tmp_path / "runs"))
+    expect(done["complete"] and not any(r["failed"] for r in done["rows"]), f"{done['missing']} {done['rows']}")
+    expect(max(r["max_gap_m"] for r in done["rows"]) < 0.5, f"{[(CLIPS[r['clip_id']], r['max_gap_m']) for r in done['rows']]}")
+    expect("its route is the path of the recorded driver, since the dataset has none" in done["remarks"], f"{done['remarks']}")

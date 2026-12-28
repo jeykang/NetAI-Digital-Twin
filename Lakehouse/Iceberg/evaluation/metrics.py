@@ -24,7 +24,8 @@ from __future__ import annotations
 import bisect
 import math
 from dataclasses import dataclass
-from typing import Collection, Dict, List, Optional, Sequence
+from types import MappingProxyType
+from typing import Dict, List, Mapping, Optional, Sequence
 
 from scenario import AgentBox, Times
 
@@ -53,6 +54,8 @@ PAST_BUMPER_ASIDE_M = 0.3       # outside it, for every part of it
 # A car that has gone back by more than this within a second is backing up. A plan to stand
 # still wavers by less.
 BACKING_M = 0.25
+# At this speed or below, the ego stands (the threshold of nuPlan and NAVSIM).
+STANDING_MPS = 0.05
 
 # A heading taken from two positions is only as good as the distance between them.
 # Below this baseline it is pose noise, and for a vehicle that has stopped it is
@@ -167,6 +170,12 @@ def _backs_up(way: List[Pose], p: Pose) -> bool:
                for a, b in ((near[0], p), (p, near[-1])))
 
 
+def _stands(before: Optional[Pose], p: Pose) -> bool:
+    """Has the ego hardly moved from the pose `before` to the pose `p`?"""
+    return before is not None and (
+        math.hypot(p.x - before.x, p.y - before.y) <= STANDING_MPS * (p.t_us - before.t_us) / 1e6)
+
+
 def _path(poses: List[Pose], start: Optional[Pose]) -> List[Pose]:
     """The way from `start` (left out) along the waypoints, a pose every CONTACT_DT_S."""
     out: List[Pose] = []
@@ -187,34 +196,35 @@ def _contacts(poses: List[Pose], actors: Dict[str, List[AgentBox]], el: float, e
               start: Optional[Pose], center: float) -> tuple:
     """First contact of each track with the ego on its way along the plan.
 
-    Returns (excused, at_fault): the tracks whose contact is not the ego's doing, and
-    [(t_us, box), ...] for the others. Excused is a track that
+    Returns (excused, at_fault): {track: from when on it does not count} for the tracks whose
+    contact is not the ego's doing, and [(t_us, box), ...] for the others. Excused is a track that
       * touches the ego already at `start`, before the plan can change anything, or
+      * runs into the ego while it stands (_stands), or
       * comes from behind (_behind, at the contact or just before it), unless the ego is
         backing up.
-    A contact with a vehicle beside the ego counts, whichever of the two has changed lanes:
-    only a map could tell. A replayed vehicle cannot react. One that has run into the ego
-    drives on through it, so only the first contact says who hit whom, and whatever the
+    A contact with a vehicle beside the moving ego counts, whichever of the two has changed
+    lanes: only a map could tell. A replayed vehicle cannot react. One that has run into the
+    ego drives on through it, so only the first contact says who hit whom, and whatever the
     track does after it does not count.
     """
     rear = center - el / 2.0
     path = _path(poses, start)
     way = path if start is None else [start, *path]
-    excused, at_fault = set(), []
+    excused, at_fault = {}, []
     for track_id, track in actors.items():
         before = start
         if start is not None:
             a = agent_at(track, start.t_us)
             if a is not None and _boxes_hit(start.x, start.y, start.yaw, el, ew, a, center):
-                excused.add(track_id)
+                excused[track_id] = start.t_us
                 continue
         for p in path:
             a = agent_at(track, p.t_us)
             if a is not None and _boxes_hit(p.x, p.y, p.yaw, el, ew, a, center):
                 came = None if before is None else agent_at(track, before.t_us)
-                if not _backs_up(way, p) and (
+                if _stands(before, p) or not _backs_up(way, p) and (
                         _behind(p, a, rear) or (came is not None and _behind(before, came, rear))):
-                    excused.add(track_id)
+                    excused[track_id] = p.t_us
                 else:
                     at_fault.append((p.t_us, a))
                 break
@@ -228,11 +238,10 @@ def no_collision(poses: List[Pose], agents: Dict[str, List[AgentBox]],
     """NC multiplier in {0,1}, plus a diagnostic dict.
 
     At-fault approximation: a contact is NOT counted against the ego when the actor
-    struck it from behind, or was touching it before the plan began (see _contacts).
-    Without a map or right-of-way we cannot do NAVSIM's full at-fault logic, so this
-    is deliberately the conservative, well-defined part of it. NAVSIM also excuses a
-    standing ego, and contacts at the side as long as the ego is in its lane; here
-    they count.
+    struck it from behind or while it stood, or was touching it before the plan began
+    (see _contacts). Without a map or right-of-way we cannot do NAVSIM's full at-fault
+    logic, so this is deliberately the conservative, well-defined part of it. NAVSIM also
+    excuses contacts at the side as long as the ego is in its lane; here they count.
     """
     return _verdict(_contacts(poses, agents, el, ew, start, center)[1])
 
@@ -247,13 +256,14 @@ def _verdict(at_fault: list) -> tuple:
 
 def time_to_collision(poses: List[Pose], agents: Dict[str, List[AgentBox]],
                       el: float, ew: float, start: Optional[Pose] = None,
-                      center: float = 0.0, excused: Collection[str] = ()) -> float:
+                      center: float = 0.0, excused: Mapping[str, int] = MappingProxyType({})) -> float:
     """TTC in {0,1}: 0 if a constant-velocity projection from any planned pose
     collides within TTC_HORIZON_S. Ego is projected along its own planned path.
 
     As in no_collision, and as in NAVSIM, an actor behind the ego is the one that has
-    to keep the distance: it does not count unless the ego is backing up. Nor do the
-    `excused` tracks.
+    to keep the distance: it does not count unless the ego is backing up. Nobody counts
+    while the ego stands, and none of the `excused` tracks from its time on: before that
+    it does, as the ego may have stopped at the last moment.
     """
     n = len(poses)
     rear = center - el / 2.0
@@ -269,8 +279,10 @@ def time_to_collision(poses: List[Pose], agents: Dict[str, List[AgentBox]],
             evx, evy = (after.x - before.x) / dt, (after.y - before.y) / dt
         steps = int(TTC_HORIZON_S / TTC_DT)
         backs_up = _backs_up(way, p)
+        if _stands(before, after):
+            continue
         for track_id, track in agents.items():
-            if track_id in excused:
+            if p.t_us >= excused.get(track_id, math.inf):
                 continue
             a = agent_at(track, p.t_us)
             if a is None or (not backs_up and _behind(p, a, rear)):

@@ -1,6 +1,7 @@
 """A suite is the same list of cases for everybody and for good."""
 import dataclasses
 import json
+import math
 import os
 
 import pytest
@@ -179,6 +180,37 @@ def test_clips_that_no_policy_can_be_judged_on_are_left_out(adapter):
             suites.build(changed, "mine", "open_loop", clips)
     with pytest.raises(suites.SuiteError, match="open_loop"):
         suites.build(adapter, "mine", "open", ["lead-05"])
+
+
+def test_a_clip_is_left_out_if_its_driver_reverses_in_the_drive(adapter):
+    """AlpaSim would refuse it for every policy, and the run would never be complete."""
+    import suites
+
+    def reverses(from_s, to_s, by_m):
+        """Goes on until from_s, then back by so many metres until to_s, and from there on as before."""
+        def change(clip_id, sc):
+            start, ego = sc.ego[0].t_us, []
+            at = sc.ego_at(start + round(from_s * 1e6))
+            c, s = math.cos(at.yaw), math.sin(at.yaw)
+            for e in sc.ego:
+                back = by_m * min(1.0, max(0.0, ((e.t_us - start) / 1e6 - from_s) / (to_s - from_s)))
+                ego.append(e if back == 0 else dataclasses.replace(e, x=at.x - c * back, y=at.y - s * back) if back < by_m else
+                           dataclasses.replace(e, x=e.x - c * by_m, y=e.y - s * by_m))
+            return dataclasses.replace(sc, ego=ego, road_edges=None, agents={"far": [
+                dataclasses.replace(b, track_id="far", x=b.x + 500, y=b.y + 500) for b in sc.agents["lead"]]})
+        return change
+
+    # The policy takes over 4 s into the clip and has seen 3 s of it. The drive ends after 16 s, the clip after 20 s.
+    for when, why in ({(6.0, 9.0, 1.0): "6.", (6.0, 9.0, 0.1): None, (0.0, 0.4, 1.0): None, (1.5, 2.5, 0.5): "2.", (17.0, 19.0, 2.0): "17."}).items():
+        try:
+            suite = suites.build(_Changed(adapter, reverses(*when)), "mine", "closed_loop_tracks", ["lead-05"], history_s=3.0)
+            left = suite["left_out"]
+        except suites.SuiteError as error:
+            left = str(error)
+        expect(left == [] if why is None else f"'reason': 'turns_back', 'detail': '{why}" in left, f"{when}: {left}")
+    opened = suites.build(_Changed(adapter, reverses(6.0, 9.0, 1.0)), "mine", "open_loop", ["lead-05"])
+    expect(opened["cases"] and not opened["left_out"], "in open loop nobody drives, and no route is made of the path")
+    expect("reverses" in suites.left_out({"left_out": [{"reason": "turns_back"}]}), "whoever builds it is told")
 
 
 def test_a_suite_can_be_read_elsewhere(adapter, tmp_path, monkeypatch):

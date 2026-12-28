@@ -3,6 +3,7 @@
 
     <AlpaSim's python> alpasim_drive.py job.json
     <AlpaSim's python> alpasim_drive.py --version
+    <AlpaSim's python> alpasim_drive.py --controller ...    # started by the first of these
 
 closed_loop.py writes the job, starts this program and reads its standard output: a line of JSON when
 AlpaSim is ready, then one for every drive as soon as it is over. What AlpaSim prints goes to the
@@ -23,19 +24,30 @@ import logging
 import math
 import multiprocessing
 import os
+import runpy
 import signal
 import socket
 import subprocess
 import sys
 import traceback
+from typing import Optional
 
 import numpy as np
 
 STEP_US = 100_000               # AlpaSim's own interval between two plans
 SHUTTER_US = 10_000
-# The controller is a program of AlpaSim's, which does not end with whoever started it. This makes it.
-CONTROLLER = ("import ctypes, runpy, sys; ctypes.CDLL(None).prctl(1, 15); sys.argv[0] = 'controller'; "
-              "runpy.run_module('alpasim_controller.server', run_name='__main__')")
+# What AlpaSim's own command chooses (src/wizard/configs/controller/default.yaml). Its controller, started without a
+# choice, takes the linear one, whose vehicle never drives off again after some of the stops that it makes: its
+# acceleration ends a hair below zero there (-1e-12), and it concludes that accelerating has no effect.
+CONTROLLER_CONFIG = {"mpc_implementation": "nonlinear"}
+# The solver of this controller gives up after 30 iterations, and the vehicle goes on with the control that it has. That is
+# enough for every plan that a vehicle can follow (at most 22), but wild ones take up to 60.
+ITERATIONS = 300
+# How hard the vehicle brakes at most, in m/s2 (see as_late_as_possible). AlpaSim's could do 9.
+BRAKES = 8.0
+# If it finds no control in more steps than this, the vehicle has not done what the policy planned, and the drive says
+# nothing about the policy.
+WITHOUT_CONTROL = 5
 
 
 def configuration(job: dict, controllers: list) -> dict:
@@ -44,10 +56,10 @@ def configuration(job: dict, controllers: list) -> dict:
                  "renderer": [job["renderer"]] if job["renderer"] else []}
     at_once = {name: job["parallel"] for name in addresses} | {"controller": 1}
     user = {
-        "nr_workers": 1, "eval_processes": max(1, job["scorers"]), "enable_autoresume": False, "extra_cameras": [],
+        "nr_workers": job["processes"], "eval_processes": max(1, job["scorers"]), "enable_autoresume": False, "extra_cameras": [],
         # The boxes as they are in the dataset. Smoothing them would move a braking car by decimetres.
         "smooth_trajectories": False,
-        "prometheus": {"url": None, "worker_ports": [0]},
+        "prometheus": {"url": None, "worker_ports": [0] * job["processes"]},
         "data_source_provider": {"kind": "usdz", "usdz": {"data_dir": job["scenes"]}},
         "renderer": {"kind": "sensorsim", "video_model_config": None},
         "endpoints": {"do_shutdown": False, "startup_timeout_s": 300, **{
@@ -100,11 +112,11 @@ def _said(debug: bytes) -> dict:
 
 async def logged(path: str) -> tuple:
     """(what goes into <name>.npz, what the policy said if it ended the drive, plans asked for, seconds
-    they took)."""
+    they took, how often the controller found no control that follows them)."""
     from alpasim_utils.logs import async_read_pb_log
 
     times, ego, sizes, boxes = [], [], {}, {}
-    ahead, said, plans, spent, stopped = (0.0, 0.0), {}, 0, 0.0, False
+    ahead, said, plans, spent, stopped, lost = (0.0, 0.0), {}, 0, 0.0, False, 0
     async for entry in async_read_pb_log(path):
         kind = entry.WhichOneof("log_entry")
         if kind == "rollout_metadata":
@@ -127,6 +139,8 @@ async def logged(path: str) -> tuple:
             said = _said(entry.driver_return.debug_info.unstructured_debug_info)
             took = said.get("plan_s")
             spent += took if isinstance(took, (int, float)) else 0.0
+        elif kind == "controller_return" and plans:     # before the first plan, the vehicle is set to the recorded path
+            lost += entry.controller_return.solver_stats.failed_solve_count
     names = sorted(boxes)
     others = np.full((len(names), len(times), 3), np.nan)
     for i, name in enumerate(names):
@@ -135,7 +149,7 @@ async def logged(path: str) -> tuple:
     return {"t_us": np.array(times, np.int64), "ego": np.array(ego).reshape(-1, 3), "actors": others,
             "names": np.array(names, str), "labels": np.array([sizes[n][2] for n in names], str),
             "sizes": np.array([sizes[n][:2] for n in names], float).reshape(-1, 2)
-            }, said if stopped else None, plans, spent
+            }, said if stopped else None, plans, spent, lost
 
 
 def _told(version) -> str:
@@ -158,7 +172,7 @@ async def unless_stopped(work, processes: list):
     """Await `work`, but not when one of the processes that it needs has ended: AlpaSim would wait."""
     task = asyncio.ensure_future(work)
     while not (await asyncio.wait([task], timeout=0.2))[0]:
-        gone = [p.args[3] for p in processes if p.poll() is not None]
+        gone = [p.args[4] for p in processes if p.poll() is not None]
         if gone:
             task.cancel()
             raise RuntimeError(f"AlpaSim's controller has stopped ({gone[0]}), see the lines above")
@@ -174,13 +188,17 @@ async def drive(job: dict, say):
     folder, controllers, processes = job["folder"], [], []
     os.makedirs(os.path.join(folder, "drives"), exist_ok=True)
     os.makedirs(os.path.join(folder, "controller"), exist_ok=True)
+    chosen = os.path.join(folder, "alpasim-controller.yaml")
+    with open(chosen, "w") as fh:
+        yaml.safe_dump(CONTROLLER_CONFIG, fh)
     for _ in range(job["parallel"]):
         with socket.socket() as free:
             free.bind(("127.0.0.1", 0))
             port = free.getsockname()[1]
         processes.append(subprocess.Popen(
-            [sys.executable, "-c", CONTROLLER, "--host=127.0.0.1", f"--port={port}", "--log-level=WARNING",
-             f"--log_dir={folder}/controller"], stdout=2, stderr=2, env={**os.environ, "OMP_NUM_THREADS": "1"}))
+            [sys.executable, os.path.abspath(__file__), "--controller", "--host=127.0.0.1", f"--port={port}",
+             "--log-level=WARNING", f"--log_dir={folder}/controller", f"--config={chosen}"], stdout=2, stderr=2,
+            env={**os.environ, "OMP_NUM_THREADS": "1"}))
         controllers.append(f"127.0.0.1:{port}")
     paths = {}
     for name, content in configuration(job, controllers).items():
@@ -206,13 +224,68 @@ async def drive(job: dict, say):
         told = {"case": case["case"], "error": None if result.success else (result.error or "no reason given")}
         if result.success:
             log, = glob.glob(os.path.join(folder, "rollouts", "*", result.rollout_uuid, "rollout.asl"))
-            content, stopped, plans, spent = await logged(log)
+            content, stopped, plans, spent, lost = await logged(log)
             np.savez_compressed(os.path.join(folder, "drives", f"{case['name']}.npz"), **content)
             told |= {"log": os.path.relpath(log, folder), "stopped": stopped, "plans": plans, "plan_s": spent,
                      "metrics": {k: v for k, v in result.aggregated_metrics.items() if math.isfinite(v)}}
+            if lost > WITHOUT_CONTROL:
+                told["error"] = f"the controller found no control in {lost} steps, so the vehicle did not follow the plans"
         say(told)
 
     await unless_stopped(asyncio.gather(*map(one, job["cases"])), processes)
+
+
+def as_late_as_possible(plan: np.ndarray, speed: float) -> Optional[np.ndarray]:
+    """A plan that no vehicle could follow, because it would have to brake harder than BRAKES: its path, but at the times
+    of a vehicle that brakes as hard as it can. None for every other plan. A plan has a row for each of its poses, as
+    seen from the vehicle: seconds from now, x, y and heading.
+
+    AlpaSim's controller looks for the control that takes the vehicle closest to where the plan is in one to two seconds.
+    If the plan is to stand at once, turning away takes it closer than braking alone does: from 25 m/s, it came to rest
+    6 m to the side."""
+    t, x, y, yaw = np.vstack([np.zeros(4), plan[plan[:, 0] > 0]]).T
+    yaw = np.unwrap(yaw)
+    way = np.concatenate([[0.0], np.cumsum(np.diff(x) * np.cos(yaw[1:]) + np.diff(y) * np.sin(yaw[1:]))])
+    when = np.arange(21) / 10
+    planned, braking = np.interp(when, t, way), np.minimum(when, speed / BRAKES)
+    possible = np.maximum(planned, speed * braking - BRAKES * braking ** 2 / 2)
+    if (possible - planned)[10:].max() < 0.05:
+        return None
+    onward = np.concatenate([[True], way[1:] > np.maximum.accumulate(way)[:-1]])
+    way, x, y, yaw = way[onward], x[onward], y[onward], yaw[onward]
+    straight_on = np.maximum(possible - way[-1], 0.0)
+    return np.stack([when, np.interp(possible, way, x) + straight_on * math.cos(yaw[-1]),
+                     np.interp(possible, way, y) + straight_on * math.sin(yaw[-1]), np.interp(possible, way, yaw)], 1)
+
+
+def controller():
+    """AlpaSim's controller, but one that ends with whoever has started it, does not give up so soon (ITERATIONS), and is
+    never asked to brake harder than a vehicle can (BRAKES)."""
+    ctypes.CDLL(None).prctl(1, signal.SIGTERM)
+    from alpasim_controller.mpc_impl import nonlinear_mpc
+
+    solver, driver = nonlinear_mpc.do_mpc.controller.MPC, nonlinear_mpc.NonlinearMPC
+    setup, control = solver.setup, driver._compute_control
+
+    def patient(self):
+        self.settings.nlpsol_opts["ipopt.max_iter"] = ITERATIONS
+        setup(self)
+
+    def possible(self, asked):
+        plan, now = asked.reference_trajectory, asked.timestamp_us
+        rows = np.column_stack([(plan.timestamps_us.astype(np.int64) - now) / 1e6, plan.positions[:, :2], plan.yaws])
+        rows = as_late_as_possible(rows.astype(float), max(0.0, float(asked.state[3])))
+        if rows is not None:
+            t, x, y, yaw = rows.T
+            nothing = np.zeros_like(yaw)
+            asked.reference_trajectory = type(plan)(
+                (now + t * 1e6).round().astype(np.uint64), np.column_stack([x, y, nothing]).astype(np.float32),
+                np.column_stack([nothing, nothing, np.sin(yaw / 2), np.cos(yaw / 2)]).astype(np.float32))
+        return control(self, asked)
+
+    solver.setup, driver._compute_control = patient, possible
+    sys.argv[:2] = ["controller"]
+    runpy.run_module("alpasim_controller.server", run_name="__main__")
 
 
 def leave(status: int):
@@ -227,6 +300,9 @@ def leave(status: int):
 def main():
     if sys.argv[1:] == ["--version"]:
         print(simulator_version())
+        return
+    if sys.argv[1:2] == ["--controller"]:
+        controller()
         return
     parent = os.getppid()
     signal.signal(signal.SIGTERM, lambda *_: leave(1))

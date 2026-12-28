@@ -314,9 +314,24 @@ def _says(match, answer, *parts):
 def test_policies_by_rule_run_wherever_their_inputs_are(registry, sheets):
     for level in ("open_loop", "closed_loop_tracks", "closed_loop_images"):
         _says(registry.match(*sheets("route_idm", "synthetic"), level), registry.RUNS)
+        expect(not registry.match(*sheets("route_idm", "synthetic"), level)["remarks"], "it has the route of the dataset")
     _says(registry.match(*sheets("route_idm", "nvidia"), "open_loop"), registry.CANNOT, "no route")
     _says(registry.match(*sheets("reactive_idm", "nvidia"), "closed_loop_tracks"), registry.RUNS)
     _says(registry.match(*sheets("reactive_idm", "nvidia"), "closed_loop_images"), registry.CANNOT, "can draw")
+
+
+def test_in_closed_loop_the_recorded_path_is_a_route(registry, sheets):
+    """The simulator makes one of it for every dataset. Whoever reads a result is told."""
+    p, d = sheets("route_idm", "nvidia")
+    found = registry.match(p, d, "closed_loop_tracks")
+    _says(found, registry.RUNS)
+    expect(found["remarks"] == ["its route is the path of the recorded driver, since the dataset has none"], f"{found['remarks']}")
+    _says(registry.match(p, {**d, "renderer": "stand_in:Renderer"}, "closed_loop_images"), registry.RUNS)
+    expect(not registry.match(*sheets("reactive_idm", "nvidia"), "closed_loop_tracks")["remarks"], "it follows no route")
+    p["needs"]["map"] = True
+    found = registry.match(p, d, "closed_loop_tracks")
+    _says(found, registry.CANNOT, "the dataset has no map")
+    expect("route" not in "; ".join(found["reasons"]) and not found["remarks"], f"{found}")
 
 
 def test_a_policy_that_looks_needs_images_of_the_kind_it_knows(registry, sheets):

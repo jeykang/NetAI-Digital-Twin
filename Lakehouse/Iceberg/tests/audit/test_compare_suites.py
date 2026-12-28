@@ -366,7 +366,7 @@ def decide(tmp_path, monkeypatch):
         runs.version, runs.started = version, started or runs.started
         monkeypatch.setattr(run_suite, "run", lambda suite, policy, **more: {
             **runs(suite, policy, **more), "run_id": f"{suite['name']}--{policy}--{version if policy == terms['policy'] else 0}"})
-        decide.said, decide.seeds = [], runs.seeds
+        decide.said, decide.seeds, decide.given_up = [], runs.seeds, runs.given_up
         done = compare_suites.decide(terms, runs=str(tmp_path), say=decide.said.append, **(places or {}))
         stored = json.loads((tmp_path / "comparisons" / "mine" / "verdict.json").read_text())
         expect(stored == {k: v for k, v in done.items() if k != "folder"}, "what is stored is not what is returned")
@@ -501,6 +501,20 @@ def test_a_comparison_stops_when_nobody_can_be_judged(written, decide):
            and "Start the comparison again" in unfinished["why"], f"{unfinished['why']}")
 
 
+def test_what_the_simulator_cannot_finish_counts_for_nobody(written, decide):
+    """The recorded driver finds out in each of the two suites. Its cases are known before the policy starts."""
+    done, _ = decide(written(), HARDER, never={"synthetic-busy": 1})
+    expect(done["verdict"] == "inconclusive" and "29 drives are too few" in done["why"] and (done["result"]["cases"], done["result"]["control_cases"]) == (29, 30)
+           and len(done["scenes"]) == 59, f"{done['why']}")
+    expect([(policy, suite, list(given.values())) for policy, suite, given in decide.given_up] == [
+        ("replay_human", "synthetic-busy", []), *((policy, suite, ["ValueError: it turns"]) for policy, suite in (
+            ("replay_human", "synthetic-quiet"), ("constant_velocity", "synthetic-busy"), ("constant_velocity", "synthetic-quiet")))], f"{decide.given_up}")
+    expect(decide.said[:2] == ["  recorded driver   fails in 0 of 30 cases of synthetic-busy, and the simulator cannot finish 1, which are left out",
+                               "  recorded driver   fails in 0 of 30 cases of synthetic-quiet"], f"{decide.said}")
+    expect(done["remarks"] == ["synthetic-busy: the simulator cannot finish 1 of 30 cases, not even with the recorded driver, and nobody is judged by them. It says "
+                               "of the first one: ValueError: it turns"], f"{done['remarks']}")
+
+
 def test_terms_cannot_be_changed_afterwards(written, decide, tmp_path):
     import compare_suites
 
@@ -598,11 +612,11 @@ def test_the_comparisons_in_the_repository(adapter, tmp_path, monkeypatch):  # n
     import compare_suites
     import suites
 
-    expect(compare_suites.names() == ["nvidia-constant-velocity", "nvidia-reactive-idm", "synthetic-constant-velocity", "synthetic-route-idm"], "add it here")
+    expect(compare_suites.names() == ["nvidia-constant-velocity", "nvidia-route-idm", "synthetic-constant-velocity", "synthetic-route-idm"], "add it here")
     for name in ("synthetic-constant-velocity", "synthetic-route-idm"):
         terms = compare_suites.load(name)
         expect((terms["suite"], terms["control"]) == ("synthetic-busy", "synthetic-quiet"), f"{terms}")
-    for name in ("nvidia-constant-velocity", "nvidia-reactive-idm"):
+    for name in ("nvidia-constant-velocity", "nvidia-route-idm"):
         with pytest.raises(compare_suites.registered.TermsError, match=f"there is no suite 'gold-tracks'.*{name}.yaml may say how it is built"):
             compare_suites.load(name)
 
@@ -615,7 +629,7 @@ def test_the_comparisons_in_the_repository(adapter, tmp_path, monkeypatch):  # n
     path.write_text(json.dumps(_release({f"crossing-{k:02}": 11_000_000 for k in range(1, 4)}, {f"bend-{k:02}": None for k in range(1, 13)})))
     for command in commands:
         suites.main([*command.replace("$R", str(path)).replace("3174", "3").split(), "--folder", suites.FOLDER])
-    for name in ("nvidia-constant-velocity", "nvidia-reactive-idm"):
+    for name in ("nvidia-constant-velocity", "nvidia-route-idm"):
         terms = compare_suites.load(name)
         both = [suites.load(terms[who]) for who in ("suite", "control")]
         expect([suite["chosen"] for suite in both] == ["all 3 clips in Gold", "3 drawn from 12 clips outside Gold"], f"{both}")

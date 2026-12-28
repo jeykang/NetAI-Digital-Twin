@@ -11,8 +11,8 @@ As in a gate, the terms are registered before anything runs (registered.py): the
 margin within which two suites count as equally hard. Except for their clips, the two suites must match: dataset, level, length of
 the drives, and the rule for when the policy takes over. Otherwise the difference could come from there.
 
-  1. The recorded driver drives both. Any case in which it fails is left out. If these are more than one in twenty of a suite, the
-     evaluation is at fault and the comparison stops.
+  1. The recorded driver drives both. Any case in which it fails, or that the simulator cannot finish with it, is left out. If these
+     are more than one in twenty of a suite, the evaluation is at fault and the comparison stops.
   2. The policy drives both, and the two groups of drives are compared.
 
 The difference is the share of failed cases in the suite minus that in the control (or the score in the control minus that in the
@@ -196,8 +196,10 @@ def decide(terms: dict, *, runs: str = run_suite.RUNS, policy: Optional[dict] = 
            "releases": {who: suite.get("release") for who, suite in both.items()}, "runs": {}, "result": None, "classes": [], "scenes": [],
            "remarks": _about(both), "earlier": [], "finished_at": None}
 
+    undrivable: Dict[str, str] = {}
+
     def drive(role: str, name: str, suite: dict, **where) -> dict:
-        return registered.run(out, "comparison", role, name, suite, seeds=terms["seeds"], runs=runs, **{**places, **where})
+        return registered.run(out, "comparison", role, name, suite, undrivable, seeds=terms["seeds"], runs=runs, **{**places, **where})
 
     try:
         unfit: FrozenSet[str] = frozenset()

@@ -4,6 +4,7 @@ it is, and a drive that did not take place is never a result.
 The tests with `alpasim` drive for real. They need ALPASIM_PYTHON, an interpreter that has AlpaSim
 (evaluation/README.md); no GPU and no dataset."""
 import dataclasses
+import itertools
 import json
 import math
 import os
@@ -121,26 +122,144 @@ def test_the_same_clip_is_the_same_scene_and_a_changed_one_is_not(adapter, tmp_p
         expect(alpasim_scene.write(changed, path) != first, f"{what} has changed, the uuid has not")
 
 
+def _onward(sc, folder):
+    """The scene's path from the last label on: times in seconds after it, and places."""
+    about, recording, _, _ = _read_scene(sc, folder)
+    stamps = np.array(recording["T_rig_world_timestamps_us"])
+    places = np.array(recording["T_rig_worlds"])[:, :2, 3]
+    expect((np.diff(stamps) > 0).all(), "AlpaSim takes no path with two poses at the same time")
+    after = stamps >= about["time_range"]["end"]
+    return (stamps[after] - about["time_range"]["end"]) / 1e6, places[after], np.diff(stamps) / 1e6
+
+
 def test_the_route_does_not_say_where_the_recorded_driver_stopped(adapter, tmp_path):
     """AlpaSim makes the route of the recorded path, 80 m of it. At the end of a clip there has to be
-    as much ahead as anywhere else, but at times that no drive reaches."""
+    as much ahead as anywhere else, but nothing of it in the five seconds that the recorded driver plans."""
     sc = adapter.load("standing-03")            # the driver stands behind the cars at the end
-    _, recording, _, _ = _read_scene(sc, tmp_path)
-    stamps, places = recording["T_rig_world_timestamps_us"], np.array(recording["T_rig_worlds"])[:, :2, 3]
-    n = len(sc.ego)
-    onward = places[n - 1:]
+    seconds, places, steps = _onward(sc, tmp_path)
+    still = places[seconds <= 5.0]
+    expect(len(still) == 51 and np.abs(still - still[0]).max() < 1e-6, f"the recorded driver goes on: {still[-1] - still[0]}")
+    onward = places[seconds >= 5.0]
     lengths = np.linalg.norm(np.diff(onward, axis=0), axis=1)
-    expect(lengths.sum() > 190 and lengths.max() < 5, f"{lengths.sum():.0f} m, up to {lengths.max():.1f} m apart")
-    expect(all(b > a for a, b in zip(stamps, stamps[1:])) and stamps[n] > stamps[n - 1] + 60_000_000, "somebody still drives")
+    expect(lengths.sum() > 190 and 2.0 <= lengths.min() and lengths.max() < 5, f"{lengths.sum():.0f} m, {lengths.min():.1f} to {lengths.max():.1f} m apart")
     turns = np.diff(np.unwrap(np.arctan2(*np.diff(onward, axis=0).T[::-1])))
     expect(np.abs(turns).max() < 0.2, f"the way turns by {np.abs(turns).max():.2f} rad after the clip")
-    # Without a route, what has been recorded after the last label is the best guess, thinned out.
-    cut = {k: [b for b in t if b.t_us <= 9_000_000] for k, t in sc.agents.items()}
-    about, recording, _, _ = _read_scene(dataclasses.replace(sc, agents=cut, route=None), tmp_path)
-    stamps = recording["T_rig_world_timestamps_us"]
-    expect(about["time_range"]["end"] == 9_000_000 and 9_000_000 < stamps[-1] <= sc.ego[-1].t_us, f"{about} {stamps[-1]}")
-    rest = np.array(recording["T_rig_worlds"])[stamps.index(9_000_000):, :2, 3]
-    expect(np.linalg.norm(np.diff(rest, axis=0), axis=1).min() >= 2.0, "standing still turns the route round")
+    # AlpaSim smooths a path the more, the longer it lasts for its poses, and takes the speed at the takeover from that.
+    expect(np.allclose(steps, 0.1), f"there is a pause of {steps.max()} s in the path")
+    # Without a route, what has been recorded after the last label is the best guess, thinned out after five seconds.
+    cut = {k: [b for b in t if b.t_us <= 5_000_000] for k, t in sc.agents.items()}
+    seconds, places, steps = _onward(dataclasses.replace(sc, agents=cut, route=None), tmp_path)
+    expect(np.allclose(steps, 0.1), f"there is a pause of {steps.max()} s in the path")
+    for at, place in zip(seconds[:51], places):
+        e = sc.ego_at(5_000_000 + round(at * 1e6))
+        expect(math.dist(place, (e.x - sc.ego[0].x, e.y - sc.ego[0].y)) < 1.0, f"{at} s after the last label it is not where it was")
+    rest = np.linalg.norm(np.diff(places[50:], axis=0), axis=1)
+    expect(len(rest) > 3 and rest.min() >= 2.0, "standing still turns the route round")
+
+
+def _drives(speed, seconds=20.0, *, step_s=0.1, noise=0.0, turn=0.0):
+    """Poses of somebody who drives along x with speed(t), negative backwards."""
+    from scenario import EgoState
+
+    out, x, y = [], 0.0, 0.0
+    for k in range(round(seconds / step_s) + 1):
+        t = k * step_s
+        out.append(EgoState(round(t * 1e6), x + noise * math.sin(37.0 * k), y + noise * math.cos(53.0 * k), turn * t,
+                            speed(t) * math.cos(turn * t), speed(t) * math.sin(turn * t)))
+        x, y = x + speed(t) * step_s * math.cos(turn * (t + step_s / 2)), y + speed(t) * step_s * math.sin(turn * (t + step_s / 2))
+    return out
+
+
+def _alone(sc, name, ego, last_s=20.0):
+    """A clip on an empty road, with somebody far ahead who has labels for so long. Without a route."""
+    from scenario import AgentBox
+
+    far = [AgentBox(k * 100_000, "far", 900.0, 0.0, 0.0, 4.5, 1.9, "car") for k in range(round(last_s * 10) + 1)]
+    return dataclasses.replace(sc, clip_id=name, ego=ego, agents={"far": far}, route=None, road_edges=None, meta={})
+
+
+def _shaky(ego, off_m=0.01, seed=1):
+    """The same drive in a recording like those of Argoverse 2: a pose every 5 to 10 ms, two at some moments, and each a little off."""
+    from scenario import EgoState
+
+    known = np.array([(e.t_us, e.x, e.y, e.yaw, e.vx, e.vy) for e in ego])
+    times, steps = [int(known[0, 0])], itertools.cycle((5_000, 7_500, 0, 7_500, 5_000, 10_000))
+    while times[-1] < known[-1, 0]:
+        times.append(times[-1] + next(steps))
+    off = np.random.default_rng(seed).normal(0.0, off_m, (len(times), 3)) * (1.0, 1.0, 0.1)
+    return [EgoState(t, *(np.array([np.interp(t, known[:, 0], known[:, k]) for k in range(1, 6)]) + (*o, 0.0, 0.0)).tolist()) for t, o in zip(times, off)]
+
+
+def test_a_scene_has_no_more_poses_than_alpasim_can_smooth(adapter, tmp_path):
+    """The closer they are, the less it smooths them, and the more of what they are off by turns up in speed and acceleration."""
+    import alpasim_scene
+
+    shaky = _shaky(_drives(lambda t: 10.0))
+    for what, ego, all_of_them in (("dense", shaky, False), ("three", shaky[:3], False), ("33 a second", _drives(lambda t: 10.0, step_s=0.03), False),
+                                   *((f"every {s:.3f} s", _drives(lambda t: 10.0, step_s=s), True) for s in (1 / 15, 0.1, 0.5))):
+        sc = _alone(adapter.load("lead-01"), what, ego)
+        about, recording, _, _ = _read_scene(sc, tmp_path)
+        stamps = np.array(recording["T_rig_world_timestamps_us"]) - 1_000_000
+        there = {e.t_us: e for e in reversed(sc.ego)}           # of two at one moment, the first one
+        end = alpasim_scene.span_us(sc)[1]
+        n = int(np.searchsorted(stamps, end)) + 1
+        expect(stamps[0] == 0 and stamps[n - 1] == end == about["time_range"]["end"] - 1_000_000, f"{what}: from {stamps[0]} to {stamps[n - 1]}")
+        gaps = np.diff(stamps)
+        expect(n == len(ego) if all_of_them else n == 2 if what == "three" else gaps.min() >= 60_000 and gaps.max() < 120_000, f"{what}: {gaps}")
+        places = np.array(recording["T_rig_worlds"])[:n, :2, 3]
+        expect(np.allclose(places, [(there[t].x - round(ego[0].x), there[t].y - round(ego[0].y)) for t in stamps[:n].tolist()], atol=2e-5), f"{what}: another path")
+
+
+def _refused(points, start):
+    """AlpaSim's rule for a drive that begins at one of these points (RouteGenerator, commit ALPASIM_COMMIT)."""
+    kept = [points[start]]
+    for p in points[start + 1:]:
+        if math.dist(p, kept[-1]) >= 0.2:
+            kept.append(p)
+    for a, b, c in zip(kept, kept[1:], kept[2:]):
+        turn = math.atan2(c[1] - b[1], c[0] - b[0]) - math.atan2(b[1] - a[1], b[0] - a[0])
+        if abs(math.remainder(turn, 2 * math.pi)) > math.radians(150):
+            return True
+    return False
+
+
+STOPS = {"never": lambda t: 8.0, "stands for a while": lambda t: 8.0 if t < 8 else 0.0 if t < 13 else 5.0,
+         "rolls back a little": lambda t: 5.0 if t < 8 else 0.0 if t < 10 else -0.15 if t < 11 else 0.0 if t < 12 else 5.0,
+         "rolls back": lambda t: 5.0 if t < 8 else 0.0 if t < 10 else -0.45 if t < 11 else 0.0 if t < 12 else 5.0,
+         "parks backwards": lambda t: 5.0 if t < 12 else -1.0}
+
+
+@pytest.mark.parametrize("name, noise, turn, back", [
+    ("never", 0.0, 0.0, False), ("never", 0.02, 0.6, False), ("stands for a while", 0.0, 0.0, False),
+    ("stands for a while", 0.03, 0.1, False), ("rolls back a little", 0.0, 0.0, False), ("rolls back", 0.0, 0.0, True),
+    ("rolls back", 0.02, 0.3, True), ("parks backwards", 0.0, 0.0, True), ("stands for a while", 0.2, 0.0, True)])
+def test_a_path_that_turns_back_is_known_before_alpasim_refuses_it(evaluation, name, noise, turn, back):
+    import alpasim_scene
+
+    points = [(e.x, e.y) for e in _drives(STOPS[name], noise=noise, turn=turn)]
+    found = alpasim_scene.turns_back(points)
+    expect((found is not None) == back == any(_refused(points, k) for k in range(len(points))), f"{found}")
+    if back:                                    # it is the first one: until there, no drive is refused
+        expect(not any(_refused(points[:found], k) for k in range(found)) and any(_refused(points[:found + 1], k) for k in range(found)), f"{found}")
+    expect(alpasim_scene.turns_back(points[:2]) is None is alpasim_scene.turns_back([]), "two points turn nowhere")
+
+
+@pytest.mark.parametrize("name, last_s", [("rolls back", 9.0), ("rolls back", 10.2), ("parks backwards", 11.0), ("parks backwards", 5.0)])
+@pytest.mark.parametrize("route", [False, True])
+def test_the_path_does_not_turn_back_after_the_clip(adapter, tmp_path, name, last_s, route):
+    """The recording goes on after the last label, and the driver parks. That is no reason to lose the clip."""
+    import alpasim_scene
+
+    sc = _alone(adapter.load("lead-01"), name, _drives(STOPS[name], 40.0), last_s)
+    if route:
+        sc = dataclasses.replace(sc, route=[(float(x), 0.5) for x in range(-10, 400, 5)])
+    farthest = max(e.x for e in sc.ego[:round(10 * (12.5 if name == "parks backwards" else 11))])
+    seconds, places, steps = _onward(sc, tmp_path)
+    expect(np.allclose(steps, 0.1) and seconds[-1] >= 5.0, f"up to {seconds[-1]} s after the clip, with a pause of {steps.max()} s")
+    expect(alpasim_scene.turns_back(places) is None, "it turns back")
+    # As far as the driver went, less what it is thinned out by: AlpaSim's 0.2 m, and 2 m from five seconds after the clip on.
+    end, thinned = places[-1][0], 0.21 if last_s > 5.0 else 2.01
+    expect(end > farthest + 150 if route else -1e-6 < farthest - end < thinned, f"it ends at {end}, the driver turned at {farthest}")
 
 
 def test_a_clip_that_is_too_short_is_not_driven(adapter):
@@ -236,6 +355,38 @@ def test_a_drive_ends_at_what_goes_wrong_first(adapter):
         expect((got["outcome"], got["fault"], got["score"]) == (outcome, "no_plan", 0.0), f"{steps}: {got}")
     at_once = closed_loop.score_drive(sc, TAKEOVER_US, DRIVE_S, path[:1], fault="plan_failed")
     expect(at_once["outcome"] == "policy-fault" and at_once["dist_m"] == 0 and at_once["end_us"] == TAKEOVER_US, f"{at_once}")
+
+
+def test_who_runs_into_a_vehicle_that_waits_for_it_ends_no_drive(adapter):
+    """The others do not react. The recorded driver was gone when they came, and so they drive through whoever lets them pass."""
+    import closed_loop
+    from scenario import AgentBox
+
+    sc = adapter.load("standing-05")
+    v, e = _speed(sc), sc.ego_at(TAKEOVER_US)
+    c, s, stands_at = math.cos(e.yaw), math.sin(e.yaw), 3.0 * v / 2         # it brakes evenly for three seconds
+
+    def boxes(when):                            # a cyclist from the left, at 4 m/s, a metre behind the front bumper
+        for k in range(round((DRIVE_S + 4) * 10)):
+            ahead, left = stands_at + sc.ego_center + sc.ego_length / 2 - 1.0, 4.0 * (when - (k / 10 - 2))
+            yield AgentBox(TAKEOVER_US - 2_000_000 + k * 100_000, "cyclist", e.x + c * ahead - s * left, e.y + s * ahead + c * left,
+                           e.yaw - math.pi / 2, 1.8, 0.6, "bicycle")
+
+    def score(way, when):
+        scene = dataclasses.replace(sc, agents={"cyclist": list(boxes(when))})
+        return closed_loop.score_drive(scene, TAKEOVER_US, DRIVE_S, _path(sc, lambda t: (way(t), 0.0)))
+
+    def waits(t):                               # and drives on after eight seconds
+        return v * min(t, 3.0) - v / 6 * min(t, 3.0) ** 2 + max(0.0, t - 8.0) ** 2 / 2
+
+    got = score(waits, 5.5)
+    expect(got["outcome"] == "clean" and not got["failed"] and got["ttc"] == 1.0 and got["score"] > 0.6, f"it waits for the cyclist: {got}")
+    late = score(waits, 3.6)
+    expect(late["outcome"] == "clean" and late["ttc"] < 1.0, f"it stops just before the cyclist is there: {late}")
+    rolls = score(lambda t: waits(min(t, 3.0)) + 0.3 * max(0.0, t - 3.0), 5.5)
+    expect(rolls["outcome"] == "collision" and rolls["collision_track"] == "cyclist", f"it rolls on into the way of the cyclist: {rolls}")
+    through = score(lambda t: v * t, 3.0 / 2)
+    expect(through["outcome"] == "collision", f"it does not brake: {through}")
 
 
 def test_standing_still_is_a_failure_only_where_the_recorded_driver_drove(adapter):
@@ -452,6 +603,156 @@ def test_the_recorded_driver_gets_through_every_situation(alpasim, adapter, tmp_
         expect(all(again[k] == row[k] for k in again), f"{clip}: a stored drive has another score: {again}")
 
 
+def test_the_controller_is_the_one_that_alpasim_chooses_itself(evaluation, tmp_path):
+    """Its server takes another one if it is not told. Its own command always tells it."""
+    import alpasim_drive
+
+    if not os.environ.get("ALPASIM_PYTHON"):
+        pytest.skip("ALPASIM_PYTHON is not set")
+    (tmp_path / "ours.yaml").write_text(json.dumps(alpasim_drive.CONTROLLER_CONFIG))
+    (tmp_path / "read.py").write_text("""
+import dataclasses, json, os, sys
+import alpasim_controller
+from alpasim_controller.mpc_controller import ControllerConfig
+from alpasim_utils.yaml_utils import typed_parse_config
+from omegaconf import OmegaConf
+theirs = os.path.join(os.path.dirname(alpasim_controller.__file__), "../../wizard/configs/controller/default.yaml")
+print(json.dumps([dataclasses.asdict(OmegaConf.to_object(typed_parse_config(path, ControllerConfig))) for path in (sys.argv[1], theirs)]))
+""")
+    told = subprocess.run([os.environ["ALPASIM_PYTHON"], str(tmp_path / "read.py"), str(tmp_path / "ours.yaml")], capture_output=True, text=True)
+    expect(told.returncode == 0, told.stderr)
+    ours, theirs = json.loads(told.stdout.splitlines()[-1])
+    expect(ours == theirs and ours["mpc_implementation"] == "nonlinear", f"{ours} {theirs}")
+
+
+class _Clips:
+    """An adapter for clips that a test has made up."""
+    name = "synthetic"
+
+    def __init__(self, *clips):
+        self.clips = {sc.clip_id: sc for sc in clips}
+
+    def load(self, clip_id):
+        return self.clips[clip_id]
+
+
+def test_a_drive_begins_as_fast_as_the_recorded_one(alpasim, adapter):
+    """AlpaSim takes the speed from a smoothed path. When the scene ended with a pause, it was up to 0.8 m/s too low."""
+    for clip, takeover_us in (("crossing-02", 5_500_000), ("bend-09", 7_900_000), ("crossing-09", 7_900_000)):
+        sc = adapter.load(clip)
+        row, = alpasim("policies:ConstantVelocity", [_case(clip, takeover_us=takeover_us)]).values()
+        now, soon = sc.ego_at(takeover_us), sc.ego_at(takeover_us + 100_000)
+        ours, recorded = math.dist(*(p[1:3] for p in row["path"][:2])) / 0.1, math.dist((now.x, now.y), (soon.x, soon.y)) / 0.1
+        expect(abs(ours - recorded) < 0.05, f"{clip}: {ours} m/s in the first tenth of a second, not {recorded}")
+
+
+def test_a_dense_and_shaky_recording_gives_the_vehicle_no_kick(alpasim, adapter):
+    """AlpaSim takes speed and acceleration at the takeover from the path. From the poses of Argoverse 2 as they are, it got up to
+    28 m/s2, the vehicle swerved by half a metre, and constant velocity drove at another speed than the recorded driver."""
+    clips = _Clips(*(_alone(adapter.load("lead-01"), f"shaky-{k}", _shaky(_drives(lambda t: 10.0), seed=k)) for k in range(4)))
+    for policy, more in (("ReplayHuman", {"send_recording": True}), ("ConstantVelocity", {})):
+        for name, row in alpasim(f"policies:{policy}", [_case(name) for name in clips.clips], clips, **more).items():
+            path = np.array(row["path"])
+            speeds = np.linalg.norm(np.diff(path[:, 1:3], axis=0), axis=1) / 0.1
+            expect(np.abs(speeds - 10.0).max() < 0.3 and np.abs(path[:, 2]).max() < 0.3, f"{policy}, {name}: {speeds.min():.2f} to {speeds.max():.2f} m/s, {np.abs(path[:, 2]).max():.2f} m aside")
+
+
+def test_the_recorded_driver_can_stop_and_drive_off_again(alpasim, adapter):
+    """With one of AlpaSim's controllers, the vehicle stands forever once it has braked to a stop."""
+    speeds = {"at a light": lambda t: max(0.0, 8.0 - 2.0 * max(0.0, t - 5.0)) if t < 12 else min(8.0, 1.5 * (t - 12)),
+              "already there": lambda t: 0.0 if t < 10 else min(8.0, 1.5 * (t - 10)),
+              "at the end": lambda t: 0.0 if t < 14 else 1.0 * (t - 14)}
+    clips = _Clips(*(_alone(adapter.load("lead-01"), name, _drives(speed)) for name, speed in speeds.items()))
+    rows = alpasim("policies:ReplayHuman", [_case(name) for name in speeds], clips, send_recording=True)
+    for name, row in rows.items():
+        sc = clips.load(name)
+        far = sc.ego_at(17_000_000).x - sc.ego_at(TAKEOVER_US).x
+        expect(not row["failed"] and row["max_gap_m"] < 0.5 and abs(row["path"][-1][1] - row["path"][0][1] - far) < 0.5,
+               f"{name}: {row['outcome']}, {row['path'][-1][1] - row['path'][0][1]} of {far} m, {row['max_gap_m']} m off")
+
+
+def test_alpasim_refuses_a_path_that_turns_back_but_not_for_what_comes_after_the_clip(alpasim, adapter):
+    """The first is why suites.py leaves such clips out, and may be over with another version of AlpaSim."""
+    import closed_loop
+
+    lead = adapter.load("lead-01")
+    parks = _Clips(_alone(lead, "after it", _drives(STOPS["parks backwards"], 40.0), 11.9), _alone(lead, "in it", _drives(STOPS["rolls back"])))
+    row, = alpasim("policies:ReplayHuman", [_case("after it", takeover_us=3_800_000)], parks, drive_s=8.0, send_recording=True).values()
+    expect(not row["failed"] and row["max_gap_m"] < 0.5, f"{row['outcome']}, {row['max_gap_m']} m off")
+    with pytest.raises(AssertionError, match="folds back on itself"):
+        alpasim("policies:ReplayHuman", [_case("in it")], parks, send_recording=True)
+    expect(closed_loop.not_covered(parks.load("in it"), TAKEOVER_US, 2.0, DRIVE_S) is None, "it was left out for something else")
+
+
+def test_a_plan_that_stops_too_soon_becomes_one_that_a_vehicle_can_follow(evaluation):
+    from alpasim_drive import as_late_as_possible
+
+    t = np.arange(41) / 10
+
+    def plan(way, bend=False):
+        way = way + 0.0 * t
+        return np.stack([t, 20 * np.sin(way / 20), 20 * (1 - np.cos(way / 20)), way / 20] if bend else [t, way, 0 * t, 0 * t], 1)
+
+    def braked(speed, most):
+        until = np.minimum(t, speed / most)
+        return speed * until - most * until ** 2 / 2
+
+    for name, way, speed in (("as fast as now", 12 * t, 12.0), ("faster", 60 * t, 5.0), ("brakes with 7.9 m/s2", braked(12.0, 7.9), 12.0),
+                             ("stands", 0 * t, 0.0), ("starts", 1.5 * t ** 2, 0.0), ("stops soon", np.minimum(12 * t, 9.5), 12.0)):
+        expect(as_late_as_possible(plan(way), speed) is None, f"{name}: a vehicle can do this")
+    for name, way in (("stands at once", 0 * t), ("drives back", -5 * t), ("stops too soon", np.minimum(12 * t, 6.0)),
+                      ("crawls on", np.minimum(12 * t, 4 + t)), ("drives on later", np.maximum(braked(12.0, 30.0), 9 * (t - 2)))):
+        possible = np.maximum(way, braked(12.0, 8.0))[:21]
+        for bend in (False, True):
+            got = as_late_as_possible(plan(way, bend), 12.0)
+            on = np.minimum(possible, max(way.max(), 0.0))          # the plan has a path up to here, and then it goes straight on
+            want = plan(np.append(on, 0 * t[21:]), bend)[:21]
+            want[:, 1:3] += (possible - on)[:, None] * np.stack([np.cos(want[-1, 3]), np.sin(want[-1, 3])])
+            expect(np.abs(got - want).max() < 0.02, f"{name}, {'in a bend' if bend else 'straight'}:\n{got[::5]}\n{want[::5]}")
+    was = np.array([[-0.2, 3.0, 5.0, 1.0], [-0.1, 6.0, 8.0, 1.0]])
+    expect(np.array_equal(as_late_as_possible(np.vstack([was, plan(0 * t)]), 12.0), as_late_as_possible(plan(0 * t), 12.0)), "what is over still counts")
+
+
+def test_who_wants_to_stand_at_once_brakes_as_hard_as_it_can(alpasim, adapter):
+    """No vehicle can follow such a plan. In AlpaSim's own controller, it drove on as if nobody had asked it to brake, or turned away."""
+    clips = [_alone(adapter.load("lead-01"), f"at-{speed}", _drives(lambda t, speed=speed: float(speed))) for speed in (9, 12, 25)]
+    rows = alpasim("policies:Stationary", [_case(sc.clip_id) for sc in clips], _Clips(*clips))
+    for sc in clips:
+        path, speed = rows[sc.clip_id]["path"], sc.ego[0].vx
+        way, aside = path[-1][1] - path[0][1], max(abs(p[2] - path[0][2]) for p in path)
+        expect(rows[sc.clip_id]["outcome"] == "no-progress" and path[-1][1] - path[-6][1] < 0.02 and aside < 0.02
+               and speed ** 2 / (2 * 9.0) < way < speed ** 2 / (2 * 8.0) + 0.2 * speed, f"{sc.clip_id}: {rows[sc.clip_id]['outcome']}, {way} m, {aside} m to the side")
+
+
+def test_a_vehicle_that_does_not_follow_the_plans_says_nothing_about_the_policy(adapter, tmp_path, monkeypatch):
+    """If the solver finds no control, the vehicle goes on with the one that it has. Nobody must be blamed for what comes of it."""
+    import closed_loop
+    from policy_client import served
+
+    if not os.environ.get("ALPASIM_PYTHON"):
+        pytest.skip("ALPASIM_PYTHON is not set")
+    program = (LAKEHOUSE / "evaluation" / "alpasim_drive.py").read_text()
+    expect(program.count("\nITERATIONS = 300\n") == 1, "it is set in another way")
+    (tmp_path / "alpasim_drive.py").write_text(program.replace("\nITERATIONS = 300\n", "\nITERATIONS = 3\n"))
+    monkeypatch.setattr(closed_loop, "HERE", str(tmp_path))
+    with served("policies:ConstantVelocity", log=str(tmp_path / "policy.log")) as address:
+        row, = closed_loop.drives(adapter, [_case("lead-03")], policy=address, folder=str(tmp_path / "drives"))
+    expect((row["status"], row["reason"]) == ("dropped", "simulation_failed") and "no control in 1" in row["detail"], f"{row}")
+
+
+def test_who_follows_a_route_stops_where_it_ends(alpasim, adapter):
+    """Without a route in the dataset it is the recorded path, which ends with the clip. A policy that is faster gets there
+    before the drive is over, and AlpaSim has no point of the route for it any more."""
+    slow, parks = (_alone(adapter.load("lead-01"), name, _drives(speed)) for name, speed in (
+        ("slow", lambda t: 3.0), ("parks", lambda t: max(0.0, 6.0 - 1.0 * max(0.0, t - 5.0)))))
+    rows = alpasim("policies:RouteIDM", [_case("slow"), _case("parks")], _Clips(slow, parks))
+    for sc in (slow, parks):
+        row, end = rows[sc.clip_id], sc.ego[-1].x
+        reached, before = row["path"][-1][1], row["path"][-6][1]
+        expect(not row["failed"] and abs(reached - before) < 0.02 and -0.5 < reached - end < 2.5,
+               f"{sc.clip_id}: {row['outcome']} {row['fault']}, stands at {reached} m, {reached - before} m in the last half second; the way ends at {end}")
+
+
 def test_a_policy_fails_for_what_it_does_not_see_and_the_log_says_so_too(alpasim, tmp_path):
     clips = {"lead-01": "clean", "standing-01": "collision", "crossing-02": "collision", "bend-02": "off-road"}
     rows = alpasim("policies:ConstantVelocity", [_case(c, seed=k + 5) for k, c in enumerate(clips)], alpasim_scores=True)
@@ -503,6 +804,13 @@ class Notes(Policy):
         with open(pathlib.Path(__file__).with_name("shown.jsonl"), "a") as fh:
             print(json.dumps([obs.t0_us, {track: boxes[-1].t_us for track, boxes in obs.agent_history.items()}]), file=fh)
         return [(8.0 * obs.dt_s * (k + 1), 0.0) for k in range(obs.n_steps)]
+
+class Wild(Policy):
+    """Plans what no vehicle can do: to go 200 km/h from now on, or straight to the side."""
+    name = "wild"
+    def plan(self, obs):
+        way = [obs.dt_s * (k + 1) for k in range(obs.n_steps)]
+        return [(55.0 * t, 0.0) for t in way] if obs.clip_id == "fast" else [(0.0, 8.0 * t) for t in way]
 
 class Gives(Policy):
     """Drives straight on until something is wrong with it, which depends on the clip."""
@@ -569,6 +877,15 @@ def test_the_others_are_there_while_they_have_labels(alpasim, adapter, tmp_path)
     expect(shown[16_900_000]["early"] == 7_000_000 and shown[16_900_000]["whole"] == 16_900_000, f"{shown[16_900_000]}")
 
 
+def test_wild_plans_are_driven_as_well_as_a_vehicle_can(alpasim, adapter, tmp_path):
+    """A network that has just begun to learn plans such things. That is a failure of the policy, and not one of the simulator."""
+    (tmp_path / "probes.py").write_text(PROBES)
+    clips = [_alone(adapter.load("lead-01"), name, _drives(lambda t: 12.0)) for name in ("fast", "aside")]
+    rows = alpasim("probes:Wild", [_case(sc.clip_id) for sc in clips], _Clips(*clips))
+    way = {name: [b - a for a, b in zip(row["path"][0][1:3], row["path"][-1][1:3])] for name, row in rows.items()}
+    expect(way["fast"][0] > 300 and way["aside"][0] < 20 and abs(way["aside"][1]) > 0.5, f"{way}")
+
+
 def test_a_policy_that_fails_ends_its_own_drive_only(alpasim, tmp_path):
     (tmp_path / "probes.py").write_text(PROBES)
     rows = alpasim("probes:Gives", [_case(f"lead-0{k}") for k in (1, 2, 4, 5)])
@@ -600,17 +917,18 @@ def test_images_of_the_drive_reach_the_policy(alpasim, adapter, tmp_path):
 
 def test_nothing_drives_on_when_the_evaluator_is_gone(alpasim, tmp_path):
     def left():
-        found = subprocess.run(["pgrep", "-af", str(tmp_path)], capture_output=True, text=True).stdout
-        return [line for line in found.splitlines() if "pgrep" not in line]
+        return subprocess.run(["pgrep", "-a", "-s", str(run.pid)], capture_output=True, text=True).stdout.splitlines()
 
     run = subprocess.Popen([sys.executable, str(LAKEHOUSE / "evaluation" / "closed_loop.py"), "--policy", "route_idm",
-                            "--clips", "all", "--folder", str(tmp_path), "--parallel", "2"], stdout=subprocess.DEVNULL)
+                            "--clips", "all", "--folder", str(tmp_path), "--parallel", "4"], stdout=subprocess.DEVNULL,
+                           start_new_session=True)      # every process that comes of it belongs to this session
     try:
         end = time.monotonic() + 60
         while not list(tmp_path.glob("drives/*.npz")):
             expect(run.poll() is None and time.monotonic() < end, f"no drive: {run.poll()}")
             time.sleep(0.2)
-        expect(len(left()) >= 4, f"{left()}")               # it, alpasim_drive.py and two controllers
+        # It, the policy, alpasim_drive.py with two processes of AlpaSim's, and four controllers.
+        expect(len(left()) >= 9 and sum("spawn_main" in line for line in left()) >= 2, f"{left()}")
     finally:
         run.send_signal(signal.SIGKILL)
         run.wait()

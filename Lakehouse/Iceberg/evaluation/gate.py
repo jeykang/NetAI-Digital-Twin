@@ -8,8 +8,8 @@ the margin: how much worse the candidate may be before it matters. The first sta
 gate (runs/gates/<name>/registered.json) and it can no longer be changed: other terms are another gate. The run of the
 candidate carries the hash of the registration, so a result that was there before cannot be used.
 
-  1. The recorded driver drives the suite. A case in which even that fails is left out for both policies. If
-     it is more than one in twenty, the evaluation is at fault and the gate stops.
+  1. The recorded driver drives the suite. A case in which even that fails, or that the simulator cannot finish with it,
+     is left out for both policies. If it is more than one in twenty, the evaluation is at fault and the gate stops.
   2. The baseline runs. With `measure: auto`, failed cases are counted if it fails in at least one in ten, and
      scores are compared if it does not: a policy that hardly ever fails cannot be told apart by its failures.
   3. If the gate has a `screen`, an open-loop suite, the candidate runs there first, and the gate stops if it is
@@ -39,7 +39,7 @@ import argparse
 import math
 import os
 import sys
-from typing import FrozenSet, List, Optional, Sequence
+from typing import Dict, FrozenSet, List, Optional, Sequence
 
 import numpy as np
 
@@ -173,8 +173,10 @@ def decide(gate: dict, *, runs: str = run_suite.RUNS, baseline: Optional[dict] =
            "runs": {}, "screen": None, "result": None, "classes": [], "scenes": [],
            "remarks": [suite["note"]] if suite.get("note") else [], "earlier": [], "finished_at": None}
 
+    undrivable: Dict[str, str] = {}
+
     def drive(role: str, name: str, suite: dict, **more) -> dict:
-        return registered.run(out, "gate", role, name, suite, seeds=gate["seeds"], runs=runs, **{**places, **where.get(role, {}), **more})
+        return registered.run(out, "gate", role, name, suite, undrivable, seeds=gate["seeds"], runs=runs, **{**places, **where.get(role, {}), **more})
 
     try:
         unfit = registered.unfit(drive("recorded", RECORDED, suite), suite, say)

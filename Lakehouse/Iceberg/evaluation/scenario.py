@@ -232,7 +232,7 @@ class Observation:
     sensors: Optional["SensorReader"] = None   # None when the dataset has no sensors
     ego_center: float = 0.0                    # as in Scenario
     # The way ahead in the world frame, starting beside the vehicle (route_ahead). None when the
-    # dataset has no route.
+    # dataset has no route. With fewer than ROUTE_POINTS it ends there, and is empty beyond its end.
     route: Optional[List[Tuple[float, float]]] = None
     cameras: Dict[str, Camera] = field(default_factory=dict)   # as in Scenario
     # For a policy that samples (derive_seed): the same seed gives the same plan. Every decision
@@ -253,7 +253,7 @@ class Observation:
 
         The rule is the one AlpaSim's own drivers use for VaVAM and Alpamayo: how far to the
         side the route is at its first point COMMAND_AHEAD_M or more away."""
-        if not self.route:
+        if self.route is None:
             return None
         e = self.ego_state
         for x, y in self.route:

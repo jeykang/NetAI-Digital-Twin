@@ -70,12 +70,14 @@ dataset loader (ego history to 0.0019 m, decoded pixels to 0).
 | HC | 2 | comfort relative to how this clip was actually driven |
 | EC | 2 | comfort against absolute (nuPlan-derived) bounds, separate ones for speeding up and braking |
 
-An actor counts for neither NC nor TTC when it hits the ego from behind or touches it
-already at the decision. TTC also leaves out every actor that is behind the ego. Behind means
+An actor counts for neither NC nor TTC when it hits the ego from behind or while it stands
+(at most 0.05 m/s, as in nuPlan and NAVSIM), or touches it already at the decision: a replayed
+road user cannot stop for a vehicle that has let it pass. TTC also leaves out every actor that is
+behind the ego, and everybody while it stands. Behind means
 that the middle of the actor is behind the rear bumper and no part of it more than 0.3 m past
 it. If the middle is within 30 degrees of straight behind (the angle is NAVSIM's), its front
-may be up to 3 m past it. Both rules end where the plan backs up: what it backs into counts. A
-vehicle beside the ego counts as well, whichever of the two changes lanes, because only a map
+may be up to 3 m past it. Where the plan backs up, what is behind it counts. A
+vehicle beside the moving ego counts as well, whichever of the two changes lanes, because only a map
 could tell. A plan with a waypoint that is not a finite number is recorded as a failed decision
 and not scored.
 
@@ -95,8 +97,9 @@ comparison must use once one of them consumes sensors).
 
 > **All numbers in this section come from version 1 of the evaluator and have to be measured
 > again.** Version 2 (2026-12-23, `evaluator.EVALUATOR_VERSION`) corrects the collision and
-> comfort rules, and the inputs of DiffusionDrive (ego motion, lidar) and `reactive_idm`. The
-> same policy can get another score, so the two versions must not be compared. Result files
+> comfort rules, and the inputs of DiffusionDrive (ego motion, lidar) and `reactive_idm`. Version 3
+> (2026-12-28) no longer blames the ego for who runs into it while it stands. The
+> same policy can get another score, so scores of different versions must not be compared. Result files
 > say which version they are from in `evaluator_version`; files without that column are version
 > 1. `compare_runs.py` does not pair decisions of different versions.
 
@@ -167,13 +170,15 @@ The oracle replays recorded human driving, so its collision rate is a pure false
 positive rate: **1.8% on random clips, 21.7% on the curated slice**. Humans do not
 crash a fifth of the time in dense traffic — on crowded scenes the OBB check
 over-triggers from track jitter and box-size noise, and `metrics.no_collision` uses a
-deliberately simplified at-fault rule (it only excludes strikes from behind and contact
-that exists at the decision, since right-of-way needs a map). Read absolute NC against that
-floor, and prefer policy-minus-oracle deltas on the same slice over absolute values.
+deliberately simplified at-fault rule (it only excludes strikes from behind, contact with a
+standing ego and contact that exists at the decision, since right-of-way needs a map). Read
+absolute NC against that floor, and prefer policy-minus-oracle deltas on the same slice over
+absolute values.
 
-Two errors of version 1 raised that floor, by how much is not known yet: the ego's box was
-centred on the rear axle, about 1.4 m too far back, and an actor that ran into the ego from
-behind counted once it had driven far enough into the ego's box.
+Three errors of version 1 raised that floor, by how much is not known yet: the ego's box was
+centred on the rear axle, about 1.4 m too far back, an actor that ran into the ego from
+behind counted once it had driven far enough into the ego's box, and one that touched it while it
+stood counted always.
 
 ## Usage
 
@@ -314,20 +319,32 @@ scene file, so any dataset with an adapter can be driven in. The policy runs in 
 AlpaSim's driver protocol (`policy_server.py`); its sheet in [registry/](registry/README.md) says what it is given.
 
 A drive ends in `collision`, `off-road`, `policy-fault`, `no-progress` or `clean`; `closed_loop.py` defines
-them. Four things to know before reading a result:
+them. Six things to know before reading a result:
 
 - **The others do not react.** They drive as they did in the recording, whatever the policy does. A
-  policy that brakes earlier than the recorded driver is run into from behind, which does not count against it.
+  policy that brakes earlier than the recorded driver is run into from behind, and one that stops to let somebody pass
+  may stand where they drove. Neither counts against it.
 - **Without a renderer there are no images.** On tracks, a policy is given the boxes of the other road users. One
   that drives by cameras needs a renderer: for the synthetic dataset `stand_in.py` draws the images, which tests the
   way from the camera to the plan but is no test of a policy that was trained on photographs.
+- **The route is where the recorded driver went**, lane changes included, but not when. AlpaSim makes it from the recorded
+  path. So `route_idm`, which needs a route, can drive here even if the dataset has none. Its route then ends where the
+  recording ends, and `route_idm` stops there. With a route in the dataset, it goes on along that one.
+- **The vehicle brakes with 8 m/s² at most.** If a plan stops sooner than that allows, the vehicle stays on its path and stops
+  later. AlpaSim's controller does not see to that by itself: a vehicle that was to stand still at once could drive on at full
+  speed, or swerve.
 - **Without road edges a drive can fail but not pass.** Only a collision, a policy fault or no progress can be told;
   `outcome` stays empty otherwise.
-- **A drive that the simulator could not finish has no outcome.** It counts for nobody and has to be repeated.
+- **A drive that the simulator could not finish has no outcome.** It counts for nobody and has to be repeated. The same goes for a
+  drive with more than five steps in which the controller found no way to follow the plan. If the simulator cannot finish a drive
+  with the recorded driver either, gates and comparisons leave the case out. One reason is known: AlpaSim makes no route from a
+  path that turns back on itself. So a clip whose driver reverses during the drive is in no suite.
 
-On four CPU cores, a drive takes about one second with a few other road users and just over two seconds with 80 (measured on
-computed drives, up to 240 scenes in one go). Loading the clips comes on top, one after the other. If they lie on a slow file
-share that can take longer than the driving; runs of different policies or suites may then be started side by side. A drive
+On four x86 cores, a drive takes about 2.5 seconds with a few other road users and 3.5 with 80 (measured on 120 and 60 computed
+drives). Most of that is the controller, which follows a plan by trying out steering and acceleration in a model of the vehicle.
+It is the one that AlpaSim's own command chooses. There are as many drives at a time as there are cores, up to eight
+(`--parallel`), and each takes about 1.5 GB of memory. Loading the clips comes on top, one after the other. If they lie on a slow
+file share that can take longer than the driving; runs of different policies or suites may then be started side by side. A drive
 leaves 1 to 7 MB behind, nearly all of it in `rollouts/`. These are AlpaSim's own logs, for its tools; nothing here reads them
 once the drive is scored, so they may be deleted when a run is complete.
 
@@ -336,9 +353,13 @@ On the 60 synthetic clips, from the fourth second on for twelve seconds:
 | policy | clean | score | what it fails on |
 |---|---|---|---|
 | `replay_human` | 60 | 1.000 | |
-| `route_idm` | 60 | 0.980 | |
+| `route_idm` | 60 | 0.995 | |
 | `constant_velocity`, `constant_turn_rate`, `reactive_idm` | 12 | 0.200 | runs into whoever brakes, stands or crosses; leaves the road in every bend |
 | `stationary` | 0 | 0.000 | makes no progress |
+
+Real traffic has only been tried with recordings that are not in this repository, nor is their adapter: 147 of the 150 drives in
+the validation split of [Argoverse 2](https://www.argoverse.org/av2.html), eight seconds of each. The recorded driver fails in none
+of them, `route_idm` in 2 and `constant_velocity` in 46.
 
 [alpasim/](alpasim/README.md) is the older way into AlpaSim, with NVIDIA's reconstructed scenes and renderer.
 
@@ -564,7 +585,7 @@ python gate.py synthetic
 synthetic: is route_idm at least as good as constant_velocity?
   recorded driver   fails in 0 of 60 cases
   baseline          constant_velocity on synthetic-closed; measured is the share of failed cases
-  open loop         route_idm 0.913, constant_velocity 0.768: no reason to stop
+  open loop         route_idm 0.933, constant_velocity 0.768: no reason to stop
   closed loop       60 drives, 60 cases: route_idm 0.0%, constant_velocity 80.0%
   difference        -80.0 points (above zero is worse), 95% interval -91.1 to -66.9, margin +10.0
                   drives  route_idm  constant_velocity  difference (interval)
@@ -583,8 +604,9 @@ PASS: route_idm against constant_velocity: it is better, by at least 66.9 points
 side. Each run has a folder in `../user_data/runs/`, whose name contains a hash of everything that can change a score. The same
 command therefore continues a run that was stopped and only reports one that is complete, and a change in the code, the
 weights or the suite starts another run. What the policy does wrong counts as a failure. What the evaluation could not do
-does not count, and leaves the run incomplete until it has been repeated. A clip that can never be read has to be left out, in
-a suite with another name. Large suites are driven in batches of 200 cases.
+does not count, and leaves the run incomplete until it has been repeated. Up to one in twenty cases are repeated at once, at
+the end of the run. A clip that can never be read has to be left out, in a suite with another name. Large suites are driven
+in batches of 200 cases.
 
 **Gates.** A gate is a file in `gates/` with suite, baseline, candidate, measure and margin. It is registered with the first
 start and cannot be changed afterwards. To ask another question, give it another name.
@@ -722,7 +744,7 @@ all tries, and one that is harder by the margin gets `not harder` in at most 2.5
 - **Existing runs are reused.** If the policy drove either suite before the terms were registered, the verdict says so, because the
   terms could have been chosen with those results in view.
 - **Terms for NVIDIA's dataset are ready** in `nvidia-constant-velocity.yaml`, which also has the commands that build both suites.
-  `nvidia-reactive-idm.yaml` is optional: that policy hardly brakes in closed loop, so its verdict is likely to be the same.
+  `nvidia-route-idm.yaml` asks the same for a policy that yields to everybody in its way. It is optional.
 
 ## Scorecard
 

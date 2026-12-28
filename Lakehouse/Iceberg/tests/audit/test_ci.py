@@ -1,5 +1,6 @@
 """CI must not pass because tests were switched off."""
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -46,6 +47,16 @@ def test_what_one_job_may_skip_another_one_has_to_run():
     """Two jobs run all tests. What neither has: a clone with the whole history, and AlpaSim, for which there is a third."""
     whole = [set(job["env"]["SKIPS_ALLOWED"].split("|")) for job in _jobs().values() if any("pytest tests/ " in step.get("run", "") for step in job["steps"])]
     expect(len(whole) == 2 and set.intersection(*whole) == {"ALPASIM_PYTHON", "Git history"}, f"nobody runs what needs {set.intersection(*whole)}")
+
+
+def test_every_example_that_needs_no_dataset_is_run():
+    """The gates and comparisons on synthetic clips. Nobody else would notice if one of them came to another verdict."""
+    run = " ".join(step.get("run", "") for step in _jobs()["proving-ground"]["steps"])
+    for folder, program in (("gates", "gate.py"), ("comparisons", "compare_suites.py")):
+        names = [path.stem for path in (LAKEHOUSE / "evaluation" / folder).glob("synthetic*.yaml")]
+        expect(len(names) == 2 and all(f"evaluation/{program} {name} --expect " in run for name in names), f"not in the job proving-ground: {names}")
+        pages = re.search(folder + r"/\{([a-z,-]+)\}", run)
+        expect(pages and set(pages.group(1).split(",")) == set(names), f"nobody looks for the pages of all {names}")
 
 
 def test_what_needs_alpasim_is_run_where_it_is_installed():

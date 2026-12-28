@@ -1,8 +1,8 @@
 # The proving ground on Gold: gap analysis and implementation plan
 
 2026-12-26. Updated on 2026-12-28: the first of three [milestones](#milestones) is built, Gold works with any
-dataset, no score is made before dataset and policy have passed an input check, and a policy gets the images of the
-cameras that it was trained with.
+dataset, no score is made before dataset and policy have passed an input check, a policy gets the images of the
+cameras that it was trained with, and one command tests whether Gold is harder than random clips.
 
 The long-term goal is one system that evaluates driving policies (each in its turn the system
 under test, SUT) on Gold-tier data, open loop and closed loop, and feeds what they get wrong back
@@ -53,16 +53,17 @@ Five findings set the order of work:
    learned policy tested most so far, the open-loop score does not separate the scenes it drives
    cleanly from those it fails (`ALPASIM.md:245`). The curation axes rank its failures no better than
    chance (`SKIP.md:30`), and traffic conflict alone ranks them the wrong way round (`SKIP.md:34`).
-   So closed loop decides, and "Gold is harder" is a registered test with a random control.
+   So closed loop decides, and "Gold is harder" is a registered test with a random control. The program for
+   it is ready ✓; the test itself needs a dataset (E2).
 5. **Older results cannot be compared with new ones.** The published scores come from version 1 of the
-   evaluator (`README.md:95`), which is now at version 2, and the older rollouts do not say which
+   evaluator (`README.md:96`), which is now at version 2, and the older rollouts do not say which
    version or seed produced them. Runs made with `run_suite.py` do.
 
 The order that follows: close the old dataset (0), make results comparable (A), accept any dataset
 (B) and any policy (C), run a suite with one command that ends in a verdict (D), drive in closed loop
 (E), send failures back (F). A and D are done, B up to the new dataset itself, and the part of C and E that
-the first milestone needs, with the input check (C3) and the policies' cameras (C5). **What can be built next
-without a dataset or a GPU:** F4, and the comparison of two suites that E2 needs. C4 and C6 need the Spark.
+the first milestone needs, with the input check (C3), the policies' cameras (C5) and the program that compares
+two suites (for E2). **What can be built next without a dataset or a GPU:** F4. C4 and C6 need the Spark.
 The rest waits for the first of three [open questions](#open-questions): which dataset comes next.
 
 ## What "done" means
@@ -110,7 +111,7 @@ section 8). Whether that covers what was derived from it is for NVIDIA to say.
 | 0.1 | Ask NVIDIA: do scores, labels, twins, Cosmos variants and lists of clip identifiers count as the dataset? Do the NuRec scenes (NVIDIA's neural reconstructions), which have an agreement of their own ([card][nurec-data]), end on their own date? | the answers decide how much has to go |
 | 0.2 | List every copy: file share, MinIO with old snapshots and tags, Gold releases, slices, converted clips, twins and scenes, variants, runs and scorecards (`user_data/runs/`: the pages have drawings of its scenes), download and container caches on every machine, sample frames in this repository | the licence asks for such a list anyway (section 4.8) |
 | 0.3 | If the data can still be reached: score the five reference policies that run on it with version 2 of the evaluator on the published slices. CPU only, ≈0.5 s per clip. All it needs is there | otherwise the version 1 tables have to be marked as final for this dataset |
-| 0.4 | If time allows: drive the 3,174 Gold clips and as many random ones in closed loop on tracks, with constant velocity and `reactive_idm`. All it needs is there, apart from the comparison of two suites (E2), which can follow later | shows on thousands of clips whether the traffic-conflict axis finds harder situations. The axis carries over to the next dataset |
+| 0.4 | If time allows: test whether Gold is harder than random clips (E2). Constant velocity and `reactive_idm` drive the 3,174 Gold clips and as many random ones in closed loop on tracks. CPU only. All it needs is there | shows on thousands of clips whether the traffic-conflict axis finds harder situations. The axis carries over to the next dataset |
 | 0.5 | Say in the documents what will not run any more: `rerun_after_fixes.sh`, the registered triage test (`SKIP.md:155`), the nine-clip HUGSIM comparison (`HUGSIM.md:410`) | nobody should wait for them |
 | 0.6 | Delete, and keep a log. Replace the sample frames | `DROP TABLE` alone leaves the files in place ([Iceberg][iceberg-ddl]), so check that the storage is empty |
 
@@ -126,8 +127,8 @@ python run_suite.py --suite slice-60 --workers 8 \
 R=../user_data/releases/nvidia/2027-01.json
 python suites.py build gold-tracks --release $R --level closed_loop_tracks --clips gold
 python suites.py build control-tracks --release $R --level closed_loop_tracks --clips control --draw 3174
-python run_suite.py --suite gold-tracks --policy constant_velocity,reactive_idm
-python run_suite.py --suite control-tracks --policy constant_velocity,reactive_idm
+python compare_suites.py nvidia-constant-velocity
+python compare_suites.py nvidia-reactive-idm
 ```
 
 Each run begins with the [input check](README.md#input-check) of NVIDIA's adapter, which looks at 12 clips. So far the
@@ -135,10 +136,14 @@ adapter has passed it on computed files in NVIDIA's layout, not on the dataset i
 `python check_inputs.py --dataset nvidia`. If something fails, nothing is scored until the adapter is repaired or the
 sheet says why it may fail.
 
-The drives of 0.4, 12,696 at most, take ≈4 hours on four x86 cores with little traffic and ≈8 with 80 road
-users per clip, and leave up to 90 GB of logs, which may be deleted. Loading the clips comes on top. All of
-this was measured on synthetic clips in NVIDIA's file layout, on up to 240 scenes; nobody has tried it on the
-dataset, on a file share, or on thousands of clips.
+The two tests in 0.4 count failed cases, and a suite with at most 5 points more of them counts as equally hard
+([how they decide](README.md#comparing-two-suites)). These terms are in `comparisons/` and can be edited until the first
+start registers them. Including the recorded driver, there are at most 19,044 drives. On four x86 cores they take
+≈6 hours in light traffic and ≈12 hours with 80 road users per clip, plus the time to load the clips, and leave up to
+135 GB of logs, which may be deleted. With `--draw 1000` for both suites it is a third of that. In 4 of 5 tries this
+still finds a difference of 7 points, and with all clips one of 4 points. Times and sizes were measured on synthetic
+clips in NVIDIA's file layout, on up to 240 scenes; nobody has tried it on the dataset, on a file share, or on
+thousands of clips.
 
 ## What exists, and what carries over
 
@@ -152,7 +157,7 @@ dataset, on a file share, or on thousands of clips.
 | closed loop with images | AlpaSim 0.134.0 with our policy bridge on NVIDIA's scenes (`EPISODES.md:54`) | the bridge, after a port to 0.224.0 | scenes of the new dataset; a renderer for ARM |
 | our own twins | NCore v4 (NVIDIA's sensor format) to NuRec, checked on nine clips (`nurec/README.md:215`) | the method | a converter for the new dataset |
 | rollout triage | a screen and a budget dial (`skip.py`) | the method | rollouts to fit the screen on |
-| runs and verdicts ✓ | one runner that resumes, a gate with a rule fixed beforehand, a scorecard by class of clips, ten `eval.*` tables landed run by run, a dashboard over them | yes | |
+| runs and verdicts ✓ | one runner that resumes, a gate for policies and a comparison of suites, both with a rule fixed beforehand, a scorecard by class of clips, twelve `eval.*` tables landed run by run, a dashboard over them | yes | |
 | the way back | nothing | | a failure signal, a search for similar clips, a training manifest |
 
 ## What stands in the way
@@ -276,7 +281,7 @@ The runner refuses a list or a clip that does not match. `suites.py` makes these
 | suite | cases | used for |
 |---|---|---|
 | `gold-closed` | ≈230 Gold scenes | the verdict |
-| `control-closed` | as many random scenes | is Gold harder? |
+| `control-closed` | as many random scenes from outside Gold | is Gold harder? |
 | `gold-open` | all Gold clips outside the policies' training data | the open-loop screen |
 | `discovery` | the rest of Gold, chosen by triage | finding failures, never a verdict |
 
@@ -353,8 +358,8 @@ served from an x86 machine (`run_suite.py --policy-at host:port`), which AlpaSim
 
 ### Records ✓
 
-`run_suite.py` and `gate.py` write files only, because the evaluation deliberately does not depend on
-Spark (`README.md:763`). `nvidia_ingestion/land_runs.py` lands them, and landing a run again replaces its
+`run_suite.py`, `gate.py` and `compare_suites.py` write files only, because the evaluation deliberately does not depend on
+Spark (`README.md:842`). `nvidia_ingestion/land_runs.py` lands them, and landing a run again replaces its
 own rows and no others.
 
 | table | a row per | holds |
@@ -366,6 +371,7 @@ own rows and no others.
 | `eval.run_class` | run and class of clips | share of failed cases and score, with intervals |
 | `eval.gate` | version of a candidate that was judged | terms as registered before the run; estimate, interval and verdict |
 | `eval.gate_class`, `eval.gate_scene` | verdict and class of clips, verdict and case | the comparison in each class; who failed in the case, and when |
+| `eval.comparison`, `eval.comparison_class` | version of a policy with which two suites were compared; verdict and class of clips in the suite | the same for two suites: terms, estimate, interval and verdict; each class of the suite against the whole control |
 
 A measure that could not be taken is stored as "not measured", never as zero.
 
@@ -380,6 +386,7 @@ python registry.py check --dataset nvidia                    # which policy runs
 python suites.py build my-suite --release $R --level closed_loop_tracks --clips gold --draw 230
 python run_suite.py --suite my-suite --policy constant_velocity,reactive_idm
 python gate.py my-gate                                       # gates/my-gate.yaml: suite, policies, margin
+python compare_suites.py my-comparison                       # comparisons/my-comparison.yaml: policy, suites, margin
 ```
 
 Two things wait for the renderer: a lock on the GPU, and batches of scenes that fit the disk.
@@ -428,6 +435,16 @@ scenario class is condition × augmentation × serving mode. Within a suite only
 scorecard has classes by light. As many classes are looked at together, their intervals are wider than the
 one of the verdict. With two equally good policies, a class looks better or worse in fewer than 5% of such
 tables (computed in `tests/audit/test_scorecard.py`). [More about it](README.md#scorecard).
+
+**Is one suite harder than another? ✓** `compare_suites.py` answers this for one policy and two suites. As in a
+gate, the terms are registered first, the recorded driver goes ahead, and the interval of the difference decides:
+*harder*, *not harder* or *inconclusive*. Because the two suites have different clips, chance plays a part in both,
+and more drives are needed. With 230 in each suite, a difference of 10 to 14 points is found in 4 of 5 tries; with
+3,000 it is one of 3 to 4 points ([table](README.md#comparing-two-suites)). The interval combines those of the two
+suites, following [Newcombe][newcombe] for shares and [Zou and Donner][zou-donner] for other means; the usual one
+would take two suites without a single failure for exactly alike. A suite that is no harder is called harder in at
+most 2.5% of all tries, and one that is harder by the margin is called not harder in at most 2.5% (computed in
+`tests/audit/test_compare_suites.py`).
 
 ### The way back
 
@@ -491,7 +508,7 @@ by tests in CI.
 | | work | done when | needs |
 |---|---|---|---|
 | E1 ✓ | Converter from the adapter's `Scenario` to AlpaSim's scene file; AlpaSim without a renderer; the stand-in renderer as a test of the image path | the synthetic suite runs in CI, on x86 and ARM | – |
-| E2 | Registered test on tracks: do policies fail more often on Gold than on the control? The runs need nothing new, but `gate.py` compares two policies on one suite, not one policy on two | reported either way | the dataset; CPU |
+| E2 | Registered test on tracks: do policies fail more often on Gold than on the control? The program (`compare_suites.py`) and the terms for NVIDIA's dataset (`comparisons/nvidia-constant-velocity.yaml`, `comparisons/nvidia-reactive-idm.yaml`) are ready ✓ | reported either way | the dataset; CPU |
 | E3 | Renderer trial on one scene of the new dataset, with a time limit set beforehand. First choice is [gsplat][gsplat], an open library whose current version supports the PyTorch and CUDA versions of the Spark. Fallback is re-projecting the recorded frames, as [VISTA][vista] does, which works only near the recorded path; `cameras.py` is a start for it | image quality on held-out frames and time per image are known, and one of the [three ways](#what-runs-where) is chosen | the dataset, the Spark |
 | E4 | Scenes for `gold-closed` and its control; replay of the recorded drive in each | failing scenes are left out, with the reason | the way chosen in E3 |
 | E5 | Registered tests with a camera policy: is Gold harder than the control, and does level 3 agree with level 4? | reported either way; a "no" changes Gold's quotas, or level 3 stays a report | E4 |
@@ -502,7 +519,7 @@ by tests in CI.
 | | work | done when | needs |
 |---|---|---|---|
 | F1 | Failure signal and quota in the next release | the release names the clips that came in this way | a discovery run |
-| F2 | Search for similar clips | registered test: do the found clips fail more often than random ones? `planning/cosmos3_reason/downstream_utility.py` is the template | F1 |
+| F2 | Search for similar clips | registered test: does a policy fail more often on the found clips than on random ones (`compare_suites.py`)? `planning/cosmos3_reason/downstream_utility.py` is the template | F1 |
 | F3 | Cosmos variants of a failure's window, scored open loop next to the original; later, actors moved or removed in the scene | every variation is paired with its original | the Spark |
 | F4 | Training manifest | a test refuses any overlap with a suite | – |
 
@@ -512,8 +529,8 @@ by tests in CI.
    and on tracks, stores the full record and ends in a verdict. Took A, B1, B5, C1, C2, D1 to D3 and E1,
    but no dataset and no GPU.
 2. **On the new dataset.** Its first Gold release, and learned policies of three families scored open loop,
-   each past the input check. Policies on tracks get verdicts. Needs B6, C4, C6 and E2; B2 to B4, C3 and C5
-   are done.
+   each past the input check. Policies on tracks get verdicts. Needs B6, C4, C6 and E2; B2 to B4, C3, C5 and
+   the program for E2 are done.
 3. **With images.** The first closed-loop verdict on a camera policy, and the answer to whether Gold is
    harder than random. Needs E3 to E5.
 
@@ -521,7 +538,7 @@ by tests in CI.
 
 | step | measured | on |
 |---|---|---|
-| open loop, reference policy | ≈0.5 s per clip (`README.md:209`) | CPU, 8 workers |
+| open loop, reference policy | ≈0.5 s per clip (`README.md:210`) | CPU, 8 workers |
 | open loop, VaVAM | 11.6 s per clip (`nvidia_ingestion/STORAGE_SIZING.md:79`) | A10 |
 | closed loop on tracks, 12 s per drive | ≈4 core-seconds with a few other road users, ≈9 with 80; loading the clip comes on top | x86 CPU |
 | the whole gate `synthetic`: 180 drives, 360 open-loop decisions | 2 to 4 min, on x86 as on ARM | GitHub's machines in CI |
@@ -554,7 +571,7 @@ policy, closed-loop run or reconstruction has been timed on the Spark.
 | no renderer works well enough on the Spark | E3 | an x86 GPU for rendering and reconstruction only; level 3 keeps that need small |
 | too few scenes that no policy has seen | B6 counts them | a wider margin or fewer policies per gate, stated in the gate |
 | Gold scenes are no harder than random ones | E2, E5 | keep the suite for coverage, change the quotas, give observed failures more room |
-| the gate suite is tuned against | number of comparisons per suite in `eval.gate` | a new suite with each release |
+| the gate suite is tuned against | number of verdicts per suite in `eval.gate` | a new suite with each release |
 
 ## Open questions
 
@@ -591,6 +608,8 @@ PyTorch versions: [UniAD][uniad-install] and [VAD][vad-install] 1.9.1, [NAVSIM][
 [VaVAM][vavam-req] 2.4.0. [PyTorch 2.7][torch27] added support for the GPU generation of the Spark.
 
 [tango]: https://www.niph.go.jp/soshiki/gijutsu/staffs/tango/sm_eng2.html
+[newcombe]: https://doi.org/10.1002/(SICI)1097-0258(19980430)17:8%3C873::AID-SIM779%3E3.0.CO;2-I
+[zou-donner]: https://doi.org/10.1002/sim.3095
 [pai]: https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles
 [nurec-data]: https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles-NuRec
 [nurec-repro]: https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles-NuRec/blob/main/REPRODUCE.md

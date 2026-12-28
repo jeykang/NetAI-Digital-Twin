@@ -1,0 +1,9 @@
+# Runs in CI with every change (.github/workflows/lakehouse-ci.yml): the harder one of two suites has to be called harder.
+# With 30 drives in each, even two suites without a single failure may still differ by 13 points, so the margin is wide.
+name: synthetic-constant-velocity
+question: Is it harder for a policy that yields to nobody if somebody gets in its way in every clip?
+suite: synthetic-busy
+control: synthetic-quiet
+policy: constant_velocity
+measure: failed
+margin: 0.15

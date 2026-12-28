@@ -5,8 +5,9 @@
     python check_inputs.py --dataset synthetic --policy route_idm   # and the policy, with the cameras of this dataset
 
 A wrong frame, unit or clock raises no error, it only makes scores worse. So nothing is scored before both sides have
-passed: run_suite.py, and gate.py with it, looks for the two results or makes them, for the clips of the suite and the
-sensors that the policy uses. check_dataset.py and check_policy.py say what is asked. An answer is one of
+passed: run_suite.py, and gate.py and compare_suites.py with it, looks for the two results or makes them, for the clips
+of the suite and the sensors that the policy uses. check_dataset.py and check_policy.py say what is asked. An answer is
+one of
 
   passed          it is as scenario.py promises, and the data could have shown the usual mistakes
   failed          it is not, with the mistake that would explain it, if there is one. Nothing is scored

@@ -236,30 +236,35 @@ def written(evaluation, tmp_path):
 
 
 class Runs:
-    """In the place of run_suite.run. `fails` says in which part of the cases a policy fails, `scores` what it scores else."""
+    """In the place of run_suite.run. `fails` says in which part of the cases a policy fails, `scores` what it scores else. Both, and
+    `withdrawn`, may name a policy, or a policy on one suite. `checked` is what the input check has to say about the dataset."""
+    place, started = "gates", "2999-01-01T00:00:00Z"
 
-    def __init__(self, folder, fails, scores=(), incomplete=(), converted=(), withdrawn=()):
-        self.folder, self.fails, self.scores, self.incomplete, self.asked = folder, dict(fails), dict(scores), incomplete, []
-        self.version, self.converted, self.withdrawn = 1, dict(converted), withdrawn
+    def __init__(self, folder, fails, scores=(), incomplete=(), converted=(), withdrawn=(), checked=()):
+        self.folder, self.fails, self.scores, self.incomplete, self.asked, self.seeds = folder, dict(fails), dict(scores), incomplete, [], []
+        self.version, self.converted, self.withdrawn, self.checked = 1, dict(converted), withdrawn, list(checked)
 
     def __call__(self, suite, policy, *, seeds=1, runs=None, registration=None, **how):
         import registry
 
-        registered = self.folder / "gates" / "mine" / "registered.json"
+        registered = self.folder / self.place / "mine" / "registered.json"
         self.asked.append((policy, suite["name"], registration, how))
-        expect(registered.exists(), f"{policy} runs before the gate has been registered")
+        self.seeds.append(seeds)
+        expect(registered.exists(), f"{policy} runs before the terms have been registered")
         share = self.fails.get((policy, suite["name"]), self.fails.get(policy, 0.0))
         rows = [{"episode_id": c["episode_id"], "clip_id": c["clip_id"], "drive_id": suite["clips"][c["clip_id"]]["drive"], "seed": 1,
                  "reason": None, "failed": failed, "takeover_us": c.get("takeover_us"), "outcome": "collision" if failed else "clean",
                  "end_us": c.get("takeover_us", 0) + (3_500_000 if failed else 12_000_000), "collision_track": "lead" if failed else None,
                  "score": 0.0 if failed else self.scores.get((policy, suite["name"]), self.scores.get(policy, 0.9))}
                 for k, c in enumerate(suite["cases"]) for failed in [k < share * len(suite["cases"])]]
-        if policy in self.withdrawn:                            # all clips of the suite, before this policy ran
+        gone = policy in self.withdrawn or (policy, suite["name"]) in self.withdrawn
+        if gone:                                                # all clips of the suite, before this policy ran
             rows = [{**row, **dict.fromkeys(("failed", "score", "outcome", "end_us", "collision_track")), "reason": "withdrawn"} for row in rows]
         return {"run_id": f"{suite['name']}--{policy}--{self.version if registration else 0}", "complete": policy not in self.incomplete,
                 "missing": {"simulation_failed": 2}, "rows": rows, "policy": policy, "adapted": registry.policy(policy)["adapted"],
+                "started": [{"at": self.started}], "withdrawn": len(rows) if gone else 0,
                 "converted": self.converted.get(policy, {}),
-                "remarks": ["it may know the clips"] if policy == "route_idm" else [], "checks": {"dataset": {"remarks": []}}}
+                "remarks": ["it may know the clips"] if policy == "route_idm" else [], "checks": {"dataset": {"remarks": self.checked}}}
 
 
 @pytest.fixture
@@ -271,7 +276,7 @@ def decide(tmp_path, monkeypatch):
         runs = Runs(tmp_path, *what, **how)
         runs.version = version
         monkeypatch.setattr(run_suite, "run", runs)
-        decide.said = []
+        decide.said, decide.seeds = [], runs.seeds
         done = gate.decide(terms, runs=str(tmp_path), say=decide.said.append)
         stored = json.loads((tmp_path / "gates" / "mine" / "verdict.json").read_text())
         expect(stored == {k: v for k, v in done.items() if k != "folder"}, "what is stored is not what is returned")
@@ -282,9 +287,9 @@ def decide(tmp_path, monkeypatch):
 def test_a_gate_goes_from_its_terms_to_a_verdict(written, decide):
     import suites
 
-    terms = written()
-    done, asked = decide(terms, {"constant_velocity": 0.8, ("constant_velocity", "synthetic-open"): 0.2})
-    expect(done["verdict"] == "pass" and done["result"]["measure"] == "failed", f"{done['why']}")
+    terms = written(seeds=3)
+    done, asked = decide(terms, {"constant_velocity": 0.8, ("constant_velocity", "synthetic-open"): 0.2}, checked=["could not tell: slope"])
+    expect(done["verdict"] == "pass" and done["result"]["measure"] == "failed" and decide.seeds == [3] * 5, f"{done['why']} {decide.seeds}")
     expect([a[:2] for a in asked] == [("replay_human", "synthetic-closed"), ("constant_velocity", "synthetic-closed"),
                                       ("route_idm", "synthetic-open"), ("constant_velocity", "synthetic-open"),
                                       ("route_idm", "synthetic-closed")], f"{asked}")
@@ -294,7 +299,7 @@ def test_a_gate_goes_from_its_terms_to_a_verdict(written, decide):
     expect([(x["aspect"], x["class"], x["drives"]) for x in done["classes"]] == [("all", "all", 60), *(
         ("situation", name, 12) for name in ("bend", "braking", "crossing", "lead", "standing"))], f"{done['classes']}")
     expect(len(done["scenes"]) == 60 and {x["fails"] for x in done["scenes"]} == {"baseline", "neither"}, f"{done['scenes'][0]}")
-    expect(done["remarks"] == ["route_idm: it may know the clips"] and not done["earlier"], f"{done['remarks']}")
+    expect(done["remarks"] == ["could not tell: slope", "route_idm: it may know the clips"] and not done["earlier"], f"{done['remarks']}")
     expect(done["release"] is None and not any("release" in line for line in decide.said), f"{decide.said}")
 
 

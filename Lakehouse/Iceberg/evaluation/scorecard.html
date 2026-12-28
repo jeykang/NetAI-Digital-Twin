@@ -9,7 +9,7 @@
 :root {
   color-scheme: light;
   --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666; --grid: #e7e7e7; --axis: #c2c2c2; --edge: rgba(11,11,11,.10);
-  --candidate: #257de0; --baseline: #f47230; --others: #c2c2c2;
+  --candidate: #257de0; --baseline: #f47230; --others: #c2c2c2; --suite: var(--candidate); --control: var(--baseline);
   --good: #0aac23; --bad: #dc3c3d; --open: #fbb315; --neutral: #666666; --chosen: #cce3fd;
 }
 @media (prefers-color-scheme: dark) {
@@ -59,7 +59,7 @@ button.link:hover { text-decoration-color: currentColor; }
 <script>
 "use strict";
 const D = JSON.parse(document.getElementById("data").textContent);
-const main = document.querySelector("main"), WHO = ["candidate", "baseline"];
+const main = document.querySelector("main"), GATE = "gate" in D, WHO = GATE ? ["candidate", "baseline"] : ["suite", "control"];
 
 // ── small helpers. Whatever comes from the data becomes text, never markup ──
 function el(tag, attributes, ...children) {
@@ -74,11 +74,35 @@ function el(tag, attributes, ...children) {
 const points = share => (share > 0 ? "+" : share < 0 ? "−" : "") + Math.abs(100 * share).toFixed(1);
 const value = share => share === null ? "" : D.measure === "failed" ? (100 * share).toFixed(1) + "%" : share.toFixed(3);
 const css = name => `var(--${name})`;
-const SAYS = {"worse": ["bad", "✕"], "better": ["good", "✓"], "within the margin": ["neutral", "≈"], "too few drives": ["neutral", "?"]};
-const VERDICT = {pass: ["good", "✓"], fail: ["bad", "✕"], inconclusive: ["open", "?"], stopped: ["open", "■"]};
+const SAYS = {"worse": ["bad", "✕"], "better": ["good", "✓"], "harder": ["suite", "▲"], "easier": ["control", "▼"], "within the margin": ["neutral", "≈"], "too few drives": ["neutral", "?"]};
+const VERDICT = {pass: ["good", "✓"], fail: ["bad", "✕"], harder: SAYS.harder, "not harder": D.result && D.result.interval && D.result.interval[1] < 0 ? SAYS.easier : ["neutral", "≈"],
+  inconclusive: ["open", "?"], stopped: ["open", "■"]};
 const named = (aspect, name) => aspect === "condition" && name === "dawn_dusk" ? "dawn or dusk" : name;
 const full = part => part.aspect === "all" ? "all clips" : `${D.aspects[part.aspect][0]}: ${named(part.aspect, part.class)}`;
 const time = text => text ? text.replace("T", " ").replace(/:\d\dZ$/, " UTC") : "";
+
+// A gate sets two policies against each other on one suite, a comparison two suites for one policy. This is what they say differently
+const T = GATE ? {
+  of: `the gate ${D.gate}`, title: `${D.candidate.policy} against ${D.baseline.policy}`, by: "worse_by", columns: WHO.map(who => [who, D[who].policy]),
+  driver: who => D[who].policy, side: who => [D[who].policy, `${who}: ${D[who].title}`],
+  drives: result => [String(result.drives), `${result.cases} cases`], margin: ["allowed", points => `${points} points worse`],
+  facts: () => [["suite", D.suite], ["Gold release", D.release]],
+  classes: "How much worse the candidate is, in points. To the right of zero it is worse.", left: `← ${D.candidate.policy} better`,
+  tip: part => `${D.candidate.policy} ${value(part.candidate)}, ${D.baseline.policy} ${value(part.baseline)}`, few: "the candidate is worse",
+  first: "Those come first in which the candidate does worse.",
+  groups: {candidate: `only ${D.candidate.policy} fails`, both: "both fail", baseline: `only ${D.baseline.policy} fails`, neither: "nobody fails"},
+  earlier: count => `This gate has judged ${count} other version(s) before`, own: "candidate"
+} : {
+  of: `the comparison ${D.comparison}`, title: `${D.suite.name} against ${D.control.name} for ${D.policy.name}`, by: "harder_by", columns: [["suite", D.policy.name]],
+  driver: () => D.policy.name, side: who => [D[who].name, `${who}: ${[D[who].chosen || D[who].title, D[who].release && `Gold release ${D[who].release}`].filter(Boolean).join(", ")}`],
+  drives: result => [`${result.drives} and ${result.control_drives}`, `${result.cases} and ${result.control_cases} cases`], margin: ["equally hard", points => `up to ${points} points harder`],
+  facts: () => [["policy", D.policy.name, D.policy.title]],
+  classes: `How much harder each class of ${D.suite.name} is than the whole of ${D.control.name}, in points. To the right of zero it is harder.`, left: "← easier",
+  tip: part => `${value(part.suite)}, and ${value(part.control)} in ${D.control.name}`, few: "it is harder",
+  first: `Failures in ${D.suite.name} come first, then those in ${D.control.name}.`,
+  groups: {suite: `fails in ${D.suite.name}`, control: `fails in ${D.control.name}`, neither: "does not fail"},
+  earlier: count => `This comparison was made with ${count} other version(s) of ${D.policy.name} before`, own: "suite"
+};
 
 const tip = el("div", {class: "tip", hidden: true, role: "status"});
 document.body.append(tip);
@@ -101,19 +125,18 @@ const [tone, sign] = VERDICT[D.verdict];
 const fact = (name, text, big, small) => text === null || text === undefined || text === "" ? null :
   el("div", {}, el("dt", {}, name), el("dd", {class: big && "big"}, text), small ? el("dd", {class: "quiet small"}, small) : null);
 main.append(
-  el("div", {class: "quiet"}, `Scorecard of the gate ${D.gate}`),
-  el("h1", {}, `${D.candidate.policy} against ${D.baseline.policy}`),
+  el("div", {class: "quiet"}, `Scorecard of ${T.of}`),
+  el("h1", {}, T.title),
   el("div", {class: "verdict"}, el("span", {class: "dot", style: `background:${css(tone)}`}), `${sign} ${D.verdict}`),
   el("p", {style: "margin-top:4px"}, D.why),
   D.question ? el("p", {class: "quiet"}, D.question) : null,
   el("section", {}, el("dl", {class: "facts", style: "margin:0"},
-    D.result && fact(D.candidate.policy, value(D.result.candidate), true, `candidate: ${D.candidate.title}`),
-    D.result && fact(D.baseline.policy, value(D.result.baseline), true, `baseline: ${D.baseline.title}`),
-    D.result && D.result.interval && fact("difference in points", points(D.result.worse_by), true, `95% interval ${points(D.result.interval[0])} to ${points(D.result.interval[1])}`),
-    D.result && fact("drives", String(D.result.drives), true, `${D.result.cases} cases`),
+    D.result && WHO.map(who => fact(T.side(who)[0], value(D.result[who]), true, T.side(who)[1])),
+    D.result && D.result.interval && fact("difference in points", points(D.result[T.by]), true, `95% interval ${points(D.result.interval[0])} to ${points(D.result.interval[1])}`),
+    D.result && fact("drives", T.drives(D.result)[0], true, T.drives(D.result)[1]),
     fact("measured", D.result && {failed: "share of failed cases, averaged over drives", score: "score, averaged over drives"}[D.measure]),
-    fact("allowed", D.result && `${(100 * D.result.margin).toFixed(1)} points worse`),
-    fact("suite", D.suite), fact("Gold release", D.release), fact("dataset", D.dataset), fact("level", D.level),
+    fact(T.margin[0], D.result && T.margin[1]((100 * D.result.margin).toFixed(1))),
+    T.facts().map(([name, text, small]) => fact(name, text, false, small)), fact("dataset", D.dataset), fact("level", D.level),
     fact("judged", time(D.finished_at)))),
   D.remarks.length ? el("section", {}, el("h2", {}, "What to know before reading it"), el("ul", {}, D.remarks.map(text => el("li", {}, text)))) : null);
 
@@ -130,36 +153,37 @@ if (D.classes.some(part => part.interval)) {
   const rows = [];
   let before = "all";
   for (const part of D.classes) {
-    if (part.aspect !== before) rows.push(el("tr", {class: "group"}, el("td", {colspan: 7}, el("b", {}, D.aspects[part.aspect][0]), el("span", {class: "quiet"}, " – " + D.aspects[part.aspect][1]))));
+    if (part.aspect !== before) rows.push(el("tr", {class: "group"}, el("td", {colspan: 5 + T.columns.length}, el("b", {}, D.aspects[part.aspect][0]), el("span", {class: "quiet"}, " – " + D.aspects[part.aspect][1]))));
     before = part.aspect;
     const [color, mark] = SAYS[part.says], plot = el("svg:svg", {"aria-hidden": "true"}, frame()), all = part.aspect === "all";
     if (part.interval) plot.append(
       el("svg:line", {x1: at(part.interval[0]), x2: at(part.interval[1]), y1: "50%", y2: "50%", stroke: css(color), "stroke-width": all ? 3 : 2, "stroke-linecap": "round"}),
-      el("svg:circle", {cx: at(part.worse_by), cy: "50%", r: all ? 6 : 5, fill: css(color), stroke: css("surface"), "stroke-width": 2}));
+      el("svg:circle", {cx: at(part[T.by]), cy: "50%", r: all ? 6 : 5, fill: css(color), stroke: css("surface"), "stroke-width": 2}));
     const name = all ? el("b", {}, "all") : el("button", {class: "link", title: "show its scenes", onclick: () => pick(part)}, named(part.aspect, part.class));
-    const difference = part.interval ? `${points(part.worse_by)} (${points(part.interval[0])} to ${points(part.interval[1])})` : "";
-    const row = el("tr", {}, el("td", {}, name), el("td", {class: "n"}, String(part.drives)), WHO.map(who => el("td", {class: "n"}, value(part[who]))),
+    const difference = part.interval ? `${points(part[T.by])} (${points(part.interval[0])} to ${points(part.interval[1])})` : "";
+    const row = el("tr", {}, el("td", {}, name), el("td", {class: "n"}, String(part.drives)), T.columns.map(([who]) => el("td", {class: "n"}, value(part[who]))),
       el("td", {class: "plot"}, plot), el("td", {class: "n"}, difference), el("td", {class: "nowrap"}, el("span", {style: `color:${css(color)}`, "aria-hidden": "true"}, mark + " "), part.says));
     rows.push(tells(row, [`${difference || "no drives"}${part.interval ? " points" : ""}`, `${full(part)}, ${part.drives} drives`,
-      part.interval ? `${D.candidate.policy} ${value(part.candidate)}, ${D.baseline.policy} ${value(part.baseline)}` : "", part.says]));
+      part.interval ? T.tip(part) : "", part.says]));
   }
   const axis = el("svg:svg", {"aria-hidden": "true", style: "height:34px"},
     ticks.filter((_, k) => ticks.length <= 7 || (k - (ticks.length - 1) / 2) % 2 === 0).map(t => el("svg:text", {x: at(t), y: 30, "text-anchor": "middle", "font-size": 11.5, fill: css("ink-2")}, String(Math.round(1000 * t) / 10).replace("-", "−"))),
     el("svg:text", {x: at(D.result.margin), y: 12, "text-anchor": D.result.margin > far / 2 ? "end" : "start", "font-size": 11.5, fill: css("ink-2")}, `margin ${points(D.result.margin)}`),
-    el("svg:text", {x: 0, y: 12, "font-size": 11.5, fill: css("ink-2")}, `← ${D.candidate.policy} better`));
+    el("svg:text", {x: 0, y: 12, "font-size": 11.5, fill: css("ink-2")}, T.left));
   main.append(el("section", {}, el("h2", {}, "By class"),
-    el("p", {class: "quiet"}, "How much worse the candidate is, in points. To the right of zero it is worse."),
+    el("p", {class: "quiet"}, T.classes),
     el("div", {class: "scroll"}, el("table", {class: "classes"},
-      el("thead", {}, el("tr", {}, el("th", {}, "class"), el("th", {class: "n"}, "drives"), WHO.map(who => el("th", {class: "n"}, D[who].policy)),
+      el("thead", {}, el("tr", {}, el("th", {}, "class"), el("th", {class: "n"}, "drives"), T.columns.map(([, name]) => el("th", {class: "n"}, name)),
         el("th", {class: "plot"}, axis), el("th", {class: "n"}, "difference (interval)"), el("th", {}, "what can be said"))),
       el("tbody", {}, rows))),
     el("p", {class: "quiet small", style: "margin-top:12px"}, `Only the first line decides. The intervals of the classes are wider, because only then are all of them right at the same time in 95% of such tables. ` +
-      `“Too few drives” means that nobody can tell from this class whether the candidate is worse by more than the margin.`),
+      `“Too few drives” means that nobody can tell from this class whether ${T.few} by more than the margin.`),
     D.unknown.length ? el("p", {class: "quiet small"}, `The suite says nothing about these of its clips: ${D.unknown.map(aspect => D.aspects[aspect][0]).join(", ")}.`) : null));
 }
 
 // ── the scenes behind it ──
-const GROUPS = {candidate: `only ${D.candidate.policy} fails`, both: "both fail", baseline: `only ${D.baseline.policy} fails`, neither: "nobody fails"};
+const sides = scene => WHO.filter(who => scene[who]);          // in a comparison a scene is from one of the two suites
+let room = 500;         // so many are listed at first: thousands of lines would make the page slow
 function ending(end) {
   if (end.failed === 0) return "no failure";
   const seeds = end.failed < 1 ? ` in ${Math.round(100 * end.failed)}% of the seeds` : "";
@@ -175,20 +199,22 @@ if (D.scenes.length) {
   const body = el("tbody"), filters = el("div", {class: "filters", role: "group", "aria-label": "which scenes"}), view = el("div", {class: "view"});
   const ranks = D.scenes.some(scene => scene.traffic !== null), light = D.scenes.some(scene => scene.condition !== null);
   const inClass = scene => !chosen || scene.classes[chosen.aspect] === chosen.class;
-  const head = ["clip", "situation", light && "light", ranks && "traffic", ranks && "perception", D.candidate.policy, D.baseline.policy].filter(Boolean);
+  const head = ["clip", !GATE && "suite", "situation", light && "light", ranks && "traffic", ranks && "perception", ...(GATE ? WHO.map(T.driver) : [T.driver()])].filter(Boolean);
   main.append(el("section", {id: "scenes"}, el("h2", {}, "The scenes behind it"),
-    el("p", {class: "quiet"}, "Those come first in which the candidate does worse. Choose a clip to see it from above."),
+    el("p", {class: "quiet"}, T.first + (D.scenes.some(scene => scene.drawing) ? " Choose a clip to see it from above." : "")),
     filters, el("div", {class: "scenes"}, el("div", {class: "list"}, el("table", {}, el("thead", {}, el("tr", {}, head.map(name => el("th", {}, name)))), body)), view)));
   redraw = () => {
     const there = D.scenes.filter(inClass), some = there.filter(scene => !group || scene.fails === group);
     const options = D.classes.filter(part => part.aspect !== "all"), select = el("select", {"aria-label": "class", onchange: () => { chosen = options[select.value] || null; redraw(); }},
       el("option", {value: ""}, "all classes"), options.map((part, k) => el("option", {value: k, selected: chosen && part.aspect === chosen.aspect && part.class === chosen.class}, full(part))));
-    filters.replaceChildren(options.length ? select : "", ...[null, ...Object.keys(GROUPS)].map(key => el("button", {"aria-pressed": String(group === key), onclick: () => { group = key; redraw(); }},
-      `${key ? GROUPS[key] : "all"} (${there.filter(scene => !key || scene.fails === key).length})`)));
-    body.replaceChildren(...some.map(scene => el("tr", {class: scene === shown && "shown"},
-      el("td", {class: scene.clip_id.length < 20 && "nowrap"}, el("button", {class: "link", onclick: () => { shown = scene; redraw(); }}, scene.clip_id)), el("td", {}, scene.situation || ""),
+    filters.replaceChildren(options.length ? select : "", ...[null, ...Object.keys(T.groups)].map(key => el("button", {"aria-pressed": String(group === key), onclick: () => { group = key; redraw(); }},
+      `${key ? T.groups[key] : "all"} (${there.filter(scene => !key || scene.fails === key).length})`)));
+    const more = some.length > room && el("tr", {}, el("td", {colspan: head.length}, el("button", {class: "link", onclick: () => { room += 500; redraw(); }}, `show more: ${some.length - room} are not listed yet`)));
+    body.replaceChildren(...some.slice(0, room).map(scene => el("tr", {class: scene === shown && "shown"},
+      el("td", {class: scene.clip_id.length < 20 && "nowrap"}, el("button", {class: "link", onclick: () => { shown = scene; redraw(); }}, scene.clip_id)),
+      GATE ? null : el("td", {}, D[sides(scene)[0]].name), el("td", {}, scene.situation || ""),
       light ? el("td", {class: "nowrap"}, named("condition", scene.condition) || "") : null, ranks ? ["traffic", "perception"].map(k => el("td", {}, scene[k] === null ? "" : scene[k].toFixed(2))) : null,
-      WHO.map(who => el("td", {title: `score ${scene[who].score.toFixed(3)}`}, ending(scene[who]))))));
+      sides(scene).map(who => el("td", {title: `score ${scene[who].score.toFixed(3)}`}, ending(scene[who]))))), ...(more ? [more] : []));
     draw(view, shown);
   };
   shown = D.scenes.find(scene => scene.drawing) || D.scenes[0];
@@ -198,16 +224,16 @@ if (D.scenes.length) {
 // ── one of them from above ──
 function draw(view, scene) {
   clearInterval(timer);
-  const heading = el("h2", {}, scene.clip_id), g = scene.drawing, files = WHO.filter(who => scene[who].drive);
+  const heading = el("h2", {}, scene.clip_id), g = scene.drawing, here = sides(scene), files = here.filter(who => scene[who].drive);
   const facts = el("div", {},
-    el("dl", {class: "facts"}, WHO.map(who => fact(D[who].policy, ending(scene[who]), false, `score ${scene[who].score.toFixed(3)}`))),
+    el("dl", {class: "facts"}, here.map(who => fact(T.driver(who), ending(scene[who]), false, `score ${scene[who].score.toFixed(3)}`))),
     el("p", {class: "quiet small", style: "margin-top:10px"}, `Episode ${scene.episode_id}, drive ${scene.drive_id}`),
-    files.length ? el("details", {class: "small"}, el("summary", {}, "files of the two drives"), files.map(who => el("div", {}, el("code", {}, scene[who].drive)))) : null);
+    files.length ? el("details", {class: "small"}, el("summary", {}, here.length > 1 ? "files of the two drives" : "file of the drive"), files.map(who => el("div", {}, el("code", {}, scene[who].drive)))) : null);
   if (!g) return view.replaceChildren(heading, el("p", {class: "quiet"}, scene.no_drawing || "It is not drawn."), facts);
 
   const SIDE = 64, last = g.times.length - 1, svg = el("svg:svg", {viewBox: `0 0 ${SIDE} ${SIDE}`, role: "img", "aria-label": `${scene.clip_id} from above`});
-  const over = Object.fromEntries(WHO.map(who => [who, scene[who].after_s === null ? last : g.times.indexOf(scene[who].after_s)]));       // when its drive is over
-  let follow = scene.fails === "baseline" ? "baseline" : "candidate", k = over[follow];
+  const over = Object.fromEntries(here.map(who => [who, scene[who].after_s === null ? last : g.times.indexOf(scene[who].after_s)]));       // when its drive is over
+  let follow = here.includes(scene.fails) ? scene.fails : here[0], k = over[follow];
   const line = (path, color, width) => el("svg:polyline", {points: path.map(p => `${p[0]},${p[1]}`).join(" "), fill: "none", stroke: css(color), "stroke-width": width, "stroke-linejoin": "round", "stroke-linecap": "round"});
   const box = (p, length, width, center, color) => el("svg:rect", {x: center - length / 2, y: -width / 2, width: length, height: width, rx: .25,
     transform: `translate(${p[0]} ${p[1]}) rotate(${p[2]})`, fill: css(color), stroke: css("page"), "stroke-width": Math.min(.3, width / 6)});
@@ -221,9 +247,9 @@ function draw(view, scene) {
     play.textContent = "pause";
     timer = setInterval(() => { k += 1; show(); if (k >= over[follow]) halt(); }, 250);
   }}, "play");
-  const follows = WHO.map(who => el("button", {onclick: () => { halt(); follow = who; k = over[who]; show(); }}, `follow ${D[who].policy}`));
+  const follows = here.length < 2 ? [] : here.map(who => el("button", {onclick: () => { halt(); follow = who; k = over[who]; show(); }}, `follow ${T.driver(who)}`));
   function show() {
-    const now = who => g[who][Math.min(k, over[who])], middle = now(follow), hit = WHO.filter(who => scene[who].partner && k >= over[who]).map(who => scene[who].partner);
+    const now = who => g[who][Math.min(k, over[who])], middle = now(follow), hit = here.filter(who => scene[who].partner && k >= over[who]).map(who => scene[who].partner);
     const others = Object.entries(g.others).filter(([, other]) => other.at[k]).map(([name, other]) => {
       const struck = hit.includes(name), place = other.at[k], node = el("svg:g", {}, el("svg:title", {}, `${name}, ${other.label}`), box(place, other.size[0], other.size[1], 0, struck ? "bad" : "others"));
       if (struck) node.append(el("svg:circle", {cx: place[0], cy: place[1], r: Math.hypot(...other.size) / 2 + .8, fill: "none", stroke: css("bad"), "stroke-width": .3}));     // a person alone would be too small to see
@@ -231,18 +257,18 @@ function draw(view, scene) {
     });
     // Widest first, so that three paths on one line can all be seen. Whoever is hit lies on top
     svg.replaceChildren(el("svg:g", {transform: `translate(${SIDE / 2 - middle[0]} ${SIDE * .6 - middle[1]})`}, g.edges.map(edge => line(edge, "ink-2", .2)),
-        line(g.recorded, "others", 1), line(g.baseline.slice(0, over.baseline + 1), "baseline", .6), line(g.candidate.slice(0, over.candidate + 1), "candidate", .25),
-        others.filter(([struck]) => !struck).map(([, node]) => node), ["baseline", "candidate"].map(who => box(now(who), g.size[0], g.size[1], g.center, who)),
+        line(g.recorded, "others", 1), [...here].reverse().map((who, n) => line(g[who].slice(0, over[who] + 1), who, n < here.length - 1 ? .6 : .25)),
+        others.filter(([struck]) => !struck).map(([, node]) => node), [...here].reverse().map(who => box(now(who), g.size[0], g.size[1], g.center, who)),
         others.filter(([struck]) => struck).map(([, node]) => node)),
       el("svg:line", {x1: 2, x2: 12, y1: SIDE - 2, y2: SIDE - 2, stroke: css("ink-2"), "stroke-width": .3}), el("svg:text", {x: 2, y: SIDE - 3, "font-size": 2, fill: css("ink-2")}, "10 m"));
     slider.value = k;
     clock.textContent = `${g.times[k].toFixed(1)} s`;
-    follows.forEach((button, n) => button.setAttribute("aria-pressed", String(WHO[n] === follow)));
+    follows.forEach((button, n) => button.setAttribute("aria-pressed", String(here[n] === follow)));
   }
   show();
   const key = (color, text, thin) => el("span", {}, el("span", {class: thin ? "key line" : "key", style: `background:${css(color)}`}), text);
-  view.replaceChildren(heading, svg, el("div", {class: "player"}, play, slider, clock), el("div", {class: "player"}, follows),
-    el("div", {class: "legend"}, key("candidate", D.candidate.policy), key("baseline", D.baseline.policy), key("others", "others, and the path of the recorded driver"), el("span", {}, el("span", {class: "key ring"}), "who is hit"),
+  view.replaceChildren(heading, svg, el("div", {class: "player"}, play, slider, clock), follows.length ? el("div", {class: "player"}, follows) : "",
+    el("div", {class: "legend"}, here.map(who => key(who, T.driver(who))), key("others", "others, and the path of the recorded driver"), el("span", {}, el("span", {class: "key ring"}), "who is hit"),
       g.edges.length ? key("ink-2", "edge of the road", true) : null), facts);
 }
 
@@ -250,8 +276,8 @@ function draw(view, scene) {
 main.append(el("section", {}, el("h2", {}, "What it rests on"),
   el("div", {class: "scroll"}, el("table", {style: "min-width:900px"}, el("thead", {}, el("tr", {}, ["run", "policy", "commit", "machine", "finished"].map(name => el("th", {}, name)))),
     el("tbody", {}, D.runs.map(run => el("tr", {}, el("td", {class: "nowrap"}, el("code", {}, run.run_id)), el("td", {}, run.policy_title || run.role), el("td", {}, (run.code_sha || "").slice(0, 10)), el("td", {}, run.machine || ""), el("td", {class: "nowrap"}, time(run.finished_at))))))),
-  D.earlier.length ? el("p", {style: "margin-top:12px"}, `This gate has judged ${D.earlier.length} other version(s) before: ` +
-    D.earlier.map(one => `${one.verdict} on ${time(one.finished_at)}${one.result && one.result.candidate !== null ? ` (${one.result.measure === "failed" ? (100 * one.result.candidate).toFixed(1) + "%" : one.result.candidate.toFixed(3)})` : ""}`).join(", ") + ".") : null,
+  D.earlier.length ? el("p", {style: "margin-top:12px"}, `${T.earlier(D.earlier.length)}: ` +
+    D.earlier.map(one => `${one.verdict} on ${time(one.finished_at)}${one.result && one.result[T.own] !== null ? ` (${one.result.measure === "failed" ? (100 * one.result[T.own]).toFixed(1) + "%" : one.result[T.own].toFixed(3)})` : ""}`).join(", ") + ".") : null,
   el("p", {class: "quiet small", style: "margin-top:12px"}, `Made from ${D.dataset_title}. Licence: ${D.licence.name}${D.licence.until ? `, until ${D.licence.until}` : ""}. It applies to the drawings and to this page as well.`)));
 </script>
 </body>

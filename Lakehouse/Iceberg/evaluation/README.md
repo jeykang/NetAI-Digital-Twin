@@ -10,7 +10,8 @@ Terms follow [TERMINOLOGY.md](../TERMINOLOGY.md) (evaluator, driving policy, act
 | run a policy on a dataset with other cameras than it was trained with | the same programs: [Converted images](#converted-images) |
 | compare policies on the same cases, for example on Gold | `run_suite.py`: [Suites](#suites), [Runs and verdicts](#runs-and-verdicts) |
 | decide whether a new version may replace the old one | `gate.py`: [Runs and verdicts](#runs-and-verdicts) |
-| see in which kinds of clips it is better or worse, and watch the scenes | the page that `gate.py` writes: [Scorecard](#scorecard) |
+| find out whether one suite is harder than another, for example Gold than random clips | `compare_suites.py`: [Comparing two suites](#comparing-two-suites) |
+| see how a verdict breaks down by class of clips, and watch the scenes | the page beside the verdict: [Scorecard](#scorecard) |
 
 A clip needs ego poses and actor tracks for all of this, but no map, no images and no GPU. A policy may need more.
 Closed loop runs in NVIDIA's simulator AlpaSim; open loop needs no NVIDIA component. [FEASIBILITY.md](FEASIBILITY.md) says
@@ -504,6 +505,7 @@ NVIDIA's does not. Each clip then counts as a drive of its own, and every verdic
 | `synthetic-open` | open loop | 60 clips, 3 decisions each |
 | `synthetic-closed` | closed loop on tracks | the same 60 clips, one drive each |
 | `synthetic-images` | closed loop with images | 6 of them, for policies that drive by drawn images |
+| `synthetic-busy`, `synthetic-quiet` | closed loop on tracks | 30 clips each, for comparison: in `synthetic-busy`, somebody brakes, stands or crosses ahead in every clip; `synthetic-quiet` has mostly bends and slower cars |
 
 ### Suites of Gold
 
@@ -516,7 +518,7 @@ docker compose exec -w /opt/spark spark-iceberg python -m nvidia_ingestion.relea
 # on the host
 R=../user_data/releases/nvidia/2027-01.json
 python suites.py build gold-closed --release $R --level closed_loop_tracks --clips gold --draw 230          # for verdicts
-python suites.py build control-closed --release $R --level closed_loop_tracks --clips control --draw 230    # outside Gold
+python suites.py build control-closed --release $R --level closed_loop_tracks --clips control --draw 230    # outside Gold, to compare it with
 python suites.py build gold-open --release $R --level open_loop --clips gold --without trained_on.txt
 python suites.py build discovery --release $R --level closed_loop_tracks --clips gold --without gold-closed
 ```
@@ -614,7 +616,7 @@ These are exact values for two policies that differ on 30% of the drives. The le
 passes in at most 2.5% of all tries. `intervals.py` says how that is achieved, and `tests/audit/test_gate.py` computes it.
 Clips from one drive count as one, however many there are.
 
-**In Iceberg.** `run_suite.py` and `gate.py` only write files. One job lands whatever is new in their folder:
+**In Iceberg.** These programs and `compare_suites.py` only write files. One job lands whatever is new in their folder:
 
 ```bash
 docker exec -w /opt/spark spark-iceberg /opt/spark/bin/spark-submit nvidia_ingestion/land_runs.py
@@ -629,9 +631,10 @@ docker exec -w /opt/spark spark-iceberg /opt/spark/bin/spark-submit nvidia_inges
 | `eval.run_class` | run and class of clips: share of failed cases and score, with their intervals |
 | `eval.gate` | version of a candidate that a gate has judged, with the terms and the verdict |
 | `eval.gate_class`, `eval.gate_scene` | verdict and class of clips, verdict and case that was compared: what the scorecard shows |
+| `eval.comparison`, `eval.comparison_class` | version of a policy with which two suites were compared, with the terms and the verdict; verdict and class of clips in the suite |
 
-A run that is landed again replaces its own rows and no others. Incomplete runs are not landed. A gate can have judged several
-versions of its candidate, and `latest` marks the last one.
+Landing a run again replaces only its own rows, and incomplete runs are not landed. A gate or a comparison may have seen several
+versions of a policy; `latest` marks the last one.
 
 This finds the clips that a candidate fails and the baseline does not, to look at them and to curate more of their kind. If the
 suite is one of a Gold release, it also says how much traffic each of them had in that release and how hard it was to see, as
@@ -647,6 +650,76 @@ ORDER BY traffic DESC, clip_id
 Not there yet: a lock on the GPU, and fetching scenes in batches that fit the disk. Both come with the renderer
 ([PROVING_GROUND.md](PROVING_GROUND.md)).
 
+## Comparing two suites
+
+Gold is meant to hold the harder situations. To test whether it does, one policy drives a suite of Gold clips and a second suite,
+its **control**, of clips picked at random outside Gold. If the policy fails more often on Gold, then Gold is harder for that policy.
+Again, one command goes from nothing to an answer:
+
+```bash
+python compare_suites.py synthetic-constant-velocity
+```
+
+```text
+synthetic-constant-velocity: is synthetic-busy harder than synthetic-quiet for constant_velocity?
+  recorded driver   fails in 0 of 30 cases of synthetic-busy
+  recorded driver   fails in 0 of 30 cases of synthetic-quiet
+  suite             synthetic-busy: constant_velocity 100.0% in 30 drives, 30 cases
+  control           synthetic-quiet: constant_velocity 60.0% in 30 drives, 30 cases
+  measured          share of failed cases
+  difference        +40.0 points (above zero is harder), 95% interval +16.6 to +59.3, margin +15.0
+                  drives  constant_velocity  difference to the whole control (interval)
+  by situation
+    braking           10             100.0%   +40.0 (-7.1 to +63.5)     too few drives
+    crossing          10             100.0%   +40.0 (-7.1 to +63.5)     too few drives
+    standing          10             100.0%   +40.0 (-7.1 to +63.5)     too few drives
+  note              synthetic-busy: input check of the dataset: could not tell: slope, acceleration, origin, standing, classes
+  note              synthetic-quiet: input check of the dataset: could not tell: slope, standing, classes
+
+HARDER: synthetic-busy against synthetic-quiet for constant_velocity: it is harder, by at least 16.6 points
+```
+
+A comparison is a file in `comparisons/`. Like a gate, it is registered with the first start and cannot be changed afterwards:
+
+```yaml
+name: my-comparison
+suite: gold-closed
+control: control-closed
+policy: constant_velocity
+measure: failed                     # or score, for a policy that hardly ever fails
+margin: 0.10                        # up to so much harder still counts as equally hard
+seeds: 1
+```
+
+The verdict is `harder`, `not harder` or `inconclusive`. In a gate, both policies drive the same clips. Here the two suites have
+different ones, so chance plays a part in both, and more drives are needed:
+
+| drives in each suite | smallest difference found in 4 of 5 tries, if the policy fails in 10% / 50% of the control | with a margin of 10 points, two equally hard suites are called `not harder` in |
+|---|---|---|
+| 60 | 23 / 26 points | 23% / 16% of tries |
+| 100 | 17 / 21 points | 46% / 22% |
+| 150 | 13 / 17 points | 68% / 34% |
+| 230 | 10 / 14 points | 89% / 49% |
+| 400 | 8 / 11 points | 99% / 75% |
+| 940 | 5 / 7 points | 99% / 98% |
+| 3,000 | 3 / 4 points | 99% / 98% |
+
+These numbers are exact for drives that either fail or do not. A suite that is no harder gets the verdict `harder` in at most 2.5% of
+all tries, and one that is harder by the margin gets `not harder` in at most 2.5%. `intervals.py` explains the method, and
+`tests/audit/test_compare_suites.py` computes these rates along with this table.
+
+- **The two suites must match in everything except their clips**: dataset, level, length of the drives, and the rule for when the
+  policy takes over. Two suites that `suites.py` has built from the same release with the same options do
+  ([Suites of Gold](#suites-of-gold)). Suites that do not match are refused.
+- **A verdict applies to one policy.** Another policy may find the two suites equally hard, and needs its own comparison. Each
+  comparison is a separate try: with two of them, luck alone produces a `harder` verdict in up to 5% of the cases.
+- **What makes a suite harder?** Each class of clips in the suite is compared with the whole control. This breakdown does not affect
+  the verdict ([Scorecard](#scorecard)).
+- **Existing runs are reused.** If the policy drove either suite before the terms were registered, the verdict says so, because the
+  terms could have been chosen with those results in view.
+- **Terms for NVIDIA's dataset are ready** in `nvidia-constant-velocity.yaml` and `nvidia-reactive-idm.yaml`. The first file also
+  has the commands that build both suites.
+
 ## Scorecard
 
 A verdict says whether a policy is good enough. The scorecard says where it is not. `gate.py` writes it beside the verdict, as a
@@ -654,6 +727,10 @@ page that needs no network: `../user_data/runs/gates/<gate>/scorecard.html`. `py
 has the comparison of the verdict for each class of clips, and every case behind it, those first in which only the candidate
 fails. A click on a class leaves only its scenes. A click on a scene shows it from above: both drives, the recorded driver, everybody
 near them and whom they hit.
+
+`compare_suites.py` writes such a page too: `../user_data/runs/comparisons/<comparison>/scorecard.html` (once more with
+`python scorecard.py comparisons/<comparison>`). It sets each class of clips in the suite against the whole control and lists the
+cases of both suites. Because only one policy is involved, each scene shows one drive rather than two.
 
 | clips are looked at by | classes | where that is known from |
 |---|---|---|
@@ -686,8 +763,8 @@ python superset/build_eval_import.py
 
 It needs `requests` and `pyyaml`, and the environment variable `SUPERSET_ADMIN_PASSWORD` if the password is not `admin`. The dashboard is at
 `http://localhost:8088/superset/dashboard/proving-ground/`. Under *Verdicts* one chooses a verdict and sees its classes and scenes, and a click on
-a class leaves only its scenes. *Policies* compares the newest run of every policy on a suite. What somebody has changed in these charts is
-replaced, so save your own ones under another name. The Helm chart has no Superset.
+a class leaves only its scenes. *Policies* compares the newest run of every policy on a suite, and *Suites* has the comparisons of two suites.
+What somebody has changed in these charts is replaced, so save your own ones under another name. The Helm chart has no Superset.
 
 ## Serving, budgeting and the episode space (added 2026-09-21)
 
@@ -737,7 +814,9 @@ because its clips are not in the on-disk subset.
 | `findings.py`, `drive.py` | how an answer is found, and a clip as arrays for it |
 | `run_suite.py` | runs policies on a suite, continues what was stopped, keeps the full record |
 | `gate.py`, `gates/` | compares a candidate with a baseline on terms that were registered before, and gives the verdict |
-| `intervals.py` | what the drives that were seen say about all others, for one interval and for many at once |
+| `compare_suites.py`, `comparisons/` | compares two suites for one policy in the same way: is Gold harder? |
+| `registered.py` | what gates and comparisons share: the terms fixed before any run, the runs themselves, and their verdicts |
+| `intervals.py` | intervals from the drives that were seen: for one group, for the difference between two, and for many groups at once |
 | `classes.py` | the classes of clips that results are broken down by |
 | `scorecard.py`, `scorecard.html` | the page of a verdict: classes, scenes, drawings |
 | `policy_server.py`, `policy_client.py` | a policy in a process and Python of its own, behind AlpaSim's driver protocol |

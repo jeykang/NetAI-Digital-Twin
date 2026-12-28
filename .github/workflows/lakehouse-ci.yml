@@ -66,7 +66,7 @@ jobs:
       - name: pytest (Spark and Iceberg, in this process and on this disk)
         run: pytest tests/ -q -n 4 --dist loadfile
 
-  # Policies drive in closed loop, and the gate goes from nothing to a verdict. No GPU, no dataset.
+  # Policies drive in closed loop. The gate and the comparison of two suites go from nothing to a verdict. No GPU, no dataset.
   proving-ground:
     strategy:
       fail-fast: false
@@ -91,8 +91,12 @@ jobs:
         run: python evaluation/gate.py synthetic --expect pass
       - name: a worse one does not
         run: python evaluation/gate.py synthetic-worse --expect fail
-      - name: each verdict has its page                         # the gate ends as it does without one, too
-        run: ls -l user_data/runs/gates/synthetic/scorecard.html user_data/runs/gates/synthetic-worse/scorecard.html
+      - name: the harder one of two suites is found
+        run: python evaluation/compare_suites.py synthetic-constant-velocity --expect harder
+      - name: for a policy that copes with both, neither is harder
+        run: python evaluation/compare_suites.py synthetic-route-idm --expect "not harder"
+      - name: each verdict has its page                         # both programs end as they do without one, too
+        run: ls -l user_data/runs/{gates/{synthetic,synthetic-worse},comparisons/{synthetic-constant-velocity,synthetic-route-idm}}/scorecard.html
       - uses: actions/upload-artifact@v4
         if: always()
         with:

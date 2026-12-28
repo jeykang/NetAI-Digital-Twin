@@ -13,8 +13,8 @@ python registry.py check --dataset synthetic --policy vavam
   it. Two versions of one policy are still compared fairly that way, two different policies less so.
 - **cannot run**: with the reason, and with what would change it.
 
-`run_suite.py` and `gate.py` take only policies and datasets with a sheet. `run_eval.py` also takes a class
-without one, to try something out.
+`run_suite.py`, `gate.py` and `compare_suites.py` take only policies and datasets with a sheet. `run_eval.py`
+also takes a class without one, to try something out.
 
 **A new policy**: copy [policy-form.yaml](policy-form.yaml), which explains every field. It is also what to
 send to somebody who wants a policy evaluated. **A new dataset**: write the adapter

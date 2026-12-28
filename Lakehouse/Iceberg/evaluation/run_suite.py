@@ -289,8 +289,8 @@ def _write_table(path: str, rows: Sequence[dict], level: str):
 
 
 def summary(rows: Sequence[dict]) -> dict:
-    """Shares and means over the judged cases. Reported only: a verdict comes from gate.py, which counts
-    drives, not cases, and so does everything that is said about a class (classes.py)."""
+    """Shares and means over the judged cases. Reported only: a verdict comes from gate.py or compare_suites.py,
+    which count drives, not cases, and so does everything that is said about a class (classes.py)."""
     judged = [r for r in rows if r["failed"] is not None]
     if not judged:
         return {"cases": 0, "failed": None, "score": None}

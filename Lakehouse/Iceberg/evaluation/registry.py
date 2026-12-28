@@ -15,8 +15,8 @@ one than the dataset, it gets its images converted (cameras.py). A set for a dat
     python registry.py cameras --dataset my_dataset > registry/cameras/my_dataset.yaml
 
 For a new policy or dataset, fill in registry/policy-form.yaml or registry/dataset-form.yaml. The
-suite runner and the gate take no policy without a sheet: a number is worth little when nobody can
-look up what the policy was given.
+suite runner, the gate and the comparison of suites take no policy without a sheet: a number is worth
+little when nobody can look up what the policy was given.
 """
 from __future__ import annotations
 

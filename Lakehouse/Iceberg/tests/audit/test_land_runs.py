@@ -156,20 +156,28 @@ def test_a_run_that_is_not_complete_is_left_out(lakehouse, three_runs, capsys):
     expect(record["run_id"] not in {r["run_id"] for r in lakehouse.rows("run") + lakehouse.rows("decision")}, "half a run has been landed")
 
 
-def test_a_landing_that_was_stopped_is_completed(lakehouse, three_runs, monkeypatch):
+@pytest.fixture
+def stopped_before(lakehouse, monkeypatch):
+    """stopped_before(table): land, but lose the catalog when it is this table's turn."""
     from nvidia_ingestion import land_runs
 
     real = land_runs.land
 
-    def stops(spark, table, *more):
-        if table.endswith(".run"):
-            raise ConnectionError("the catalog is gone")
-        real(spark, table, *more)
+    def stopped_before(last):
+        def land(spark, table, *more):
+            if table == f"{lakehouse.namespace}.{last}":
+                raise ConnectionError("the catalog is gone")
+            real(spark, table, *more)
 
-    with monkeypatch.context() as m:
-        m.setattr(land_runs, "land", stops)
-        with pytest.raises(ConnectionError):
-            lakehouse.land()
+        with monkeypatch.context() as m:
+            m.setattr(land_runs, "land", land)
+            with pytest.raises(ConnectionError):
+                lakehouse.land()
+    return stopped_before
+
+
+def test_a_landing_that_was_stopped_is_completed(lakehouse, three_runs, stopped_before):
+    stopped_before("run")
     expect(len(lakehouse.rows("decision")) == 30 and len(lakehouse.rows("run_class")) == 18
            and not lakehouse.spark.catalog.tableExists(f"{lakehouse.namespace}.run"), "a run is there before its cases")
     expect(len(lakehouse.land()) == 3 and len(lakehouse.rows("decision")) == 30 and len(lakehouse.rows("rollout")) == 5, "missing or doubled")
@@ -323,12 +331,13 @@ def test_verdicts_are_kept_version_by_version(lakehouse, evaluation, monkeypatch
     import yaml
 
     import gate
+    import registered
     import run_suite
     from .test_gate import TERMS, Runs
 
     (tmp_path / "mine.yaml").write_text(yaml.safe_dump(TERMS))
     terms, folder = gate.load(str(tmp_path / "mine.yaml")), os.path.join(lakehouse.runs, "gates", "mine")
-    gate.register(terms, folder)
+    registered.register(terms, folder, "gate")
     lakehouse.land()
     row, = lakehouse.rows("gate")
     expect((row["gate"], row["verdict"], row["measure"], row["margin"], row["candidate"]) == ("mine", None, "auto", None, "route_idm"), f"{row}")
@@ -464,13 +473,13 @@ def dashboard(lakehouse):
     return ask
 
 
-DATASETS = ("verdicts", "verdict_classes", "verdict_scenes", "policy_classes", "runs")
+DATASETS = ("verdicts", "verdict_classes", "verdict_scenes", "policy_classes", "runs", "comparisons", "comparison_classes")
 
 
 def test_the_dashboard_has_its_tables_before_anything_has_run(lakehouse, dashboard):
     os.makedirs(lakehouse.runs)
     lakehouse.land()
-    expect([dashboard(name) for name in DATASETS] == [[]] * 5, "rows from nowhere")
+    expect([dashboard(name) for name in DATASETS] == [[]] * len(DATASETS), "rows from nowhere")
 
 
 def test_the_dashboard_leads_from_a_verdict_to_its_scenes(lakehouse, dashboard, pretend, tmp_path, monkeypatch):  # noqa: F811
@@ -479,6 +488,7 @@ def test_the_dashboard_leads_from_a_verdict_to_its_scenes(lakehouse, dashboard, 
 
     import classes
     import gate
+    import registered
     import run_suite
     import suites
     from synthetic import SyntheticAdapter
@@ -497,7 +507,7 @@ def test_the_dashboard_leads_from_a_verdict_to_its_scenes(lakehouse, dashboard, 
     for name in ("mine", "later"):
         (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump({**terms, "name": name}))
     done = gate.decide(gate.load(str(tmp_path / "mine.yaml")), runs=lakehouse.runs, say=lambda text: None)
-    gate.register(gate.load(str(tmp_path / "later.yaml")), os.path.join(lakehouse.runs, "gates", "later"))
+    registered.register(gate.load(str(tmp_path / "later.yaml")), os.path.join(lakehouse.runs, "gates", "later"), "gate")
     path = os.path.join(done["folder"], "verdict.json")
     with open(path) as fh:
         verdict = json.load(fh)
@@ -540,3 +550,85 @@ def test_the_dashboard_leads_from_a_verdict_to_its_scenes(lakehouse, dashboard, 
         if r["class_name"] == "situation: lead":
             expect((r["class_and_drives"], r["few"], r["drives"]) == ("situation: lead (4 drives, too few)", True, 4), f"{r}")
     expect({r["class_and_drives"] for r in newest if r["drives"] == 1} == {"light: night (1 drive, too few)"}, f"{newest}")
+
+
+def test_comparisons_of_two_suites_are_landed_and_shown(lakehouse, evaluation, dashboard, stopped_before, monkeypatch, tmp_path):
+    """One with two versions of its policy, one that was stopped, one without a verdict, and a gate beside them."""
+    import yaml
+
+    import classes
+    import compare_suites
+    import gate
+    import registered
+    import run_suite
+    import suites
+    from nvidia_ingestion import land_runs
+
+    from .test_compare_suites import HARDER, TERMS, _Compared
+    from .test_gate import TERMS as OF_A_GATE
+
+    def terms(name, **changes):
+        (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump({**TERMS, "name": name, **changes}))
+        return compare_suites.load(str(tmp_path / f"{name}.yaml"))
+
+    def decide(terms, *what, version=1, **how):
+        runs = _Compared(tmp_path / "runs", *what, **how)
+        monkeypatch.setattr(run_suite, "run", lambda suite, policy, **more: {**runs(suite, policy, **more), "run_id": f"{suite['name']}--{policy}--{version}"})
+        monkeypatch.setattr(run_suite.provenance, "now", lambda: f"2027-01-0{version}T00:00:00Z")
+        return compare_suites.decide(terms, runs=lakehouse.runs, say=lambda text: None)
+
+    files = {who: suites.save(suites.load(TERMS[who]), str(tmp_path)) for who in ("suite", "control")}
+    mine, later = terms("mine", **files), terms("later", policy="route_idm", measure="score", margin=0.05, **files)
+    first, second = decide(mine, HARDER), decide(mine, {("constant_velocity", "synthetic-quiet"): 0.4}, version=2)
+    registered.register(later, os.path.join(lakehouse.runs, "comparisons", "later"), "comparison")
+    other = terms("other")
+    registered.register(other, os.path.join(lakehouse.runs, "comparisons", "other"), "comparison")
+    stopped = decide(other, {("replay_human", "synthetic-busy"): 0.5})
+    (tmp_path / "gate.yaml").write_text(yaml.safe_dump({**OF_A_GATE, "name": "gate"}))
+    registered.register(gate.load(str(tmp_path / "gate.yaml")), os.path.join(lakehouse.runs, "gates", "gate"), "gate")
+    stopped_before("comparison")
+    expect(len(lakehouse.rows("comparison_class")) == 8 and not lakehouse.spark.catalog.tableExists(f"{lakehouse.namespace}.comparison"),
+           "a verdict is there before its classes")
+    lakehouse.land()
+
+    rows = {(r["comparison"], r["suite_run"]): r for r in lakehouse.rows("comparison")}
+    expect({key: (r["verdict"], r["latest"]) for key, r in rows.items()} == {
+        ("mine", "synthetic-busy--constant_velocity--1"): ("harder", False), ("mine", "synthetic-busy--constant_velocity--2"): ("not harder", True),
+        ("later", None): (None, True), ("other", None): ("stopped", True)}, f"{rows}")
+    for done in (first, second):
+        row, result = rows["mine", done["runs"]["suite"]], done["result"]
+        expect(all(row[k] == result[k] for k in ("measure", "margin", "harder_by", "drives", "cases", "control_drives", "control_cases")), f"{row} {result}")
+        expect([row[k] for k in ("low", "high", "suite_value", "control_value")] == [*result["interval"], result["suite"], result["control"]], f"{row}")
+        expect((row["suite"], row["control"]) == ("synthetic-busy", "synthetic-quiet") and mine["suite"].endswith(".json"), f"a file and not its name: {row}")
+        expect(all(row[k] == done[k] for k in ("policy", "suite", "control", "suite_sha256", "control_sha256", "seeds", "why", "finished_at", "registered_at"))
+               and row["terms_sha256"] == done["sha256"] and row["control_run"] == done["runs"]["control"], f"{row}")
+        kept = json.loads(row["record"])
+        expect(kept["runs"] == done["runs"] and not {"classes", "scenes", "earlier"} & set(kept) and json.loads(row["terms"]) == mine, f"{kept}")
+    expect(rows["other", None]["why"] == stopped["why"] and rows["other", None]["drives"] is None and rows["later", None]["measure"] == "score", f"{rows}")
+    parts = {(r["suite_run"], r["class"]): r for r in lakehouse.rows("comparison_class")}
+    expect(len(parts) == 8 and {r["comparison"] for r in parts.values()} == {"mine"}, f"{len(parts)}")
+    for done in (first, second):
+        for part in done["classes"]:
+            row = parts[done["runs"]["suite"], part["class"]]
+            expect([row[k] for k in ("aspect", "says", "position", "drives", "cases", "harder_by", "suite_value", "control_value", "low", "high", "latest", "margin")] == [
+                *(part[k] for k in ("aspect", "says", "position", "drives", "cases", "harder_by", "suite", "control")), *part["interval"], done is second, 0.15], f"{row} {part}")
+    expect([r["gate"] for r in lakehouse.rows("gate")] == ["gate"], "the gate beside them")
+    commits = {table: lakehouse.commits(table) for table in ("gate", "comparison", "comparison_class")}
+    lakehouse.land()
+    expect({table: lakehouse.commits(table) for table in commits} == commits, "the same verdicts are landed each time")
+
+    # A suite that was given as a file has its name from the runs on it, once they are landed
+    known = [land_runs.suite_rows(suites.load(TERMS[who]))[0] for who in ("suite", "control")]
+    land_runs.land(lakehouse.spark, f"{lakehouse.namespace}.suite", land_runs.frame(lakehouse.spark, known, land_runs.SUITE), "suite_sha256")
+    shown, earlier = {r["comparison_of"]: r for r in dashboard("comparisons")}, "mine (2027-01-01T00:00:00Z)"
+    expect({name: r["verdict"] for name, r in shown.items()} == {"mine": "not harder", earlier: "harder", "other": "stopped", "later": "open"}, f"{shown}")
+    row, called = shown[earlier], tuple(f"{name} {suites.load(name)['sha256'][:8]}" for name in ("synthetic-busy", "synthetic-quiet"))
+    expect((row["suite"], row["control"], row["measure"], row["margin"], row["suite_value"], row["control_value"], row["drives"], row["control_drives"]) == (
+        *called, "share of failed cases", 15.0, 100.0, 60.0, 30, 30), f"{row}")
+    expect((shown["later"]["suite"], shown["later"]["control"]) == called and later["control"].endswith(".json"), f"{shown['later']}")
+    expect(row["harder_by"] == pytest.approx(40.0) and row["harder_between"] == "16.6 to 59.3" and shown["later"]["harder_between"] is None, f"{row}")
+    names = {aspect: name for aspect, (name, _) in classes.ASPECTS.items()}
+    found = [r for r in dashboard("comparison_classes") if r["comparison_of"] == earlier]
+    expect([(r["class_name"], r["says"], r["drives"], r["harder_by"]) for r in sorted(found, key=lambda r: r["place"])] == [
+        ("all" if part["aspect"] == "all" else f"{names[part['aspect']]}: {part['class']}", part["says"], part["drives"], pytest.approx(100 * part["harder_by"]))
+        for part in first["classes"]], f"{found}")

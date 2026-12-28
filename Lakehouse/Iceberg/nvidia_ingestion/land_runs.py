@@ -1,6 +1,7 @@
-"""Land the runs of evaluation/run_suite.py and the verdicts of evaluation/gate.py in Iceberg.
+"""Land the runs of evaluation/run_suite.py and the verdicts of evaluation/gate.py and
+evaluation/compare_suites.py in Iceberg.
 
-Input: the folders that the two write on the host under user_data/runs/ (the spark-iceberg
+Input: the folders that these write on the host under user_data/runs/ (the spark-iceberg
 container sees them at /user_data/runs). A folder has all that is landed of it, so neither the
 dataset nor the evaluation code has to be there.
 
@@ -17,10 +18,14 @@ dataset nor the evaluation code has to be there.
     eval.gate_class   a row per verdict and class of clips: the same comparison for each of them
     eval.gate_scene   a row per verdict and case that was compared: what was known about the clip,
                       for whom it failed, and how it ended for each of the two
+    eval.comparison   a row per version of a policy with which two suites have been compared, as in
+                      eval.gate. Its cases are those of the two runs in eval.rollout or eval.decision
+    eval.comparison_class
+                      a row per such verdict and class of clips in the suite, compared with the whole control
 
 Landing replaces the rows of what it lands, in one commit per table, and no others. The row in
 eval.run comes last, so a run that is there has all of its cases, and the same command completes
-a landing that was stopped. So does the row in eval.gate. What is there is not landed again,
+a landing that was stopped. So does the row of a verdict. What is there is not landed again,
 unless it has changed since or `--again` is given: do that after nvidia_gold.episode was built
 anew, which can change the recording condition of a clip if its suite does not name one. A run
 that is not complete is named and left out.
@@ -73,9 +78,18 @@ ENDED = {"failed": "double", "score": "double", "outcome": "string", "after_s": 
 GATE_SCENE = {**OF_GATE, "episode_id": "string", "clip_id": "string", "drive_id": "string", "takeover_us": "bigint", "fails": "string",
               "worse_by": "double", **ABOUT_CLIP, "traffic_class": "string", "perception_class": "string",
               **{f"{who}_{name}": kind for who in ("candidate", "baseline") for name, kind in ENDED.items()}}
+HARDER = {"suite_value": "double", "control_value": "double", "harder_by": "double", "low": "double", "high": "double"}
+COMPARISON = {"comparison": "string", "terms_sha256": "string", "registered_at": "string", "policy": "string", "suite": "string",
+              "suite_sha256": "string", "control": "string", "control_sha256": "string", "measure": "string", "margin": "double",
+              "seeds": "bigint", "verdict": "string", "why": "string", **HARDER, "drives": "bigint", "control_drives": "bigint",
+              "cases": "bigint", "control_cases": "bigint", "suite_run": "string", "control_run": "string", "finished_at": "string",
+              "latest": "boolean", "terms": "string", "record": "string"}
+OF_COMPARISON = {k: COMPARISON[k] for k in ("comparison", "finished_at", "latest", "policy", "suite", "control", "suite_run", "control_run",
+                                            "measure", "margin")}
+COMPARISON_CLASS = {**OF_COMPARISON, **CLASS, "says": "string", **HARDER}
 # Those whose columns do not depend on a file
 TABLES = {"run": RUN, "run_class": RUN_CLASS, "suite": SUITE, "suite_case": SUITE_CASE, "policy": POLICY, "gate": GATE,
-          "gate_class": GATE_CLASS, "gate_scene": GATE_SCENE}
+          "gate_class": GATE_CLASS, "gate_scene": GATE_SCENE, "comparison": COMPARISON, "comparison_class": COMPARISON_CLASS}
 
 
 def _read(*path):
@@ -118,36 +132,66 @@ def class_rows(run):
     return [{**{k: run[k] for k in ("run_id", "suite", "suite_sha256", "policy")}, **part} for part in run.get("classes", [])]
 
 
-def _compared(part):
+def _compared(part, by, sides):
     """What a comparison found, with the names of the columns."""
     low, high = part.get("interval") or (None, None)
-    return {**{k: part.get(k) for k in ("drives", "cases", "worse_by")}, "low": low, "high": high,
-            "candidate_value": part.get("candidate"), "baseline_value": part.get("baseline")}
+    return {**{k: part.get(k) for k in ("drives", "cases", by)}, "low": low, "high": high, **{f"{side}_value": part.get(side) for side in sides}}
+
+
+def _judged(folder, kind):
+    """(what was registered, its terms, every verdict on it) of a gate or a comparison. The last verdict comes last, and is empty
+    if there is none yet."""
+    registered, path = _read(folder, "registered.json"), os.path.join(folder, "verdict.json")
+    last = _read(path) if os.path.exists(path) else {}
+    return registered, registered[kind], [*last.get("earlier", []), last]
+
+
+def _registered(registered, terms, judged):
+    """The columns that every verdict has."""
+    return {"terms_sha256": registered["sha256"], "registered_at": registered["at"], "terms": json.dumps(terms),
+            **{k: judged.get(k) for k in ("verdict", "why")},
+            "record": json.dumps({k: v for k, v in judged.items() if k not in ("earlier", "classes", "scenes")}) if judged else None}
 
 
 def gate_rows(folder):
     """(rows of eval.gate, of eval.gate_class, of eval.gate_scene) of a gate. A verdict that is
     older than the classes has neither classes nor scenes."""
-    registered = _read(folder, "registered.json")
-    terms, path = registered["gate"], os.path.join(folder, "verdict.json")
-    last = _read(path) if os.path.exists(path) else {}
-    rows, parts, scenes = [], [], []
-    for judged in [*last.get("earlier", []), last]:
+    registered, terms, verdicts = _judged(folder, "gate")
+    how, rows, parts, scenes = ("worse_by", ("candidate", "baseline")), [], [], []
+    for judged in verdicts:
         result = judged.get("result") or {}
         measure = result.get("measure") or terms["measure"]
-        which = {"gate": terms["name"], "finished_at": judged.get("finished_at"), "latest": judged is last,
+        which = {"gate": terms["name"], "finished_at": judged.get("finished_at"), "latest": judged is verdicts[-1],
                  "candidate": terms["candidate"], "baseline": terms["baseline"], "candidate_run": judged.get("tried"),
                  "baseline_run": judged.get("runs", {}).get("baseline"), "measure": measure, "margin": terms["margin"].get(measure)}
-        rows.append({
-            **{k: terms[k] for k in ("suite", "suite_sha256", "seeds")}, **{k: judged.get(k) for k in ("verdict", "why")},
-            **_compared(result), **which,
-            "terms_sha256": registered["sha256"], "registered_at": registered["at"], "terms": json.dumps(terms),
-            "record": json.dumps({k: v for k, v in judged.items() if k not in ("earlier", "classes", "scenes")}) if judged else None})
-        parts += [{**part, **_compared(part), **which} for part in judged.get("classes", [])]
+        rows.append({**{k: terms[k] for k in ("suite", "suite_sha256", "seeds")}, **_compared(result, *how), **which,
+                     **_registered(registered, terms, judged)})
+        parts += [{**part, **_compared(part, *how), **which} for part in judged.get("classes", [])]
         scenes += [{**scene, **which, **{f"{axis}_class": scene["classes"][axis] for axis in ("traffic", "perception")},
                     **{f"{who}_{name}": scene[who][name] for who in ("candidate", "baseline") for name in ENDED}}
                    for scene in judged.get("scenes", [])]
     return rows, parts, scenes
+
+
+def comparison_rows(folder):
+    """(rows of eval.comparison, of eval.comparison_class) of a comparison of two suites."""
+    registered, terms, verdicts = _judged(folder, "comparison")
+    how, rows, parts = ("harder_by", ("suite", "control")), [], []
+    for judged in verdicts:
+        result = judged.get("result") or {}
+        which = {"comparison": terms["name"], "finished_at": judged.get("finished_at"), "latest": judged is verdicts[-1],
+                 **{k: judged.get(k) or terms[k] for k in ("suite", "control")},         # in the terms, a suite may be a file
+                 **{k: terms[k] for k in ("policy", "measure", "margin")}, "suite_run": judged.get("tried"),
+                 "control_run": judged.get("runs", {}).get("control")}
+        rows.append({**{k: terms[k] for k in ("suite_sha256", "control_sha256", "seeds")}, **_compared(result, *how),
+                     **{k: result.get(k) for k in ("control_drives", "control_cases")}, **which, **_registered(registered, terms, judged)})
+        parts += [{**part, **_compared(part, *how), **which} for part in judged.get("classes", [])]
+    return rows, parts
+
+
+# kind of verdict -> (its folder, what makes its rows, the run that it is about, the tables of these rows after its own)
+VERDICTS = {"gate": ("gates", gate_rows, "candidate_run", ("gate_class", "gate_scene")),
+            "comparison": ("comparisons", comparison_rows, "suite_run", ("comparison_class",))}
 
 
 def as_rollouts(cases, of_suites, conditions=None):
@@ -230,15 +274,17 @@ def land_runs(spark, namespace, runs, *, episodes, again=False):
         for run in new:
             print(f"[runs] {run['run_id']}: {run['cases']} cases")
 
-    judged, gates = {}, [gate_rows(os.path.dirname(path)) for path in sorted(glob.glob(os.path.join(runs, "gates", "*", "registered.json")))]
-    for name, *verdict, _ in stored("gate", "gate", "terms_sha256", "candidate_run", "finished_at", "latest"):
-        judged.setdefault(name, set()).add(tuple(verdict))
-    gates = [gate for gate in gates if judged.get(gate[0][0]["gate"]) != {(r["terms_sha256"], r["candidate_run"], r["finished_at"]) for r in gate[0]}]
-    if gates:
-        which = frame(spark, [gate[0][0] for gate in gates], {"gate": "string"})
-        for table, part in (("gate_class", 1), ("gate_scene", 2), ("gate", 0)):         # the verdict comes last
-            land(spark, f"{namespace}.{table}", frame(spark, [row for gate in gates for row in gate[part]], TABLES[table]), "gate", which)
-        print(f"[runs] gates: {', '.join(f'{g} ({v})' for g, v in ((r['gate'], r['verdict'] or 'open') for gate in gates for r in gate[0]))}")
+    for kind, (place, rows_of, about, others) in VERDICTS.items():
+        verdicts = [rows_of(os.path.dirname(path)) for path in sorted(glob.glob(os.path.join(runs, place, "*", "registered.json")))]
+        judged = {}
+        for name, *verdict, _ in stored(kind, kind, "terms_sha256", about, "finished_at", "latest"):
+            judged.setdefault(name, set()).add(tuple(verdict))
+        verdicts = [rows for rows in verdicts if judged.get(rows[0][0][kind]) != {(r["terms_sha256"], r[about], r["finished_at"]) for r in rows[0]}]
+        if verdicts:
+            which = frame(spark, [rows[0][0] for rows in verdicts], {kind: "string"})
+            for table, part in (*((table, k) for k, table in enumerate(others, 1)), (kind, 0)):         # the verdict comes last
+                land(spark, f"{namespace}.{table}", frame(spark, [row for rows in verdicts for row in rows[part]], TABLES[table]), kind, which)
+            print(f"[runs] {place}: " + ", ".join(f"{row[kind]} ({row['verdict'] or 'open'})" for rows in verdicts for row in rows[0]))
     for table, columns in TABLES.items():       # the empty ones as well, so that every query finds its tables and columns
         fit_table(spark, f"{namespace}.{table}", frame(spark, [], columns))
     return [run["run_id"] for run in new]

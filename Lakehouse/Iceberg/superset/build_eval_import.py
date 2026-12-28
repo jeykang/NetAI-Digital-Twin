@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The dashboard over the `eval` tables: from a verdict to the classes of clips behind it, and from a class to its scenes.
+"""The dashboard over the `eval` tables: from a verdict to the classes of clips behind it, and from a class to its scenes. Another tab has
+all policies, and another one the comparisons of two suites.
 
     python superset/build_eval_import.py [--write bundle.zip]
 
@@ -43,8 +44,8 @@ WHICH_CLASS = "CASE c.aspect WHEN 'all' THEN 'all' " + " ".join(
     f"WHEN '{aspect}' THEN concat('{name}: ', c.class)" for aspect, name in ASPECTS.items()) + " END"
 PLACE = "c.position + CASE c.aspect WHEN 'all' THEN 0 " + " ".join(
     f"WHEN '{aspect}' THEN {100 * k}" for k, aspect in enumerate(ASPECTS, 1)) + " END"
-# A gate that has judged several versions of its candidate has a verdict for each of them
-WHICH_VERDICT = "CASE WHEN {0}.latest THEN {0}.gate ELSE concat({0}.gate, ' (', {0}.finished_at, ')') END"
+# A gate that has judged several versions of its candidate has a verdict for each of them, and so has a comparison
+WHICH_VERDICT = "CASE WHEN {0}.latest THEN {0}.{1} ELSE concat({0}.{1}, ' (', {0}.finished_at, ')') END"
 MEASURE = "CASE {0}.measure WHEN 'failed' THEN 'share of failed cases' WHEN 'score' THEN 'mean score' ELSE 'not chosen yet' END"
 WHICH_SUITE = "concat({0}, ' ', substr({1}.suite_sha256, 1, 8))"
 
@@ -69,13 +70,18 @@ COMPARED = {
     "candidate_value": column(NUMBER, "value of the candidate", POINTS), "baseline_value": column(NUMBER, "value of the baseline", POINTS),
     "worse_by": column(NUMBER, "worse by", "How much worse the candidate is, in points. Below zero it is better"),
     "worse_between": column(TEXT, "95% interval", "Where the true difference is likely to be, in points")}
+OF_SUITES = column(TEXT, "comparison", "With a time in brackets, it was made with an earlier version of the policy")
+SET_AGAINST = {
+    "suite_value": column(NUMBER, "value on the suite", POINTS), "control_value": column(NUMBER, "value on the control", POINTS),
+    "harder_by": column(NUMBER, "harder by", "How much harder it is than the control, in points. Below zero it is easier"),
+    "harder_between": column(TEXT, "95% interval", "Where the true difference is likely to be, in points")}
 
 DATASETS = {
     "verdicts": {
         "title": "Proving ground: verdicts",
         "about": "A row for every version of a candidate that a gate has judged",
         "sql": f"""
-SELECT {WHICH_VERDICT.format('g')} AS verdict_of, COALESCE(g.verdict, 'open') AS verdict, g.candidate, g.baseline,
+SELECT {WHICH_VERDICT.format('g', 'gate')} AS verdict_of, COALESCE(g.verdict, 'open') AS verdict, g.candidate, g.baseline,
        {WHICH_SUITE.format('COALESCE(s.suite, g.suite)', 'g')} AS suite, s.dataset, s.release, {MEASURE.format('g')} AS measure, 100 * g.margin AS margin,
        g.drives, g.cases, 100 * g.candidate_value AS candidate_value, 100 * g.baseline_value AS baseline_value,
        100 * g.worse_by AS worse_by, {between('g.low', 'g.high')} AS worse_between, g.why,
@@ -94,7 +100,7 @@ FROM iceberg.eval.gate g LEFT JOIN iceberg.eval.suite s ON s.suite_sha256 = g.su
         "title": "Proving ground: verdicts by class",
         "about": "The comparison behind a verdict for each class of clips. The classes are reported and decide nothing",
         "sql": f"""
-SELECT {WHICH_VERDICT.format('c')} AS verdict_of, c.candidate, c.baseline, {WHICH_CLASS} AS class_name, {PLACE} AS place, c.says,
+SELECT {WHICH_VERDICT.format('c', 'gate')} AS verdict_of, c.candidate, c.baseline, {WHICH_CLASS} AS class_name, {PLACE} AS place, c.says,
        {MEASURE.format('c')} AS measure, c.drives, c.cases, 100 * c.candidate_value AS candidate_value, 100 * c.baseline_value AS baseline_value,
        100 * c.worse_by AS worse_by, {between('c.low', 'c.high')} AS worse_between
 FROM iceberg.eval.gate_class c""",
@@ -107,7 +113,7 @@ FROM iceberg.eval.gate_class c""",
         "about": "Every case that was compared, once for each class that its clip is in: ask for one class, or count each case once",
         "sql": f"""
 WITH scene AS (
-  SELECT {WHICH_VERDICT.format('s')} AS verdict_of, s.candidate, s.baseline, s.episode_id, s.clip_id, s.drive_id,
+  SELECT {WHICH_VERDICT.format('s', 'gate')} AS verdict_of, s.candidate, s.baseline, s.episode_id, s.clip_id, s.drive_id,
          CASE s.fails WHEN 'candidate' THEN 'only the candidate' WHEN 'baseline' THEN 'only the baseline' ELSE s.fails END AS fails,
          100 * s.worse_by AS worse_by, COALESCE(s.situation, 'not known') AS situation, COALESCE(s.condition, 'not known') AS light,
          s.traffic, s.perception, s.traffic_class, s.perception_class, s.candidate_outcome, s.candidate_after_s,
@@ -130,6 +136,42 @@ SELECT 'all' AS class_name, scene.* FROM scene""" + "".join(
             "candidate_score": column(NUMBER, "candidate's score", "0 to 100"), "baseline_outcome": column(TEXT, "baseline"),
             "baseline_after_s": column(NUMBER, "baseline after (s)", "Seconds from the takeover until it failed"),
             "baseline_score": column(NUMBER, "baseline's score", "0 to 100")}},
+    "comparisons": {
+        "title": "Proving ground: suites compared",
+        "about": "Two suites for one policy: is one of them harder? A row for every version of the policy",
+        "sql": f"""
+SELECT {WHICH_VERDICT.format('p', 'comparison')} AS comparison_of, COALESCE(p.verdict, 'open') AS verdict, p.policy,
+       {WHICH_SUITE.format('COALESCE(s.suite, p.suite)', 'p')} AS suite,
+       concat(COALESCE(k.suite, p.control), ' ', substr(p.control_sha256, 1, 8)) AS control,
+       s.dataset, s.level, s.release, {MEASURE.format('p')} AS measure, 100 * p.margin AS margin, p.drives, p.control_drives, p.cases, p.control_cases,
+       100 * p.suite_value AS suite_value, 100 * p.control_value AS control_value, 100 * p.harder_by AS harder_by,
+       {between('p.low', 'p.high')} AS harder_between, p.why, p.registered_at, p.finished_at, p.suite_run, p.control_run
+FROM iceberg.eval.comparison p LEFT JOIN iceberg.eval.suite s ON s.suite_sha256 = p.suite_sha256
+  LEFT JOIN iceberg.eval.suite k ON k.suite_sha256 = p.control_sha256""",
+        "columns": {
+            "comparison_of": OF_SUITES,
+            "verdict": column(TEXT, "the suite is", "harder, not harder, inconclusive (too few drives to tell), stopped, or open: not decided yet"),
+            "policy": column(TEXT, "policy"), "suite": column(TEXT, "suite"), "control": column(TEXT, "control"), "dataset": column(TEXT, "dataset"),
+            "level": column(TEXT, "level"), "release": column(TEXT, "Gold release"), "measure": column(TEXT, "measured by"),
+            "margin": column(NUMBER, "equally hard up to", "So many points harder still count as equally hard"),
+            "drives": column(COUNT, "drives of the suite", "Clips of one drive count once"), "control_drives": column(COUNT, "drives of the control"),
+            "cases": column(COUNT, "cases of the suite"), "control_cases": column(COUNT, "cases of the control"), **SET_AGAINST,
+            "why": column(TEXT, "why"), "registered_at": column(TEXT, "terms fixed at"), "finished_at": column(TEXT, "decided at"),
+            "suite_run": column(TEXT, "run on the suite"), "control_run": column(TEXT, "run on the control")},
+        "metrics": {"newest": "MAX(COALESCE(finished_at, registered_at))"}},
+    "comparison_classes": {
+        "title": "Proving ground: suites compared by class",
+        "about": "Each class of clips in the suite against the whole control. The classes are reported and decide nothing",
+        "sql": f"""
+SELECT {WHICH_VERDICT.format('c', 'comparison')} AS comparison_of, c.policy, c.suite, c.control, {WHICH_CLASS} AS class_name, {PLACE} AS place, c.says,
+       {MEASURE.format('c')} AS measure, c.drives, c.cases, 100 * c.suite_value AS suite_value, 100 * c.control_value AS control_value,
+       100 * c.harder_by AS harder_by, {between('c.low', 'c.high')} AS harder_between
+FROM iceberg.eval.comparison_class c""",
+        "columns": {
+            "comparison_of": OF_SUITES, "policy": column(TEXT, "policy"), "suite": column(TEXT, "suite"), "control": column(TEXT, "control"), **OF_CLASS,
+            "says": column(TEXT, "this class is", "harder or easier than the control, within the margin, or too few drives to tell"),
+            "measure": column(TEXT, "measured by"), "drives": COMPARED["drives"], "cases": COMPARED["cases"],
+            **SET_AGAINST, "suite_value": column(NUMBER, "value in this class", POINTS)}},
     "policy_classes": {
         "title": "Proving ground: policies by class",
         "about": "How the newest run of each policy on a suite did in each class of clips",
@@ -183,6 +225,7 @@ FROM iceberg.eval.run r LEFT JOIN iceberg.eval.suite s ON s.suite_sha256 = r.sui
 # ── how it is shown ──────────────────────────────────────────────────────────────────────
 
 GOOD, BAD, WAIT = "#ACE1C4", "#EFA1AA", "#FDE380"         # behind the word that says the same
+HARDER, EASIER = "#BBD9F7", "#FAD0BA"                      # which is neither good nor bad
 ONE_DIGIT = {"d3NumberFormat": ".1f"}
 SIGNED = {"d3NumberFormat": "+.1f"}
 RANK = {"d3NumberFormat": ".2f", "showCellBars": False}
@@ -229,6 +272,17 @@ CHARTS = {
         ["clip_id", "fails", "worse_by", "candidate_outcome", "candidate_after_s", "baseline_outcome", "situation", "light", "traffic", "perception"],
         by=["worse_by"], down=True, count="episode_id", page=20,
         look={"worse_by": SIGNED, "candidate_after_s": ONE_DIGIT, "traffic": RANK, "perception": RANK})),
+    "comparisons": ("Is the suite harder than its control?", "comparisons", table(
+        ["comparison_of", "verdict", "policy", "suite_value", "control_value", "harder_by", "harder_between", "margin", "drives", "control_drives", "why",
+         "suite", "control", "measure", "level", "release", "finished_at", "registered_at", "suite_run", "control_run"], by=["finished_at"], down=True,
+        look={"suite_value": ONE_DIGIT, "control_value": ONE_DIGIT, "harder_by": SIGNED, "margin": ONE_DIGIT, "comparison_of": {"columnWidth": 190},
+              "harder_between": {"columnWidth": 100}, "why": {"columnWidth": 330}, "measure": {"columnWidth": 150},
+              **{name: {"columnWidth": 190} for name in ("suite", "control")}, **{name: {"columnWidth": 310} for name in ("suite_run", "control_run")}},
+        colours=(("verdict", "harder", HARDER), ("verdict", "inconclusive", WAIT), ("verdict", "stopped", WAIT)))),
+    "comparison_classes": ("Each class of the suite against the whole control", "comparison_classes", table(
+        ["class_name", "says", "drives", "harder_by", "harder_between", "suite_value", "control_value"], by=["place"],
+        look={"suite_value": ONE_DIGIT, "control_value": ONE_DIGIT, "harder_by": SIGNED},
+        colours=(("says", "harder", HARDER), ("says", "easier", EASIER)))),
     "failed_by_class": ("Failed cases by policy and class, in % (darker is worse)", "policy_classes", heat("failed_cases", "schemeOranges")),
     "score_by_class": ("Score by policy and class, 0 to 100 (darker is better)", "policy_classes", heat("mean_score", "schemeBlues")),
     "policy_classes": ("The same in numbers, with intervals", "policy_classes", table(
@@ -250,15 +304,22 @@ failure in so many, a policy could still fail in more than 10% of its kind.
 
 If the images were converted for a policy (see *adapted*), its result says how well it drives with the cameras of this dataset, not how good it is
 with its own.""",
+    "suites": """One policy has driven two suites. Does it do worse on the first than on the second, its control? This is how to test whether Gold
+holds harder situations than clips picked at random. All values are in points: hundredths of the share of failed cases, or of the score.
+
+Choose a comparison in the filter to see which classes of its suite are harder than the whole control. The classes decide nothing. Another policy may
+find the two suites equally hard, so each policy has a comparison of its own. The scenes are in `user_data/runs/comparisons/<comparison>/scorecard.html`.""",
 }
 # tab -> (its title, rows of (what, its width of 12, its height))
 TABS = {"verdicts": ("Verdicts", [[("text", 12, 17)], [("verdicts", 12, 46)], [("verdict_classes", 5, 82), ("verdict_scenes", 7, 82)]]),
         "policies": ("Policies", [[("text", 12, 15)], [("failed_by_class", 6, 80), ("score_by_class", 6, 80)], [("policy_classes", 12, 70)],
-                                  [("runs", 12, 60)]])}
+                                  [("runs", 12, 60)]]),
+        "suites": ("Suites", [[("text", 12, 17)], [("comparisons", 12, 46)], [("comparison_classes", 12, 70)]])}
 # title -> (dataset, column, tab, charts of the tab that it leaves alone, sorted by, only one at a time)
 FILTERS = {"Verdict": ("verdicts", "verdict_of", "verdicts", ("verdicts",), "newest", True),
            "Who fails": ("verdict_scenes", "fails", "verdicts", ("verdicts", "verdict_classes"), None, False),
-           "Suite": ("policy_classes", "suite", "policies", ("runs",), "newest", True)}
+           "Suite": ("policy_classes", "suite", "policies", ("runs",), "newest", True),
+           "Comparison": ("comparisons", "comparison_of", "suites", ("comparisons",), "newest", True)}
 CLICKS = {"verdict_classes": ("verdict_scenes",)}       # a click in the first is a filter for the others
 NUMBER_OF = {name: k for k, name in enumerate(CHARTS, 1)}       # Superset puts its own in their place
 

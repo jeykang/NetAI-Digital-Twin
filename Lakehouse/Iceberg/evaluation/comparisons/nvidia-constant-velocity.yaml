@@ -1,0 +1,12 @@
+# E2 in PROVING_GROUND.md: does Gold hold harder situations than clips picked at random? These terms were written down before
+# anybody had driven either suite. Both suites come from a Gold release (README.md, "Suites of Gold"):
+#   R=../user_data/releases/nvidia/2027-01.json
+#   python suites.py build gold-tracks --release $R --level closed_loop_tracks --clips gold
+#   python suites.py build control-tracks --release $R --level closed_loop_tracks --clips control --draw 3174
+name: nvidia-constant-velocity
+question: Does a policy that yields to nobody fail more often on Gold than on random clips from outside Gold?
+suite: gold-tracks
+control: control-tracks
+policy: constant_velocity
+measure: failed
+margin: 0.05

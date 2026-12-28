@@ -491,9 +491,10 @@ def test_a_suite_is_driven_in_alpasim(driven, tmp_path, monkeypatch):
     expect(done["simulator_version"].startswith("alpasim_runtime ") and done["rows"][0]["simulator_version"] == done["simulator_version"], "version")
     expect(all(os.path.exists(os.path.join(done["folder"], r[k])) for r in done["rows"] for k in ("drive", "log")), "the logs are elsewhere")
     # The scorecard can draw them. For all other tests, the drives are made up
-    rows, hit = dict.fromkeys(scorecard.WHO, run_suite.rows_of(done["folder"])), 0
+    sides, hit = scorecard.WHO["gate"], 0
+    rows = dict.fromkeys(sides, run_suite.rows_of(done["folder"]))
     for scene in gate.scenes(driven, done["rows"], done["rows"], "failed"):
-        for who in scorecard.WHO:
+        for who in sides:
             scene[who]["run"] = done["run_id"]
         scene = scorecard._with_drawing(scene, driven, SyntheticAdapter(), str(tmp_path), rows)
         expect("drawing" in scene and scene["drawing"]["others"], f"{scene['clip_id']}: {scene.get('no_drawing')}")

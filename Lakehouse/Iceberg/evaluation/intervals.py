@@ -1,6 +1,7 @@
-"""What the drives that were seen say about all others: an interval for a mean, and how many drives it takes.
+"""What the drives that were seen say about all others: an interval for a mean, or for the difference between two groups of drives,
+and how many drives it takes.
 
-gate.py decides by these intervals. classes.py and the scorecard use wider ones, because they show many at once."""
+gate.py and compare_suites.py decide by these intervals. For the classes of clips they use wider ones, because they show many at once."""
 from __future__ import annotations
 
 import math
@@ -11,6 +12,7 @@ import numpy as np
 
 # How many standard errors away from the observed mean the interval ends. See interval().
 CRITICAL, FEWEST_DRIVES = 2.15, 40
+FEWEST_OF_TWO = 30      # in each of two groups, for between() to be wrong as rarely as it says
 
 
 def distance(d: np.ndarray, mean: float) -> float:
@@ -64,6 +66,22 @@ def of_values(values: Sequence[float], critical: float = CRITICAL) -> Tuple[floa
     """The same for the mean of values between 0 and 1: a share of failed cases, or a score."""
     low, high = interval(2.0 * np.asarray(values, float) - 1.0, critical)
     return max(0.0, (low + 1.0) / 2.0), min(1.0, (high + 1.0) / 2.0)
+
+
+def between(ours: Sequence[float], theirs: Sequence[float], critical: float = CRITICAL) -> Tuple[float, float]:
+    """The same for the mean of `ours` minus the mean of `theirs`, two groups of values between 0 and 1 from different drives.
+
+    Each mean has its own interval. The distances from the means to those ends that shift the difference in the same direction are combined
+    like the sides of a right triangle, following Newcombe's method 10 for two shares (Statistics in Medicine 17, 873-890, 1998) and Zou and
+    Donner for other means (Statistics in Medicine 27, 1693-1702, 2008). The usual interval adds up the variances that were seen, and so
+    reports no uncertainty at all when neither group has a failure.
+
+    With the same critical value and FEWEST_OF_TWO drives in each group, the true difference lies below the interval in at most 2.5% of all
+    tries, and above it in at most 2.5%, for shares and for any distribution of scores that a search has found (test_compare_suites.py)."""
+    (low, high), (their_low, their_high) = of_values(ours, critical), of_values(theirs, critical)
+    mean, their_mean = float(np.mean(ours)), float(np.mean(theirs))
+    return (mean - their_mean - math.hypot(mean - low, their_high - their_mean),
+            mean - their_mean + math.hypot(high - mean, their_mean - their_low))
 
 
 def together(n: int) -> float:

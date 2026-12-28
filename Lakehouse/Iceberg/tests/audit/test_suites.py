@@ -33,7 +33,10 @@ class _Changed:
         return self.adapter.clip_info(clip_id)
 
 
-@pytest.mark.parametrize("name", ["synthetic-open", "synthetic-closed", "synthetic-images"])
+FROZEN = ["synthetic-busy", "synthetic-closed", "synthetic-images", "synthetic-open", "synthetic-quiet"]
+
+
+@pytest.mark.parametrize("name", FROZEN)
 def test_a_suite_in_the_repository_can_be_built_again(adapter, name):
     """On every machine, too: its hash covers the content of every clip."""
     import suites
@@ -44,7 +47,19 @@ def test_a_suite_in_the_repository_can_be_built_again(adapter, name):
                          title=frozen["title"], **length)
     changed = {k for k in frozen if k != "sha256" and frozen[k] != built[k]}
     expect(built == frozen, f"{changed} changed. If that is on purpose, the suite needs a new name")
-    expect(set(suites.names()) == {"synthetic-open", "synthetic-closed", "synthetic-images"}, f"{suites.names()}: add it here")
+    expect(suites.names() == FROZEN, f"{suites.names()}: add it here")
+
+
+def test_the_two_suites_that_are_compared_share_no_clip(evaluation):
+    """In every clip of the first one somebody gets in the way, in the second one in six of thirty."""
+    import collections
+
+    import suites
+
+    busy, quiet = (suites.load(f"synthetic-{name}") for name in ("busy", "quiet"))
+    expect(not set(busy["clips"]) & set(quiet["clips"]) and len(busy["cases"]) == len(quiet["cases"]) == 30, "one clip in both")
+    kinds = [dict(collections.Counter(clip["situation"] for clip in suite["clips"].values())) for suite in (busy, quiet)]
+    expect(kinds == [{"braking": 10, "crossing": 10, "standing": 10}, {"bend": 12, "braking": 2, "crossing": 2, "lead": 12, "standing": 2}], f"{kinds}")
 
 
 def test_policies_with_different_horizons_share_every_decision(adapter):

@@ -36,7 +36,6 @@ The exit code is 0 for pass, 10 for fail, 11 for inconclusive and 12 when the ga
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import os
 import sys
@@ -45,25 +44,21 @@ from typing import FrozenSet, List, Optional, Sequence
 import numpy as np
 
 import classes
-import provenance
+import registered
 import registry
 import run_suite
 import scorecard
 import suites
 from intervals import CRITICAL, fewest_drives, interval
+from registered import LARGEST_MARGIN, MEASURES, RECORDED, points, signed, value
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GATES = os.path.join(HERE, "gates")
-RECORDED, SIMPLE = "replay_human", "constant_velocity"
-MEASURES = {"failed": "share of failed cases", "score": "score"}
+SIMPLE = "constant_velocity"
 COUNT_FAILURES_FROM = 0.10              # as often the baseline has to fail for `auto` to count failures
-RECORDED_MAY_FAIL = 0.05
-LARGEST_MARGIN = 0.20
 EXIT = {"pass": 0, "fail": 10, "inconclusive": 11, "stopped": 12}       # 1 and 2 are what Python ends with on an error
 
-
-class GateError(ValueError):
-    """The gate is not described as it has to be, or it was registered with other terms."""
+GateError = registered.TermsError
 
 
 # ── the comparison ───────────────────────────────────────────────────────────────────────
@@ -86,18 +81,18 @@ def compare(candidate: Sequence[dict], baseline: Sequence[dict], measure: str, m
                candidate=float(np.mean(classes.per_drive(theirs, {k: ours[k]["value"] for k in both}))),
                baseline=float(np.mean(classes.per_drive(theirs, {k: theirs[k]["value"] for k in both}))))
     if low > 0:
-        return {**out, "verdict": "fail", "why": f"it is worse, by at least {_points(low)}"}
+        return {**out, "verdict": "fail", "why": f"it is worse, by at least {points(low)}"}
     if high <= margin and n >= needed:
-        return {**out, "verdict": "pass", "why": (f"it is better, by at least {_points(-high)}" if high < 0 else
-                                                  f"it is at most {_points(high)} worse, and {_points(margin)} are allowed")}
+        return {**out, "verdict": "pass", "why": (f"it is better, by at least {points(-high)}" if high < 0 else
+                                                  f"it is at most {points(high)} worse, and {points(margin)} are allowed")}
     if high <= margin:
-        return {**out, "verdict": "inconclusive", "why": f"{n} drives are too few: a margin of {_points(margin)} takes {needed}"}
+        return {**out, "verdict": "inconclusive", "why": f"{n} drives are too few: a margin of {points(margin)} takes {needed}"}
     room = margin - out["worse_by"]
     more = "" if room <= 0 else (
         f". If the difference stays as it is, about {max(needed, math.ceil(n * ((high - out['worse_by']) / room) ** 2))} "
         "drives are enough for a pass")
     return {**out, "verdict": "inconclusive",
-            "why": f"it could be {_points(high)} worse, and only {_points(margin)} are allowed{more}"}
+            "why": f"it could be {points(high)} worse, and only {points(margin)} are allowed{more}"}
 
 
 def by_class(suite: dict, candidate: Sequence[dict], baseline: Sequence[dict], measure: str, margin: float,
@@ -119,39 +114,18 @@ def scenes(suite: dict, candidate: Sequence[dict], baseline: Sequence[dict], mea
            leave_out: FrozenSet[str] = frozenset()) -> List[dict]:
     """The cases that were compared, with what was known about the clip and how it ended for each of the two. Those come first in
     which the candidate did worse. `fails` says for whom at least one seed failed: candidate, baseline, both or neither."""
-    def ends(rows):
-        cases = {}
-        for row in rows:
-            if row["failed"] is not None:
-                cases.setdefault(row["episode_id"], []).append(row)
-        return cases
-
-    def end(rows):
-        shown = next((row for row in rows if row["failed"]), rows[0])       # of several seeds, one that failed
-        after = shown["end_us"] is not None and shown["failed"]
-        return {**{k: sum(row[k] for row in rows) / len(rows) for k in ("failed", "score")}, "seed": shown["seed"],
-                "outcome": shown["outcome"], "partner": shown["collision_track"],
-                "after_s": (shown["end_us"] - shown["takeover_us"]) / 1e6 if after else None}
-
-    ours, theirs, sign, out = ends(candidate), ends(baseline), 1.0 if measure == "failed" else -1.0, []
+    ours, theirs = registered.endings(candidate), registered.endings(baseline)
+    sign, out = 1.0 if measure == "failed" else -1.0, []
     for case in suite["cases"]:
         key, about = case["episode_id"], suite["clips"][case["clip_id"]]
         if key not in ours or key not in theirs or key in leave_out:
             continue
-        new, old = end(ours[key]), end(theirs[key])
+        new, old = ours[key], theirs[key]
         out.append({"episode_id": key, "clip_id": case["clip_id"], "drive_id": about["drive"], "takeover_us": case["takeover_us"],
                     "fails": ("both" if old["failed"] else "candidate") if new["failed"] else "baseline" if old["failed"] else "neither",
                     "worse_by": sign * (new[measure] - old[measure]), **{k: about.get(k) for k in classes.ASPECTS},
                     "classes": classes.of_clip(about), "candidate": new, "baseline": old})
     return sorted(out, key=lambda scene: (-scene["worse_by"], scene["fails"] == "neither"))
-
-
-def _points(share: float) -> str:
-    return f"{100 * share:.1f} points"
-
-
-def _value(share: float, measure: str) -> str:
-    return f"{100 * share:.1f}%" if measure == "failed" else f"{share:.3f}"
 
 
 # ── a gate ───────────────────────────────────────────────────────────────────────────────
@@ -164,29 +138,14 @@ FORM = {"name": (str, registry.NEEDED), "question": (registry.TEXT, None), "suit
 
 
 def names() -> List[str]:
-    return sorted(f[:-len(".yaml")] for f in os.listdir(GATES) if f.endswith(".yaml"))
+    return registered.names(GATES)
 
 
 def load(name: str) -> dict:
     """The terms of a gate, checked: from gates/<name>.yaml, or from this file."""
-    import yaml
-
-    path = name if name.endswith(".yaml") else os.path.join(GATES, f"{name}.yaml")
-    if not os.path.exists(path):
-        raise GateError(f"there is no gate {name!r}, only {names()}")
-    with open(path, encoding="utf-8") as fh:
-        try:
-            gate = registry._filled(yaml.safe_load(fh), FORM, path)
-        except registry.SheetError as error:
-            raise GateError(str(error)) from error
-    if gate["name"] != os.path.basename(path)[:-len(".yaml")]:
-        raise GateError(f"{path} is about the gate {gate['name']!r}")
+    gate, path = registered.read(name, GATES, FORM, "gate")
     for measure in MEASURES if gate["measure"] == "auto" else (gate["measure"],):
-        margin = gate["margin"][measure]
-        if margin is None or not 0 < margin <= LARGEST_MARGIN:
-            raise GateError(f"{path}: the margin for {measure!r} is {margin}, and has to be above 0 and at most {LARGEST_MARGIN}")
-    if gate["seeds"] < 1:
-        raise GateError(f"{path}: {gate['seeds']} seeds")
+        registered.check_margin(path, measure, gate["margin"][measure])
     suite = suites.load(gate["suite"])
     if suite["level"] == "open_loop":
         raise GateError(f"{path}: {gate['suite']} is an open-loop suite. No policy is let through for what it plans, only for "
@@ -200,58 +159,25 @@ def load(name: str) -> dict:
             "critical": CRITICAL}
 
 
-def register(gate: dict, folder: str) -> dict:
-    """Write down the terms before anything runs, or make sure that they are still the same."""
-    path = os.path.join(folder, "registered.json")
-    digest = provenance.text_hash({k: v for k, v in gate.items() if k != "question"})
-    if os.path.exists(path):
-        with open(path, encoding="utf-8") as fh:
-            before = json.load(fh)
-        if before["sha256"] != digest:
-            other = sorted(k for k in {*gate, *before["gate"]} - {"question"} if gate.get(k) != before["gate"].get(k))
-            raise GateError(f"the gate {gate['name']!r} was registered on {before['at']} with other terms ({', '.join(other)}). "
-                            "Give it another name to ask another question")
-        return before
-    os.makedirs(folder, exist_ok=True)
-    registered = {"gate": gate, "sha256": digest, "at": provenance.now(), "commit": provenance.commit()}
-    run_suite.write_json(path, registered)
-    return registered
-
-
-class _Stop(Exception):
-    pass
-
-
 def decide(gate: dict, *, runs: str = run_suite.RUNS, baseline: Optional[dict] = None, candidate: Optional[dict] = None,
            say=print, **places) -> dict:
     """Run what is missing, compare, and return what is written to runs/gates/<name>/verdict.json. `baseline` and
     `candidate` say where these two run (policy_python, policy_at), `places` where everything else does."""
     folder = os.path.join(runs, "gates", gate["name"])
-    registered = register(gate, folder)
+    asked = registered.register(gate, folder, "gate")
     suite, screen = suites.load(gate["suite"]), suites.load(gate["screen"]) if gate["screen"] else None
     where = {"baseline": baseline or {}, "candidate": candidate or {}, "screen_candidate": candidate or {}}
-    out = {"gate": gate["name"], "sha256": registered["sha256"], "registered_at": registered["at"], "verdict": "stopped",
+    out = {"gate": gate["name"], "sha256": asked["sha256"], "registered_at": asked["at"], "verdict": "stopped",
            "why": None, "suite": gate["suite"], "suite_sha256": gate["suite_sha256"], "release": suite.get("release"),
            "level": suite["level"], "baseline_policy": gate["baseline"], "candidate_policy": gate["candidate"], "seeds": gate["seeds"],
            "runs": {}, "screen": None, "result": None, "classes": [], "scenes": [],
            "remarks": [suite["note"]] if suite.get("note") else [], "earlier": [], "finished_at": None}
 
     def drive(role: str, name: str, suite: dict, **more) -> dict:
-        done = run_suite.run(suite, name, seeds=gate["seeds"], runs=runs, **{**places, **where.get(role, {}), **more})
-        out["runs"][role] = done["run_id"]
-        out["remarks"] += [r for r in (*(f"{name}: {x}" for x in done["remarks"]), *done["checks"]["dataset"]["remarks"]) if r not in out["remarks"]]
-        if not done["complete"]:
-            raise _Stop(f"the run of {name} on {suite['name']} is incomplete ({done['missing']}). Start the gate again "
-                        "to repeat what is missing. If a case never gets through, its clip has to be left out, in another suite")
-        return done
+        return registered.run(out, "gate", role, name, suite, seeds=gate["seeds"], runs=runs, **{**places, **where.get(role, {}), **more})
 
     try:
-        recorded = drive("recorded", RECORDED, suite)
-        unfit = frozenset(r["episode_id"] for r in recorded["rows"] if r["failed"])
-        say(f"  recorded driver   fails in {len(unfit)} of {len(suite['cases'])} cases" + (", which are left out" if unfit else ""))
-        if len(unfit) > RECORDED_MAY_FAIL * len(suite["cases"]):
-            raise _Stop(f"the recorded driver fails in {len(unfit)} of {len(suite['cases'])} cases: something is wrong with the "
-                        "suite or with the simulation, and no policy can be judged by it")
+        unfit = registered.unfit(drive("recorded", RECORDED, suite), suite, say)
         ruler = drive("baseline", gate["baseline"], suite)
         measure = gate["measure"]
         if measure == "auto":
@@ -263,43 +189,32 @@ def decide(gate: dict, *, runs: str = run_suite.RUNS, baseline: Optional[dict] =
         if screen:
             sheet = registry.policy(gate["candidate"])
             length = run_suite.plan_length(screen, sheet)
-            ours = drive("screen_candidate", gate["candidate"], screen, registration=registered["sha256"], **length)
+            ours = drive("screen_candidate", gate["candidate"], screen, registration=asked["sha256"], **length)
             simple = drive("screen_constant_velocity", SIMPLE, screen, **length)
             seen = compare(ours["rows"], simple["rows"], "score", LARGEST_MARGIN)
             out["screen"] = {**seen, "stops": seen["verdict"] == "fail", "suite": screen["name"], **length}
             say("  open loop         " + (f"{gate['candidate']} {seen['candidate']:.3f}, {SIMPLE} {seen['baseline']:.3f}: " + (
                 "worse, so there is no need to go on" if out["screen"]["stops"] else "no reason to stop") if seen["cases"] else seen["why"]))
             if out["screen"]["stops"]:
-                raise _Stop(f"in open loop it is worse than {SIMPLE}, by at least {seen['interval'][0]:.3f}")
+                raise registered.Stop(f"in open loop it is worse than {SIMPLE}, by at least {seen['interval'][0]:.3f}")
 
-        new = drive("candidate", gate["candidate"], suite, registration=registered["sha256"])
+        new = drive("candidate", gate["candidate"], suite, registration=asked["sha256"])
         result = compare(new["rows"], ruler["rows"], measure, gate["margin"][measure], unfit)
         out.update(result=result, verdict=result["verdict"], why=result["why"],
                    classes=by_class(suite, new["rows"], ruler["rows"], measure, gate["margin"][measure], unfit),
                    scenes=scenes(suite, new["rows"], ruler["rows"], measure, unfit))
         if result["cases"]:
             say(f"  closed loop       {result['drives']} drives, {result['cases']} cases: {gate['candidate']} "
-                f"{_value(result['candidate'], measure)}, {gate['baseline']} {_value(result['baseline'], measure)}")
+                f"{value(result['candidate'], measure)}, {gate['baseline']} {value(result['baseline'], measure)}")
         if new["adapted"] != ruler["adapted"]:
             out["remarks"] += [f"{r['policy']} runs adapted: {', '.join(r['adapted'])}" for r in (new, ruler) if r["adapted"]]
         if new["converted"] != ruler["converted"]:
             out["remarks"].append(f"the images are converted for {' and '.join(r['policy'] for r in (new, ruler) if r['converted'])}. So this "
                                   f"says which one drives better with the cameras of {suite['dataset']}, not which one is the better policy")
-    except _Stop as stop:
+    except registered.Stop as stop:
         out["why"] = str(stop)
-    path = os.path.join(folder, "verdict.json")
-    if os.path.exists(path):
-        with open(path, encoding="utf-8") as fh:
-            before = json.load(fh)
-        out["earlier"] = before["earlier"]
-        if before["tried"] and before["tried"] != _tried(out):
-            out["earlier"] = [*before["earlier"], {k: v for k, v in before.items() if k != "earlier"}]
-    out.update(tried=_tried(out), finished_at=provenance.now())
-    if out["earlier"]:
-        out["remarks"].append(f"this gate has judged {len(out['earlier'])} other version(s) of {gate['candidate']} before. With "
-                              "every further one it becomes more likely that a worse policy passes by luck")
-    run_suite.write_json(path, out)
-    return {**out, "folder": folder}
+    return registered.remember(out, folder, _tried(out), f"this gate has judged {{}} other version(s) of {gate['candidate']} before. With "
+                                                         "every further one it becomes more likely that a worse policy passes by luck")
 
 
 def _tried(done: dict) -> Optional[str]:
@@ -312,21 +227,18 @@ def _tried(done: dict) -> Optional[str]:
 def report(gate: dict, done: dict):
     result = done["result"]
     if result and result["cases"]:
-        def unit(share):
-            return f"{100 * share:+.1f}"
-
         wide = [max(len(gate[who]), 6) for who in ("candidate", "baseline")]
 
         def cells(part):
             if not part["cases"]:
                 return f"{0:6d}"
             low, high = part["interval"]
-            values = "".join(f"  {_value(part[who], result['measure']):>{w}}" for who, w in zip(("candidate", "baseline"), wide))
-            return f"{part['drives']:6d}{values}  {unit(part['worse_by']):>6} {f'({unit(low)} to {unit(high)})':<18}  {part['says']}"
+            values = "".join(f"  {value(part[who], result['measure']):>{w}}" for who, w in zip(("candidate", "baseline"), wide))
+            return f"{part['drives']:6d}{values}  {signed(part['worse_by']):>6} {f'({signed(low)} to {signed(high)})':<18}  {part['says']}"
 
         low, high = result["interval"]
-        print(f"  difference        {unit(result['worse_by'])} points (above zero is worse), 95% interval {unit(low)} to {unit(high)}, "
-              f"margin {unit(result['margin'])}")
+        print(f"  difference        {signed(result['worse_by'])} points (above zero is worse), 95% interval {signed(low)} to {signed(high)}, "
+              f"margin {signed(result['margin'])}")
         if result["not_in_both"]:
             print(f"  not in both       {result['not_in_both']} cases: their clips have been withdrawn in between")
         lines = classes.lines(done["classes"], cells)

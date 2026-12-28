@@ -1,26 +1,29 @@
 #!/usr/bin/env python3
-"""The scorecard of a gate: how the two policies compare in each class of clips, and the scenes behind the verdict.
+"""The scorecard of a verdict: how the two policies of a gate, or the two suites of a comparison, do in each class of clips, and the
+scenes behind it.
 
-    python scorecard.py synthetic               # writes ../user_data/runs/gates/synthetic/scorecard.html
+    python scorecard.py synthetic                           # writes ../user_data/runs/gates/synthetic/scorecard.html
+    python scorecard.py comparisons/synthetic-route-idm     # the same for a comparison of two suites
 
-gate.py writes it after every verdict. The page is a single file that needs no network. It shows
+gate.py and compare_suites.py write it after every verdict. The page is a single file that needs no network. It shows
 
   * the verdict, with what makes it uncertain
   * the same comparison for every class (classes.py). A class with too few drives says so
-  * every case that was compared, those first in which only the candidate fails, with what happened, to whom, and where the files
-    of the drive are. DRAWN of them can be watched from above, for which the dataset has to be there
+  * every case that was compared, those first in which the candidate does worse or which the suite made hard, with what happened, to
+    whom, and where the files of the drive are. DRAWN of them can be watched from above, for which the dataset has to be there
 
 It is made of the runs and, for the drawings, of the dataset. The dataset's licence applies to it.
 """
 from __future__ import annotations
 
 import argparse
+import collections
 import html
 import json
 import math
 import os
 import sys
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
@@ -33,9 +36,11 @@ from adapters import get_adapter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAGE = os.path.join(HERE, "scorecard.html")
-WHO = ("candidate", "baseline")
+# What is set against each other: two policies on one suite, or two suites for one policy
+WHO = {"gate": ("candidate", "baseline"), "comparison": ("suite", "control")}
+PROGRAM = {"gates": "gate.py", "comparisons": "compare_suites.py"}          # which writes its verdicts into this folder
 DRAWN = 100
-STEP_S, NEAR_M = 0.5, 60.0          # between two moments of a drawing, and how far from the two vehicles something is still drawn
+STEP_S, NEAR_M = 0.5, 60.0          # between two moments of a drawing, and how far from the vehicle something is still drawn
 ABOUT = ("run_id", "policy_title", "code_sha", "machine", "finished_at")
 
 
@@ -74,15 +79,15 @@ def drawing(sc, scene: dict, paths: dict, boxes: dict, drive_s: float) -> dict:
     def pose(x, y, yaw):
         return [*at(x, y), round(-90.0 - math.degrees(yaw - start.yaw), 1)]
 
-    ends = {scene[who]["after_s"] for who in WHO} - {None}
+    ends = {scene[who]["after_s"] for who in paths} - {None}
     times = sorted({*(k * STEP_S for k in range(int(drive_s / STEP_S + 1e-9) + 1)), *ends})
     stamps = [scene["takeover_us"] + round(t * 1e6) for t in times]
     def nearest(path):
         return [min(path, key=lambda row: abs(row[0] - t)) for t in stamps]
 
-    driven = {who: nearest(paths[who]) for who in WHO}
+    driven = {who: nearest(path) for who, path in paths.items()}
     moments = [row[0] for row in nearest(max(paths.values(), key=lambda path: path[-1][0]))]
-    places = np.array([row[1:3] for who in WHO for row in driven[who]])
+    places = np.array([row[1:3] for rows in driven.values() for row in rows])
     others = {}
     for name, track in boxes.items():
         there = {box.t_us: box for box in track}
@@ -90,7 +95,7 @@ def drawing(sc, scene: dict, paths: dict, boxes: dict, drive_s: float) -> dict:
         if any(now):
             others[name] = {"label": track[0].label, "size": [round(track[0].length, 2), round(track[0].width, 2)],
                             "at": [box and pose(box.x, box.y, box.yaw) for box in now]}
-    return {"times": times, **{who: [pose(*row[1:]) for row in driven[who]] for who in WHO},
+    return {"times": times, **{who: [pose(*row[1:]) for row in rows] for who, rows in driven.items()},
             "recorded": [at(e.x, e.y) for e in map(sc.ego_at, stamps)], "others": others,
             "edges": [[at(*point) for point in part] for edge in sc.road_edges or () for part in _near(edge, places)],
             "size": [round(sc.ego_length, 2), round(sc.ego_width, 2)], "center": round(sc.ego_center, 2)}
@@ -98,64 +103,97 @@ def drawing(sc, scene: dict, paths: dict, boxes: dict, drive_s: float) -> dict:
 
 def _with_drawing(scene: dict, suite: dict, adapter, runs: str, rows: dict) -> dict:
     """The scene with a drawing, or with the reason why there is none."""
-    cases = {who: rows[who].get((scene["episode_id"], scene[who]["seed"])) or {} for who in WHO}
-    lost = [scene[who]["run"] for who in WHO if not cases[who].get("path")]
+    cases = {who: rows[who].get((scene["episode_id"], scene[who]["seed"])) or {} for who in rows if who in scene}
+    lost = [scene[who]["run"] for who in cases if not cases[who].get("path")]
     if lost:
         return {**scene, "no_drawing": f"It cannot be drawn without the files of {' and '.join(lost)}"}
-    longest = max(WHO, key=lambda who: cases[who]["path"][-1][0])       # one that a policy has ended is shorter
+    longest = max(cases, key=lambda who: cases[who]["path"][-1][0])     # one that a policy has ended is shorter
     try:
         sc = suites.verified(suite, adapter, scene["clip_id"])
         _, boxes = closed_loop._in_clip(sc, scene["takeover_us"], os.path.join(runs, scene[longest]["run"], cases[longest]["drive"]))
-        labels = {who: {"label": boxes[scene[who]["partner"]][0].label} for who in WHO if boxes.get(scene[who]["partner"])}
-        return {**scene, **{who: {**scene[who], **labels.get(who, {})} for who in WHO},
-                "drawing": drawing(sc, scene, {who: cases[who]["path"] for who in WHO}, boxes, suite["drive_s"])}
+        labels = {who: {"label": boxes[scene[who]["partner"]][0].label} for who in cases if boxes.get(scene[who]["partner"])}
+        return {**scene, **{who: {**scene[who], **labels.get(who, {})} for who in cases},
+                "drawing": drawing(sc, scene, {who: case["path"] for who, case in cases.items()}, boxes, suite["drive_s"])}
     except Exception as error:              # a page without this drawing is better than none
         return {**scene, "no_drawing": f"It cannot be drawn. {type(error).__name__}: {error}"}
 
 
+def _first(scenes: Sequence[dict]) -> List[int]:
+    """The numbers of the scenes in the order in which they are drawn: those first in which somebody fails. Two suites take turns."""
+    turns: Dict[tuple, int] = collections.Counter()
+    ranks = []
+    for scene in scenes:
+        if "candidate" in scene:
+            ranks.append((("candidate", "both", "baseline", "neither").index(scene["fails"]), 0))
+        else:
+            queue = ("suite" in scene, scene["fails"] == "neither")
+            ranks.append((int(queue[1]), turns[queue]))
+            turns[queue] += 1
+    return sorted(range(len(scenes)), key=ranks.__getitem__)
+
+
+def _drawn(scenes: Sequence[dict], on: Dict[str, dict], runs: str, rows: dict, drawings: int) -> List[dict]:
+    """The scenes: so many of them with a drawing, and the others with the reason why they have none. `on` has the suite of each side."""
+    suite = next(iter(on.values()))
+    if suite["level"] == "open_loop":
+        return [{**scene, "no_drawing": "Nobody has driven here: in open loop a policy only plans"} for scene in scenes]
+    try:
+        adapter, broken = get_adapter(suite["dataset"]), None
+    except Exception as error:          # the dataset is gone, for instance
+        adapter, broken = None, f"The dataset cannot be read. {type(error).__name__}: {error}"
+    order, out = _first(scenes), list(scenes)
+    for k in order[:drawings]:
+        side = next(who for who in on if who in scenes[k])
+        out[k] = {**scenes[k], "no_drawing": broken} if broken else _with_drawing(scenes[k], on[side], adapter, runs, rows)
+    for k in order[drawings:]:
+        out[k] = {**scenes[k], "no_drawing": f"Only {drawings} scenes are drawn. scorecard.py --drawings takes another number"}
+    return out
+
+
 def data(folder: str, runs: str, drawings: int = DRAWN) -> dict:
-    """Everything that the page shows, from the folder of a gate that has been decided."""
-    terms, done = _read(folder, "registered.json")["gate"], _read(folder, "verdict.json")
-    suite = suites.load(terms["suite"])
-    sheet, result = registry.dataset(suite["dataset"]), done["result"]
+    """Everything that the page shows, from the folder of a gate or a comparison that has been decided."""
+    registered, done = _read(folder, "registered.json"), _read(folder, "verdict.json")
+    kind = next(kind for kind in WHO if kind in registered)
+    terms, who_is_who = registered[kind], WHO[kind]
+    on = {who: suites.load(terms[who if kind == "comparison" else "suite"]) for who in who_is_who}
+    suite, result = on[who_is_who[0]], done["result"]
+    sheet = registry.dataset(suite["dataset"])
     ran = []
     for role, run_id in done["runs"].items():
         record = os.path.join(runs, run_id, "run.json")
         ran.append({"role": role, "run_id": run_id, **{k: v for k, v in (_read(record) if os.path.exists(record) else {}).items() if k in ABOUT}})
 
-    scenes, rows, adapter = done["scenes"], {}, None
+    scenes = done["scenes"]
     if scenes:
-        rows = {who: run_suite.rows_of(os.path.join(runs, done["runs"][who])) for who in WHO}
+        rows = {who: run_suite.rows_of(os.path.join(runs, done["runs"][who])) for who in who_is_who}
         for scene in scenes:
-            for who in WHO:
+            for who in (who for who in who_is_who if who in scene):
                 row = rows[who].get((scene["episode_id"], scene[who]["seed"])) or {}
                 scene[who].update(run=done["runs"][who], drive=row.get("drive") and os.path.join(done["runs"][who], row["drive"]))
-        # The scenes in which somebody fails are drawn first
-        order = sorted(range(len(scenes)), key=lambda k: ("candidate", "both", "baseline", "neither").index(scenes[k]["fails"]))
-        try:
-            adapter, broken = get_adapter(suite["dataset"]), None
-        except Exception as error:          # the dataset is gone, for instance
-            broken = f"The dataset cannot be read. {type(error).__name__}: {error}"
-        for k in order[:drawings]:
-            scenes[k] = {**scenes[k], "no_drawing": broken} if broken else _with_drawing(scenes[k], suite, adapter, runs, rows)
-        for k in order[drawings:]:
-            scenes[k]["no_drawing"] = f"Only {drawings} scenes are drawn. scorecard.py --drawings takes another number"
+        scenes = _drawn(scenes, on, runs, rows, drawings)
+    if kind == "gate":
+        about = {"suite": suite["name"], "release": done["release"],
+                 **{who: {"policy": terms[who], "title": registry.policy(terms[who])["title"]} for who in who_is_who}}
+    else:
+        about = {"policy": {"name": terms["policy"], "title": registry.policy(terms["policy"])["title"]},
+                 **{who: {k: on[who].get(k) for k in ("name", "title", "chosen", "release")} for who in who_is_who}}
     return {
-        **{k: done[k] for k in ("gate", "verdict", "why", "release", "result", "classes", "remarks", "finished_at")}, "scenes": scenes,
-        "measure": result and result["measure"], "question": terms["question"], "suite": suite["name"], "dataset": suite["dataset"],
+        **{k: done[k] for k in (kind, "verdict", "why", "result", "classes", "remarks", "finished_at")}, **about, "scenes": scenes,
+        "measure": result and result["measure"], "question": terms["question"], "dataset": suite["dataset"],
         "level": registry.LEVELS[done["level"]], "dataset_title": sheet["title"], "licence": {k: v and str(v) for k, v in sheet["licence"].items()},
-        **{who: {"policy": terms[who], "title": registry.policy(terms[who])["title"]} for who in WHO},
         "aspects": classes.ASPECTS, "unknown": [k for k in classes.ASPECTS if k not in {part["aspect"] for part in done["classes"]}],
         "runs": ran, "earlier": [{k: one[k] for k in ("verdict", "finished_at", "result")} for one in done["earlier"]]}
 
 
 def write(folder: str, runs: str, drawings: int = DRAWN) -> str:
-    """Write the page into the folder of the gate."""
+    """Write the page into the folder of the verdict."""
     shown = data(folder, runs, drawings)
     with open(PAGE, encoding="utf-8") as fh:
         page = fh.read()
     # "<" would end the script element early. In JSON it can be written in another way
-    filled = {"title": html.escape(f"{shown['gate']}: {shown['candidate']['policy']} against {shown['baseline']['policy']}"),
+    title = (f"{shown['gate']}: {shown['candidate']['policy']} against {shown['baseline']['policy']}" if "gate" in shown else
+             f"{shown['comparison']}: {shown['suite']['name']} against {shown['control']['name']} for {shown['policy']['name']}")
+    filled = {"title": html.escape(title),
               "data": json.dumps(shown, separators=(",", ":"), allow_nan=False).replace("<", "\\u003c")}
     for name, text in filled.items():
         page = page.replace("{{" + name + "}}", text)
@@ -168,15 +206,19 @@ def write(folder: str, runs: str, drawings: int = DRAWN) -> str:
 
 def main(arguments: Optional[Sequence[str]] = None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("gate", help="the name of a gate that has been decided")
+    ap.add_argument("verdict", help="the name of a gate that has been decided, or comparisons/ and the name of a comparison")
     ap.add_argument("--runs", default=run_suite.RUNS, help="the folder of all runs (%(default)s)")
     ap.add_argument("--drawings", type=int, default=DRAWN, help="how many scenes can be watched from above (%(default)s)")
     a = ap.parse_args(arguments)
-    folder = os.path.join(a.runs, "gates", a.gate)
+    kind, _, name = a.verdict.rpartition("/")
+    kind = kind or "gates"
+    if kind not in PROGRAM:
+        sys.exit(f"{a.verdict!r} is neither the name of a gate nor comparisons/ and the name of a comparison")
+    folder = os.path.join(a.runs, kind, name)
     if not os.path.exists(os.path.join(folder, "verdict.json")):
-        sys.exit(f"there is no verdict in {folder}: run gate.py {a.gate} first")
+        sys.exit(f"there is no verdict in {folder}: run {PROGRAM[kind]} {name} first")
     if "scenes" not in _read(folder, "verdict.json"):
-        sys.exit(f"the verdict in {folder} is older than the scorecard: run gate.py {a.gate} again. It keeps the runs that are complete")
+        sys.exit(f"the verdict in {folder} is older than the scorecard: run {PROGRAM[kind]} {name} again. It keeps the runs that are complete")
     try:
         print(write(folder, a.runs, a.drawings))
     except (suites.SuiteError, registry.SheetError) as error:

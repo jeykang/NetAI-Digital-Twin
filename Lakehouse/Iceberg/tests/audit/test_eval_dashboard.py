@@ -51,7 +51,7 @@ def test_a_filter_and_a_click_work_on_every_chart_that_they_reach(program):
     """Superset leaves a filter out, without a word, where the dataset has no such column."""
     expect({name: _reached(program, name) for name in program.FILTERS} == {
         "Verdict": ["verdict_classes", "verdict_scenes"], "Who fails": ["verdict_scenes"],
-        "Suite": ["failed_by_class", "score_by_class", "policy_classes"]}, "a filter reaches other charts")
+        "Suite": ["failed_by_class", "score_by_class", "policy_classes"], "Comparison": ["comparison_classes"]}, "a filter reaches other charts")
     for name, (dataset, column, _, _, newest, _) in program.FILTERS.items():
         expect(column in program.DATASETS[dataset]["columns"] and (newest is None or newest in program.DATASETS[dataset]["metrics"]), name)
         for chart in _reached(program, name):
@@ -89,6 +89,18 @@ def test_an_import_finds_what_was_imported_before(program):
     expect(len(ids) == len(set(ids)) == len(program.DATASETS) + len(program.CHARTS) + 1, f"{ids}")
     expect(runpy.run_path(SCRIPT)["files"]() == program.files(), "other ids each time: every import would add all charts once more")
     expect(program.fixed("dashboard") == "80f27548-089a-593d-b30e-138eab411e43", "a Superset that has the dashboard would get a second one")
+
+
+def test_the_answers_have_a_colour_and_the_dashboard_explains_them(program, evaluation):
+    """A word that the programs no longer use would lose its colour, and nobody would see why."""
+    import compare_suites
+    import gate
+
+    for chart, known in (("verdicts", gate.EXIT), ("comparisons", compare_suites.EXIT)):
+        coloured = {rule["targetValue"] for rule in program.CHARTS[chart][2]["conditional_formatting"] if rule["column"] == "verdict"}
+        expect(coloured and coloured <= set(known), f"{chart}: {coloured - set(known)} is no verdict")
+        explained = program.DATASETS[chart]["columns"]["verdict"]["description"]
+        expect(all(word in explained for word in known), f"{chart}: {explained}")
 
 
 def test_the_classes_have_the_names_of_the_scorecard(program, evaluation):

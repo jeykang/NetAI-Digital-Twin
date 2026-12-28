@@ -1,0 +1,8 @@
+# The same two suites, for a policy that copes with both: they must not be called different.
+name: synthetic-route-idm
+question: Is it harder for a policy that follows its route and yields?
+suite: synthetic-busy
+control: synthetic-quiet
+policy: route_idm
+measure: failed
+margin: 0.15

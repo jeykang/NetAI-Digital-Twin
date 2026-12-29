@@ -15,9 +15,11 @@ seeded: true
 runs_on: {gpu_gb: 24, torch: "2.8", arm: not tried here; AlpaSim's ARM image includes it}
 trained_on: [NVIDIA's own recordings, NAVSIM, nuScenesQA, 14 other public datasets]
 seen:
-  nvidia_physicalai_av: the model card lists the dataset and does not say whether clips of it were used for training
+  nvidia_physicalai_av: >-
+    in NVIDIA's split of the dataset for its Alpamayo models (splits/alpamayo_aligned.parquet), nine in ten clips are for training
 licence: {code: Apache-2.0, weights: OpenMDW-1.1}
 sources:
   - https://huggingface.co/nvidia/Alpamayo-1.5-10B
+  - https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles
   - https://github.com/NVlabs/alpasim/blob/main/src/driver/pyproject.toml
 notes: Takes directions in words as well. Our bridge does not pass any on.

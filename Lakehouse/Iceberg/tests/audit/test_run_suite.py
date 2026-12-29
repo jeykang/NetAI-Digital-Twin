@@ -260,10 +260,10 @@ def test_the_hash_of_the_code_covers_all_of_it_that_can_change_a_score(evaluatio
                 todo += [f"{alias.name}.py" for alias in node.names]
             elif isinstance(node, ast.ImportFrom):
                 todo.append(f"{node.module}.py")
-    # Suites and sheets have hashes of their own. run_suite.py hands out cases and writes down what comes back. The input check
-    # says whether anything is scored, and not how high.
-    rest = {"provenance.py", "registry.py", "run_suite.py", "suites.py", "check_inputs.py", "check_dataset.py", "check_images.py",
-            "check_policy.py", "drive.py", "findings.py", "classes.py", "intervals.py"}
+    # Suites, training manifests and sheets have hashes of their own. run_suite.py hands out cases and writes down what comes back.
+    # The input check says whether anything is scored, and not how high.
+    rest = {"provenance.py", "registry.py", "run_suite.py", "suites.py", "manifests.py", "check_inputs.py", "check_dataset.py",
+            "check_images.py", "check_policy.py", "drive.py", "findings.py", "classes.py", "intervals.py"}
     expect(seen == {*provenance.SCORING_CODE, *rest}, f"on neither side: {seen - rest - set(provenance.SCORING_CODE)}")
 
 

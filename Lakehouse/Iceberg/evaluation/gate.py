@@ -154,7 +154,7 @@ def load(name: str) -> dict:
         raise GateError(f"{path}: the screen has to be an open-loop suite")
     for role in ("baseline", "candidate"):
         for name in filter(None, (gate["suite"], gate["screen"])):
-            run_suite.suited(suites.load(name), registry.policy(gate[role]))
+            registered.fair(suites.load(name), gate[role], path)
     return {**gate, "suite_sha256": suite["sha256"], "screen_sha256": suites.load(gate["screen"])["sha256"] if gate["screen"] else None,
             "critical": CRITICAL}
 

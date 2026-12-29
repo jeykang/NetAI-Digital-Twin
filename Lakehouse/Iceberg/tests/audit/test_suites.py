@@ -20,6 +20,16 @@ def adapter(evaluation):
     return SyntheticAdapter()
 
 
+@pytest.fixture
+def folders(evaluation, tmp_path, monkeypatch):
+    """Suites and training manifests of our own, whatever somebody has built in the project."""
+    import suites
+
+    monkeypatch.setattr(suites, "FOLDER", str(tmp_path / "suites"))
+    monkeypatch.setattr(suites, "MANIFESTS", str(tmp_path / "manifests"))
+    return tmp_path
+
+
 class _Changed:
     """An adapter whose clips have been changed by change(clip_id, scenario)."""
     name = "synthetic"
@@ -48,7 +58,8 @@ def test_a_suite_in_the_repository_can_be_built_again(adapter, name):
                          title=frozen["title"], **length)
     changed = {k for k in frozen if k != "sha256" and frozen[k] != built[k]}
     expect(built == frozen, f"{changed} changed. If that is on purpose, the suite needs a new name")
-    expect(suites.names() == FROZEN, f"{suites.names()}: add it here")
+    here = [name for name in suites.names() if name.startswith("synthetic-")]      # Git ignores all others
+    expect(here == FROZEN, f"{here}: add it here")
 
 
 def test_the_two_suites_that_are_compared_share_no_clip(evaluation):
@@ -213,11 +224,10 @@ def test_a_clip_is_left_out_if_its_driver_reverses_in_the_drive(adapter):
     expect("reverses" in suites.left_out({"left_out": [{"reason": "turns_back"}]}), "whoever builds it is told")
 
 
-def test_a_suite_can_be_read_elsewhere(adapter, tmp_path, monkeypatch):
+def test_a_suite_can_be_read_elsewhere(adapter, folders, tmp_path):
     pq = pytest.importorskip("pyarrow.parquet")
     import suites
 
-    monkeypatch.setattr(suites, "FOLDER", str(tmp_path / "suites"))
     listed = tmp_path / "clips.csv"
     listed.write_text("lead-01,0.9\nbend-01,0.8\n\n")
     suites.main(["build", "two", "--dataset", "synthetic", "--level", "closed_loop_tracks", "--clips", str(listed),
@@ -340,7 +350,7 @@ def test_clips_are_drawn_the_same_way_every_time_and_drive_by_drive(adapter, mon
     # the drives of another suite stay out, with all of their clips
     monkeypatch.setattr(suites, "FOLDER", str(tmp_path))
     suites.save({**suite, "name": "first", "sha256": suites._hash({**suite, "name": "first"})}, str(tmp_path))
-    with pytest.raises(suites.SuiteError, match="none of 0 clips"):
+    with pytest.raises(suites.SuiteError, match="no clip is left for mine: all 36 listed clips, 0 of them from other drives than first"):
         suites.build(drives, "mine", "open_loop", clips, without=["first"])
     two = suites.build(drives, "two", "open_loop", ["lead-01", "bend-12"])
     suites.save(two, str(tmp_path))
@@ -391,11 +401,10 @@ def test_what_is_no_release_is_refused(adapter, tmp_path):
         suites.build(adapter, "mine", "open_loop", "gold")
 
 
-def test_a_suite_from_a_release_on_the_command_line(adapter, tmp_path, monkeypatch, capsys):
+def test_a_suite_from_a_release_on_the_command_line(adapter, folders, tmp_path, capsys):
     pq = pytest.importorskip("pyarrow.parquet")
     import suites
 
-    monkeypatch.setattr(suites, "FOLDER", str(tmp_path / "suites"))
     path = tmp_path / "2027-01.json"
     # the first case has no moment: the exported table has the column all the same
     path.write_text(json.dumps(_release({"standing-01": None, "standing-02": 11_000_000, "standing-03": 12_000_000},

@@ -41,8 +41,10 @@ runs_on:                        # as far as it is known
   torch: "2.8"
   arm: not tried
 
-trained_on: []                  # datasets; the comparison leaves out clips a policy may know
-seen: {}                        # dataset in registry/datasets/ -> what the policy may know of it
+trained_on: []                  # datasets, in words
+manifests: {}                   # dataset in registry/datasets/ -> the training manifests (manifests.py) with clips it was trained on,
+                                # also those of the policy that it was made from. No gate judges it by a drive in one of them
+seen: {}                        # dataset in registry/datasets/ -> what else the policy may know of it, in words
 waived: {}                      # question of the input check that it fails -> why it may run all the same
 licence:
   code: null

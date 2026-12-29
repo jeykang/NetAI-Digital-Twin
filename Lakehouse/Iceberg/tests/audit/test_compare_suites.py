@@ -616,6 +616,8 @@ def test_the_comparisons_in_the_repository(adapter, tmp_path, monkeypatch):  # n
     for name in ("synthetic-constant-velocity", "synthetic-route-idm"):
         terms = compare_suites.load(name)
         expect((terms["suite"], terms["control"]) == ("synthetic-busy", "synthetic-quiet"), f"{terms}")
+    monkeypatch.setattr(suites, "FOLDER", str(tmp_path / "suites"))             # the project's own may have them by now
+    monkeypatch.setattr(suites, "MANIFESTS", str(tmp_path / "manifests"))
     for name in ("nvidia-constant-velocity", "nvidia-route-idm"):
         with pytest.raises(compare_suites.registered.TermsError, match=f"there is no suite 'gold-tracks'.*{name}.yaml may say how it is built"):
             compare_suites.load(name)
@@ -624,7 +626,6 @@ def test_the_comparisons_in_the_repository(adapter, tmp_path, monkeypatch):  # n
     commands = re.findall(r"^#   python suites\.py (build .*)$", said, re.M)
     where, = re.findall(r"^#   R=(.*)$", said, re.M)
     expect(len(commands) == 2 and where.startswith("../user_data/releases/nvidia/"), f"{commands} {where}")
-    monkeypatch.setattr(suites, "FOLDER", str(tmp_path / "suites"))
     path = tmp_path / "2027-01.json"
     path.write_text(json.dumps(_release({f"crossing-{k:02}": 11_000_000 for k in range(1, 4)}, {f"bend-{k:02}": None for k in range(1, 13)})))
     for command in commands:

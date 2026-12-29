@@ -179,7 +179,7 @@ def load(name: str) -> dict:
     if other:
         raise registered.TermsError(f"{path}: the two suites have to be alike in everything but their clips, and {'; '.join(other)}")
     for suite in both:
-        run_suite.suited(suite, registry.policy(terms["policy"]))
+        registered.fair(suite, terms["policy"], path)
     return {**terms, "suite_sha256": both[0]["sha256"], "control_sha256": both[1]["sha256"], "critical": CRITICAL}
 
 

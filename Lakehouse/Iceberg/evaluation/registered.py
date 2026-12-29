@@ -74,6 +74,14 @@ def register(terms: dict, folder: str, what: str) -> dict:
     return registered
 
 
+def fair(suite: dict, policy: str, path: str):
+    """No question is about a policy that cannot run on this suite (RunError), or that was trained on some of it (TermsError)."""
+    known = run_suite.suited(suite, registry.policy(policy))["known"]
+    if known:
+        raise TermsError(f"{path}: {policy} was {known}. So nobody could say whether it drives well or remembers. suites.py can build a "
+                         "suite without these drives (--without)")
+
+
 # ── the runs ─────────────────────────────────────────────────────────────────────────────
 
 def run(out: dict, what: str, role: str, policy: str, suite: dict, undrivable: Dict[str, str], **how) -> dict:

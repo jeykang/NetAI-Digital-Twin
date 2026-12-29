@@ -47,6 +47,7 @@ import check_policy
 import classes
 import closed_loop
 import evaluator
+import manifests
 import policies
 import provenance
 import registry
@@ -105,7 +106,8 @@ def plan_length(suite: dict, sheet: dict, horizon_s: Optional[float] = None, ste
 
 
 def suited(suite: dict, sheet: dict) -> dict:
-    """registry.match for this suite. RunError when the policy cannot run on it."""
+    """registry.match for this suite, and in `known` how much of it the policy was trained on (manifests.known). RunError when the
+    policy cannot run on it."""
     data = registry.dataset(suite["dataset"])
     found = registry.match(sheet, data, suite["level"])
     if found["answer"] == registry.CANNOT:
@@ -113,7 +115,8 @@ def suited(suite: dict, sheet: dict) -> dict:
     history = closed_loop.settings(sheet, data)["warmup_s"]
     if history > suite["history_s"] + 1e-9:
         raise RunError(f"{sheet['name']} looks {history:g} s back, {suite['name']} only has {suite['history_s']:g} s")
-    return found
+    known = manifests.known(get_adapter(suite["dataset"]), suite, sheet) if sheet["manifests"].get(suite["dataset"]) else None
+    return {**found, "known": known, "remarks": [*found["remarks"], *([f"{known}. How it does there says little about other clips"] if known else [])]}
 
 
 def _alpasim_version(python: Optional[str]) -> str:
@@ -379,18 +382,20 @@ def _run(suite, sheet, found, checks, asked, identity, run_id, folder, code, abo
     if os.path.exists(path):
         with open(path, encoding="utf-8") as fh:
             before = json.load(fh)
+    remarks = [*found["remarks"], *checks["policy"]["remarks"]]
     if before.get("complete") and not todo:
         ordered = [rows[c["episode_id"], c["seed"]] for c in cases]
-        if "classes" not in before:             # it is older than the classes
-            before["classes"] = classes.of_run(suite, ordered)
-            write_json(path, before)
-        return {**before, "folder": folder, "rows": ordered}
+        # it can be older than the classes, or than what the sheets say now, for example about the policy's training
+        now = {**before, "classes": before.get("classes") or classes.of_run(suite, ordered), "remarks": remarks}
+        if now != before:
+            write_json(path, now)
+        return {**now, "folder": folder, "rows": ordered}
 
     record = {
         "run_id": run_id, "complete": False, "suite": suite["name"], "suite_sha256": suite["sha256"], "level": level,
         "dataset": suite["dataset"], "policy": sheet["name"], "policy_title": sheet["title"], "sheet": sheet,
         "fingerprint": identity["policy"], "adapted": found["reasons"], "converted": found["converted"],
-        "remarks": [*found["remarks"], *checks["policy"]["remarks"]], "checks": checks,
+        "remarks": remarks, "checks": checks,
         "weights": about.get("weights") or {}, **asked, "history_s": suite["history_s"], "drive_s": suite.get("drive_s"),
         "seeds": seeds, "registration": identity["registration"], "evaluator_version": identity["evaluator"],
         "code_sha": code["code_sha"], "code_sha256": code["code_sha256"], "policy_code_sha256": about.get("code_sha256"),

@@ -60,7 +60,7 @@ POLICY = {
     "seeded": ((bool, None), None),
     "runs_on": ({"gpu_gb": ((*NUMBER, None), None), "python": (TEXT, None), "torch": (TEXT, None),
                  "arm": (TEXT, None)}, {}),
-    "trained_on": ([str], []), "seen": ({"*": str}, {}), "waived": ({"*": str}, {}), "licence": (LICENCE, {}),
+    "trained_on": ([str], []), "manifests": ({"*": [str]}, {}), "seen": ({"*": str}, {}), "waived": ({"*": str}, {}), "licence": (LICENCE, {}),
     "sources": ([str], []), "notes": (TEXT, None)}
 DATASET = {
     "name": (str, NEEDED), "title": (str, NEEDED), "images": (IMAGES, None), "camera_set": (TEXT, None),
@@ -141,6 +141,11 @@ def policy(name: str) -> dict:
     sheet = _sheet("policies", name, POLICY)
     if bool(sheet["needs"]["cameras"]) != bool(sheet["needs"]["images"]):
         raise SheetError(f"registry/policies/{name}.yaml: `cameras` and `images` belong together")
+    unknown = set(sheet["manifests"]) - set(names("datasets"))
+    if unknown:                         # nobody would ever look at these manifests
+        raise SheetError(f"registry/policies/{name}.yaml, manifests: there is no dataset {sorted(map(str, unknown))}, only {names('datasets')}")
+    if sheet["manifests"] and not sheet["trained_on"]:
+        raise SheetError(f"registry/policies/{name}.yaml names training manifests, and `trained_on` says that it was not trained")
     _agrees(sheet["needs"], f"registry/policies/{name}.yaml")
     if sheet["closed_loop"] is None:
         sheet["closed_loop"] = {k: sheet["returns"][k] or usual for k, usual in CLOSED_LOOP.items()}

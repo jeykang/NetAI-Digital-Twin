@@ -1,0 +1,4 @@
+# A list of clips may count as part of its dataset, and NVIDIA's licence forbids passing any part of that on (section 4.6).
+# Where the licence allows it: git add -f
+*.json
+!synthetic-*.json

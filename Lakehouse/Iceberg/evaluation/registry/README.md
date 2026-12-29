@@ -29,13 +29,18 @@ that of NVIDIA's dataset forbids passing any part of it on, metadata included (s
 [page](https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles)). So `cameras/nvidia.yaml` is made from what NVIDIA has
 published elsewhere under Apache-2.0.
 
+**Training.** `trained_on` describes in words the datasets a policy was trained on. `manifests` names the
+[training manifests](../README.md#training-manifests) containing the clips themselves, including those of the policy it was made from. Gates
+and comparisons reject any suite that shares a drive with these manifests. When the exact clips are unknown here, `seen` states what is
+known instead, and every result repeats that note.
+
 **What a sheet says is tested.** Nothing is scored before dataset and policy have passed the
 [input check](../README.md#input-check): the adapter has to supply what its sheet promises, and the plans of the policy have to
 depend on everything that its sheet names and on nothing else. What fails there and is right all the same goes under
 `waived`, by the name of the question and with the reason, which every result then repeats.
 
-Licences and training data are copied from the sources that each sheet names, as of 27 December 2026. They are
-no legal advice.
+Licences and training data are copied from the sources that each sheet names, as of 27 December 2026 (for NVIDIA's
+split of its dataset, 29 December). They are no legal advice.
 
 ## What runs where
 

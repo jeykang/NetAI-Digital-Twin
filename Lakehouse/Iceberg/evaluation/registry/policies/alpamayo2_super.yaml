@@ -20,10 +20,12 @@ waived:
 runs_on: {gpu_gb: 76, torch: "2.8", arm: not tried here; AlpaSim's ARM image includes it}
 trained_on: [NVIDIA's own recordings]
 seen:
-  nvidia_physicalai_av: the model card lists the dataset and does not say whether clips of it were used for training
+  nvidia_physicalai_av: >-
+    in NVIDIA's split of the dataset for its Alpamayo models (splits/alpamayo_aligned.parquet), nine in ten clips are for training
 licence: {code: Apache-2.0, weights: OpenMDW-1.1}
 sources:
   - https://huggingface.co/nvidia/Alpamayo2-Super
+  - https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles
   - https://github.com/NVlabs/alpasim/blob/main/src/driver/pyproject.toml
   - https://github.com/NVlabs/alpamayo2/blob/main/src/alpamayo2_super/input_profiles.py
 notes: Memory is NVIDIA's figure for an H100. In 8 bit it is another policy and needs a sheet of its own.

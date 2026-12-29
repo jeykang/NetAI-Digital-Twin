@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 from pathlib import Path
 from uuid import uuid4
@@ -26,11 +27,20 @@ def input_checks(tmp_path_factory):
 @pytest.fixture(scope="session")
 def local_spark(tmp_path_factory):
     sql = pytest.importorskip("pyspark.sql")
+    from pyspark import java_gateway
+
+    def start(command, preexec_fn=None, **how):
+        # PySpark forks to start Java. If a test has used gRPC in this process before, gRPC can abort the child (seen with grpcio
+        # 1.86.1), and every test with Spark fails. Python does not fork when it has nothing to call in the child. What PySpark
+        # calls there keeps Ctrl-C away from Java, and so does a session of its own.
+        return subprocess.Popen(command, start_new_session=True, **how)
+
     root = tmp_path_factory.mktemp("local-spark")
     jar = os.environ.get("ICEBERG_LOCAL_JAR")
     with pytest.MonkeyPatch.context() as env:
         env.setenv("PYSPARK_PYTHON", sys.executable)
         env.setenv("SPARK_LOCAL_IP", "127.0.0.1")
+        env.setattr(java_gateway, "Popen", start)
         env.chdir(root)
         builder = (
             sql.SparkSession.builder.master("local[1]")

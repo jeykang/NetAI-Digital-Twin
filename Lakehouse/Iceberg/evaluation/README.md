@@ -12,6 +12,7 @@ Terms follow [TERMINOLOGY.md](../TERMINOLOGY.md) (evaluator, driving policy, act
 | decide whether a new version may replace the old one | `gate.py`: [Runs and verdicts](#runs-and-verdicts) |
 | find out whether one suite is harder than another, for example Gold than random clips | `compare_suites.py`: [Comparing two suites](#comparing-two-suites) |
 | see how a verdict breaks down by class of clips, and watch the scenes | the page beside the verdict: [Scorecard](#scorecard) |
+| train a policy on Gold and still have clips left that it has never seen | `manifests.py`: [Training manifests](#training-manifests) |
 
 A clip needs ego poses and actor tracks for all of this, but no map, no images and no GPU. A policy may need more.
 Closed loop runs in NVIDIA's simulator AlpaSim; open loop needs no NVIDIA component. [FEASIBILITY.md](FEASIBILITY.md) says
@@ -528,6 +529,11 @@ NVIDIA's does not. Each clip then counts as a drive of its own, and every verdic
 | `synthetic-images` | closed loop with images | 6 of them, for policies that drive by drawn images |
 | `synthetic-busy`, `synthetic-quiet` | closed loop on tracks | 30 clips each, for comparison: in `synthetic-busy`, somebody brakes, stands or crosses ahead in every clip; `synthetic-quiet` has mostly bends and slower cars |
 
+Git ignores new files in `suites/` and `manifests/` unless their names begin with `synthetic-`. A list of clips may count as part of
+its dataset, and NVIDIA's licence forbids passing any part of its dataset on (section 4.6 on its
+[page](https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles)). Where the licence allows it, `git add -f` commits a
+list anyway.
+
 ### Suites of Gold
 
 Every scoring run changes what is in Gold. A suite therefore takes its clips from a **release**: Gold as it was after one run,
@@ -540,8 +546,9 @@ docker compose exec -w /opt/spark spark-iceberg python -m nvidia_ingestion.relea
 R=../user_data/releases/nvidia/2027-01.json
 python suites.py build gold-closed --release $R --level closed_loop_tracks --clips gold --draw 230          # for verdicts
 python suites.py build control-closed --release $R --level closed_loop_tracks --clips control --draw 230    # outside Gold, to compare it with
-python suites.py build gold-open --release $R --level open_loop --clips gold --without trained_on.txt
-python suites.py build discovery --release $R --level closed_loop_tracks --clips gold --without gold-closed
+python suites.py build gold-open --release $R --level open_loop --clips gold --draw 230 --without trained_on.txt
+python suites.py build discovery --release $R --level closed_loop_tracks --clips gold --draw 500 --without gold-closed,gold-open
+python manifests.py build train-2027-01 --release $R --clips gold       # of what is left, the clips to train a policy on
 ```
 
 `trained_on.txt` names the clips that a policy was trained on, one in each line. For its Alpamayo models NVIDIA publishes them
@@ -561,9 +568,11 @@ print(*(c['clip_id'] for c in clips if c['split'] == 'train'), sep='\n')" > trai
   and Gold scoring after it. `make` says how many Gold clips have one.
 - **`--draw` takes clips at random**, but the same ones every time, and a second clip of a drive only when each drive has had
   one. If a clip has no case, the next one takes its place.
-- **`--without` leaves out whole drives**: those in other suites, or those of the clips in a file. A policy must not be judged
-  on what it was trained on. NVIDIA's dataset does not say which clips are from one drive. There only the listed clips
-  themselves are left out, and the suite says so.
+- **`--without` leaves out whole drives**: those in other suites or in training manifests, or the drives of the clips in a file. A
+  policy must not be judged on what it was trained on. When a dataset does not say which clips come from the same drive, as
+  NVIDIA's does not, `--without` leaves out only the listed clips themselves, and the suite notes this.
+- **Take no more clips than a suite needs** ([how many](#runs-and-verdicts)), because no policy can be trained on their drives
+  afterwards ([Training manifests](#training-manifests)).
 - **A suite keeps what is known about its clips**: the kind of situation, the light, how much traffic there is and how hard it
   is to see. Results are broken down by these ([Scorecard](#scorecard)). If the dataset names no situation, it is what brought
   the clip into Gold: `traffic`, `perception`, `either` (each would have been enough) or `both` (it took the two together).
@@ -571,6 +580,51 @@ print(*(c['clip_id'] for c in clips if c['split'] == 'train'), sep='\n')" > trai
   `<dataset>_gold.release_clip`. The scores it was made from can still be read in Spark, however often Gold is scored again:
   `SELECT * FROM iceberg.nvidia_gold.clip_scores VERSION AS OF '2027-01'`. A suite holds the name and the hash of its release,
   so every result leads back to it.
+
+## Training manifests
+
+How a policy drives in a clip it was trained on says little about how it drives anywhere else. Every drive therefore serves either
+training or judging, never both. A **training manifest** lists the clips for training. Like a suite, it is a file with a hash, in
+`manifests/<name>.json`, and is never edited.
+
+```bash
+python manifests.py build train-2027-01 --release $R --clips gold       # after the suites
+python manifests.py check                                               # do manifests and suites still keep apart?
+python manifests.py export train-2027-01 --out ../user_data/lists       # for the training code
+```
+
+`build` reports what it leaves out and why:
+
+- **Every drive in any suite of the dataset**, whatever the suite is for. Likewise, `suites.py build` automatically leaves out every
+  drive in a manifest.
+- **One drive in five** (`--reserve`), for later suites. Otherwise, a policy trained again and again would soon have seen everything.
+  A hash of the drive's name decides, so all manifests leave out the same drives.
+- **What the publisher keeps for tests**, if the adapter marks it (`ClipInfo.split`). NVIDIA's adapter does not. Instead, write the
+  list with the command [above](#suites-of-gold), using `!= 'train'`, and pass it to `--without`.
+- **Withdrawn clips.** NVIDIA, for example, withdraws some now and then. `export` also drops clips that were withdrawn after the
+  manifest was built.
+
+`export` writes two files: a `.txt` file with one clip id per line (which `materialize.py --clips-file` also accepts), and a `.parquet`
+file with one row per clip: its drive, the light, and what the release knows about it.
+
+**A suite that has done its work can be given up** with `--give-up discovery`, for example if it was only used to find failures. The
+manifest records this, and no policy trained with that manifest can be judged by that suite again.
+
+**A policy's sheet names the manifests it was trained with** ([registry/](registry/README.md)). A run then reports how many clips of
+its suite the policy knows, and gates and comparisons reject such a suite. The same check works for a policy from elsewhere if its
+training clips are known. Record them, and name the record in the sheet:
+
+```bash
+python manifests.py record alpamayo --dataset nvidia --clips trained_on.txt
+```
+
+A record leaves nothing out and blocks no clips from new suites. It only states what that one policy has seen.
+
+**What it does not notice.** If the dataset does not say which clips come from the same drive, the manifest leaves out only the exact
+clips in the suites and notes this. Nor does anything detect whether another drive passed through the same place, or whether the same
+drive appears in another dataset. The place can matter: 89.6% of the test scenes in NAVSIM v1 lie within 4 m of a training scene. When
+trained without those places, DiffusionDrive and two other policies with sensors score 3.4 to 6.1 points lower on the same scenes
+([Poh et al., 2026](https://arxiv.org/abs/2611.28177)).
 
 ## Runs and verdicts
 
@@ -836,6 +890,7 @@ because its clips are not in the on-disk subset.
 | `registry.py`, `registry/` | a sheet for every policy and dataset, the cameras they mean, and the table of what runs where |
 | `cameras.py` | lenses, and the images of one camera made out of those of others |
 | `suites.py`, `suites/` | fixed lists of cases, also from a Gold release, so that all policies are measured at the same moments |
+| `manifests.py`, `manifests/` | fixed lists of clips to train policies on, with none of a drive that is in a suite, and records of what policies were trained on |
 | `check_inputs.py`, `check_dataset.py`, `check_images.py`, `check_policy.py` | the input check: the program, and what it asks of an adapter, its cameras and a policy |
 | `findings.py`, `drive.py` | how an answer is found, and a clip as arrays for it |
 | `run_suite.py` | runs policies on a suite, continues what was stopped, keeps the full record |

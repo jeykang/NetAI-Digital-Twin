@@ -923,7 +923,7 @@ def test_nothing_drives_on_when_the_evaluator_is_gone(alpasim, tmp_path):
                             "--clips", "all", "--folder", str(tmp_path), "--parallel", "4"], stdout=subprocess.DEVNULL,
                            start_new_session=True)      # every process that comes of it belongs to this session
     try:
-        end = time.monotonic() + 60
+        end = time.monotonic() + 240        # less than half a minute here, but on a busy machine it has taken more than one
         while not list(tmp_path.glob("drives/*.npz")):
             expect(run.poll() is None and time.monotonic() < end, f"no drive: {run.poll()}")
             time.sleep(0.2)

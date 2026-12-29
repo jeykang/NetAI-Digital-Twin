@@ -29,6 +29,8 @@ so the cases are chosen once, for all policies, and kept in suites/<name>.json:
     every other suite.
   * `--draw` takes clips at random, yet the same ones every time: in the order of a hash of their ids.
     A second clip of a drive comes after the first ones of all drives.
+  * What has been handed out for training (manifests.py) stays out of every new suite, with all clips of
+    its drives.
 
 A suite is never edited. Another list is another suite, with another name.
 """
@@ -40,7 +42,7 @@ import glob
 import json
 import os
 import sys
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import alpasim_scene
 import classes
@@ -52,6 +54,7 @@ from scenario import Scenario
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FOLDER = os.path.join(HERE, "suites")
+MANIFESTS = os.path.join(HERE, "manifests")     # what policies are trained on (manifests.py), in files of the same form
 REASONS = {**evaluator.REASONS, "recorded_failure": "the recorded drive itself fails here",     # not to take a clip
            "early_peak": "the heaviest traffic comes too early in the clip",
            "turns_back": "the recorded driver reverses, and AlpaSim makes no route of such a path"}
@@ -95,6 +98,33 @@ def _pose_before(sc: Scenario, t_us: int) -> int:
 
 def _drive(adapter, clip_id: str) -> str:
     return adapter.clip_info(clip_id).drive_id or clip_id
+
+
+def goes_by(adapter, clip_id: str, drive: Optional[str] = None) -> Set[str]:
+    """The names of a clip's drive: the one that the dataset gives it now, and the one from when a list with the clip was made (`drive`).
+    The two differ if the dataset did not say then which drive it is, or does not say it any more. The id of the clip then stands for
+    its drive (_drive)."""
+    now = _drive(adapter, clip_id)
+    return {now, drive or now}
+
+
+def drives_of(adapter, frozen: dict) -> Set[str]:
+    """The drives in a suite or a training manifest, each with all of its names."""
+    return {name for clip_id, clip in frozen["clips"].items() for name in goes_by(adapter, clip_id, clip["drive"])}
+
+
+def taken(adapter, other: str) -> Tuple[Set[str], str, str]:
+    """(the drives, each with all of its names; what they are called; more about them) of a suite, a training manifest, or a file
+    with clip ids."""
+    if os.path.isfile(other) and not other.endswith(".json"):
+        ids = _listed(other)
+        unknown = sum(adapter.clip_info(clip_id).drive_id is None for clip_id in ids)
+        return {name for clip_id in ids for name in goes_by(adapter, clip_id)}, os.path.basename(other), (
+            f" ({len(ids):,} clips" + (f", {unknown:,} without a known drive)" if unknown else ")"))
+    frozen = load(other, None)
+    if frozen["dataset"] != adapter.name:
+        raise SuiteError(f"{frozen['name']} is a {kind(frozen)} of {frozen['dataset']}, not of {adapter.name}")
+    return drives_of(adapter, frozen), frozen["name"], ""
 
 
 def _listed(path: str) -> List[str]:
@@ -169,6 +199,39 @@ def load_release(path: str) -> dict:
     raise SuiteError(f"{path} has been edited: its sha256 does not match. release_gold.py can write it again")
 
 
+def asked(adapter, clips: str, release: Optional[dict] = None):
+    """What `--clips` stands for: ids with commas between them, a file with one in each line, "all", or with a release one of OF_RELEASE."""
+    if clips in OF_RELEASE and (release or clips != "all"):
+        return clips
+    if os.path.exists(clips):
+        return _listed(clips)
+    return list(adapter.list_clips()) if clips == "all" else clips.split(",")
+
+
+def chosen_from(clips, release: Optional[dict] = None) -> Tuple[List[str], str, Dict[str, dict]]:
+    """(ids, what they are in words, {id: what the release says about the clip}) of a list of clips or, with a Gold release, of
+    one of OF_RELEASE."""
+    about, what = {clip["clip_id"]: clip for clip in release["clips"]} if release else {}, "listed clips"
+    if isinstance(clips, str):
+        if not release or clips not in OF_RELEASE:
+            raise SuiteError(f"{clips!r} is no list of clips, " + (
+                f"nor one of {sorted(OF_RELEASE)}" if release else "and there is no release to take them from"))
+        what, clips = OF_RELEASE[clips], [k for k, clip in about.items() if clips == "all" or clip["gold"] == (clips == "gold")]
+    if len(set(clips)) != len(clips):
+        raise SuiteError("a clip is listed twice")
+    unknown = [clip_id for clip_id in clips if release and clip_id not in about]
+    if unknown:
+        raise SuiteError(f"{len(unknown)} of {len(clips)} clips are not in the release {release['release']}: {unknown[:3]}")
+    return list(clips), f"{len(clips):,} {what}", about
+
+
+def lights(adapter, clips: Sequence[str]) -> Dict[str, str]:
+    try:
+        return classes.conditions(adapter, clips)
+    except ValueError as error:
+        raise SuiteError(str(error)) from error
+
+
 def build(adapter, name: str, level: str, clips, *, title: str = "", horizon_s: float = HORIZON_S,
           drive_s: float = closed_loop.DRIVE_S, history_s: float = HISTORY_S,
           takeover_s: float = closed_loop.TAKEOVER_S, lead_s: float = LEAD_S, release: Optional[dict] = None,
@@ -176,51 +239,27 @@ def build(adapter, name: str, level: str, clips, *, title: str = "", horizon_s: 
     """Choose the cases of a suite. Deterministic: the same clips give the same suite.
 
     `clips` is a list of ids or, with a Gold `release` (load_release), "gold", "control" or "all" (OF_RELEASE). Of these,
-    `without` leaves out all clips from the drives in other suites or in files with clip ids, such as those that a policy
-    was trained on, and `draw` takes so many at random. Of a clip without a known drive only itself can be left out."""
+    `without` leaves out all clips from the drives in other suites, in training manifests, or in files with clip ids, and
+    `draw` takes so many at random. Of a clip without a known drive only itself can be left out."""
     if level not in LEVELS:
         raise SuiteError(f"{level!r} is none of {sorted(LEVELS)}")
     if draw is not None and draw < 1:
         raise SuiteError(f"{draw} clips cannot be drawn")
-    about, chosen = {clip["clip_id"]: clip for clip in release["clips"]} if release else {}, "listed clips"
-    if isinstance(clips, str):
-        if not release or clips not in OF_RELEASE:
-            raise SuiteError(f"{clips!r} is no list of clips, " + (
-                f"nor one of {sorted(OF_RELEASE)}" if release else "and there is no release to take them from"))
-        chosen, clips = OF_RELEASE[clips], [k for k, clip in about.items() if clips == "all" or clip["gold"] == (clips == "gold")]
-    if len(set(clips)) != len(clips):
-        raise SuiteError("a clip is listed twice")
-    unknown = [clip_id for clip_id in clips if release and clip_id not in about]
-    if unknown:
-        raise SuiteError(f"{len(unknown)} of {len(clips)} clips are not in the release {release['release']}: {unknown[:3]}")
-    chosen = (f"{draw:,} drawn from " if draw else "all ") + f"{len(clips):,} {chosen}"
+    clips, chosen, about = chosen_from(clips, release)
+    chosen = (f"{draw:,} drawn from " if draw else "all ") + chosen
     if without:
-        taken, others = set(), []
-        for other in without:
-            if os.path.isfile(other) and not other.endswith(".json"):
-                ids = _listed(other)
-                unknown = sum(adapter.clip_info(clip_id).drive_id is None for clip_id in ids)
-                taken.update(_drive(adapter, clip_id) for clip_id in ids)
-                others.append(f"{os.path.basename(other)} ({len(ids):,} clips"
-                              + (f", {unknown:,} without a known drive)" if unknown else ")"))
-                continue
-            suite = load(other)
-            if suite["dataset"] != adapter.name:
-                raise SuiteError(f"{suite['name']} is a suite of {suite['dataset']}, not of {adapter.name}")
-            taken.update(clip["drive"] for clip in suite["clips"].values())
-            others.append(suite["name"])
-        clips = [clip_id for clip_id in clips if _drive(adapter, clip_id) not in taken]
-        chosen += f", {len(clips):,} of them from other drives than {', '.join(others)}"
+        others = [taken(adapter, other) for other in without]
+        clips = [clip_id for clip_id in clips if all(drives.isdisjoint(goes_by(adapter, clip_id)) for drives, *_ in others)]
+        chosen += f", {len(clips):,} of them from other drives than {', '.join(called + more for _, called, more in others)}"
+        if not clips:
+            raise SuiteError(f"no clip is left for {name}: {chosen}")
     suite = {"name": name, "title": title, "level": level, "dataset": adapter.name,
              **({"release": release["release"], "release_sha256": release["sha256"]} if release else {}),
              **({"chosen": chosen} if release or without or draw else {}),
              **({"horizon_s": horizon_s} if level == "open_loop" else {"takeover_s": takeover_s, "drive_s": drive_s}),
              **({"lead_s": lead_s} if release and level != "open_loop" else {}),
              "history_s": history_s, "clips": {}, "cases": [], "left_out": []}
-    try:
-        light = classes.conditions(adapter, clips)
-    except ValueError as error:
-        raise SuiteError(str(error)) from error
+    light = lights(adapter, clips)
     for clip_id in _at_random(adapter, clips) if draw else clips:
         if draw and len(suite["clips"]) == draw:
             break
@@ -243,33 +282,61 @@ def build(adapter, name: str, level: str, clips, *, title: str = "", horizon_s: 
     return {**suite, "sha256": _hash(suite)}
 
 
-def names() -> List[str]:
-    return sorted(os.path.basename(f)[:-len(".json")] for f in glob.glob(os.path.join(FOLDER, "*.json")))
+SUITE, MANIFEST = "suite", "training manifest"
 
 
-def load(name: str) -> dict:
-    """The suite with this name in suites/, or in this file. Refused unless its hash is right."""
-    path = name if name.endswith(".json") else os.path.join(FOLDER, f"{name}.json")
-    if not os.path.exists(path):
-        raise SuiteError(f"there is no suite {name!r}, only {names()}")
+def kind(frozen: dict) -> str:
+    return SUITE if "cases" in frozen else MANIFEST
+
+
+def _folders(what: Optional[str]) -> Dict[str, str]:
+    return {k: folder for k, folder in ((SUITE, FOLDER), (MANIFEST, MANIFESTS)) if what in (k, None)}
+
+
+def names(what: Optional[str] = SUITE) -> List[str]:
+    """Those of this kind that there are, or with None those of both kinds."""
+    return sorted(os.path.basename(f)[:-len(".json")] for folder in _folders(what).values()
+                  for f in glob.glob(os.path.join(folder, "*.json")))
+
+
+def load(name: str, what: Optional[str] = SUITE) -> dict:
+    """The suite of this name in suites/, or in this file. Refused unless its hash is right. `what` can also ask for a
+    training manifest or, with None, for whichever of the two has this name."""
+    places = [name] if name.endswith(".json") else [os.path.join(folder, f"{name}.json") for folder in _folders(what).values()]
+    path = next(filter(os.path.exists, places), None)
+    if path is None:
+        raise SuiteError(f"there is no {' or '.join(_folders(what))} {name!r}, only {names(what)}")
     with open(path, encoding="utf-8") as fh:
-        suite = json.load(fh)
-    if _hash(suite) != suite.get("sha256"):
-        raise SuiteError(f"{path} has been edited: its sha256 does not match. Build a suite with another name instead")
-    return suite
+        frozen = json.load(fh)
+    if _hash(frozen) != frozen.get("sha256"):
+        raise SuiteError(f"{path} has been edited: its sha256 does not match. Build a {kind(frozen)} with another name instead")
+    if what not in (kind(frozen), None):
+        raise SuiteError(f"{path} is a {kind(frozen)}, not a {what}")
+    return frozen
 
 
-def save(suite: dict, folder: str = FOLDER) -> str:
-    """Write a suite. One that exists already stays as it is."""
-    path = os.path.join(folder, f"{suite['name']}.json")
+def handed_out(dataset: str) -> List[str]:
+    """The training manifests of a dataset, except those that only record what a policy of somebody else was trained on."""
+    found = [load(name, MANIFEST) for name in names(MANIFEST)]
+    return [manifest["name"] for manifest in found if manifest["dataset"] == dataset and not manifest["recorded"]]
+
+
+def save(frozen: dict, folder: Optional[str] = None) -> str:
+    """Write a suite or a training manifest. One that exists already stays as it is."""
+    what = kind(frozen)
+    folder = folder or _folders(what)[what]
+    path = os.path.join(folder, f"{frozen['name']}.json")
     if os.path.exists(path):
-        if load(path)["sha256"] != suite["sha256"]:
-            raise SuiteError(f"{path} exists and has other cases. A suite is never edited: choose another name")
+        if load(path, None)["sha256"] != frozen["sha256"]:
+            raise SuiteError(f"{path} exists and has other {'cases' if what == SUITE else 'clips'}. A {what} is never edited: choose another name")
         return path
+    other = MANIFEST if what == SUITE else SUITE
+    if frozen["name"] in names(other):
+        raise SuiteError(f"a {other} is called {frozen['name']} already: choose another name")
     os.makedirs(folder, exist_ok=True)
     lines = [f'"{key}": {{\n' + ",\n".join(f"  {json.dumps(k)}: {json.dumps(v)}" for k, v in value.items()) + "\n}"
              if key == "clips" else f'"{key}": [\n' + ",\n".join(f"  {json.dumps(v)}" for v in value) + "\n]"
-             if key in ("cases", "left_out") and value else f'"{key}": {json.dumps(value)}' for key, value in suite.items()]
+             if key in ("cases", "left_out") and value else f'"{key}": {json.dumps(value)}' for key, value in frozen.items()]
     with open(path + ".tmp", "w", encoding="utf-8") as fh:
         fh.write("{\n" + ",\n".join(lines) + "\n}\n")
     os.replace(path + ".tmp", path)
@@ -335,8 +402,8 @@ def main(arguments: Optional[Sequence[str]] = None):
     b.add_argument("--clips", required=True, help="clip ids with commas between them, a file with one in each line, or 'all'. "
                    "With a release also 'gold', or 'control' for its clips that are not in Gold")
     b.add_argument("--draw", type=int, help="take this many of them, at random")
-    b.add_argument("--without", default="", help="leave out the drives of these suites, or of the clips listed in these files, "
-                   "for example of those that a policy was trained on (with commas between them)")
+    b.add_argument("--without", default="", help="leave out the drives of these suites and training manifests, or of the clips listed "
+                   "in these files (with commas between them). What was handed out for training stays out in any case")
     b.add_argument("--title", default="", help="what it is for, in a few words")
     b.add_argument("--horizon-s", type=float, default=HORIZON_S, help="open loop: longest plan (%(default)s)")
     b.add_argument("--drive-s", type=float, default=closed_loop.DRIVE_S, help="closed loop: length of a drive (%(default)s)")
@@ -356,15 +423,10 @@ def main(arguments: Optional[Sequence[str]] = None):
         if a.what == "build":
             release = load_release(a.release) if a.release else None
             adapter = get_adapter(release["dataset"] if release else a.dataset)
-            if a.clips in OF_RELEASE and (release or a.clips != "all"):
-                clips = a.clips
-            elif os.path.exists(a.clips):
-                clips = _listed(a.clips)
-            else:
-                clips = list(adapter.list_clips()) if a.clips == "all" else a.clips.split(",")
-            suite = build(adapter, a.name, a.level, clips, title=a.title, horizon_s=a.horizon_s, drive_s=a.drive_s,
-                          history_s=a.history_s, takeover_s=a.takeover_s, lead_s=a.lead_s, release=release,
-                          without=list(filter(None, a.without.split(","))), draw=a.draw)
+            without = list(dict.fromkeys([*filter(None, a.without.split(",")), *handed_out(adapter.name)]))
+            suite = build(adapter, a.name, a.level, asked(adapter, a.clips, release), title=a.title, horizon_s=a.horizon_s,
+                          drive_s=a.drive_s, history_s=a.history_s, takeover_s=a.takeover_s, lead_s=a.lead_s, release=release,
+                          without=without, draw=a.draw)
             print(f"{_count(suite)}\nwrote {save(suite, a.folder)}")
         elif a.what == "check":
             for name in a.names or names():

@@ -174,11 +174,11 @@ def test_silver_and_gold_views_carry_their_query_for_trino(view_catalog, capsys)
                 "spark": f"SELECT s.`clip_id`, s.`n` FROM {cat}.{silver}.{name} s WHERE s.clip_id IN ("
                          f"  SELECT clip_id FROM {cat}.{gold}.clip_scores "
                          f"  WHERE difficulty_camera >= {threshold!r}   AND difficulty_camera >= 0 "
-                         "  AND sensor_covered)",
+                         "  AND sensor_covered  OR gold_for_failure)",
                 "trino": f'SELECT s."clip_id", s."n" FROM "lake"."{silver}"."{name}" s WHERE s.clip_id IN ('
                          f'  SELECT clip_id FROM "lake"."{gold}"."clip_scores" '
                          f"  WHERE difficulty_camera >= DOUBLE '{threshold!r}'   AND difficulty_camera >= 0 "
-                         "  AND sensor_covered)",
+                         "  AND sensor_covered  OR gold_for_failure)",
             }, f"Gold {name}: {texts}")
             for layer in (silver, gold):
                 expect(_properties(spark, f"{cat}.{layer}.{name}").get(DROP_DIALECT_ALLOWED) == "true",

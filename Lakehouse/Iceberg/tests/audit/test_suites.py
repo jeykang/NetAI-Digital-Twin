@@ -318,6 +318,22 @@ def test_what_brought_a_clip_into_gold_is_its_situation_unless_the_dataset_says_
                      "recorded": {"standing-01": "traffic", "bend-01": None}}, f"{kinds}")
 
 
+def test_each_suite_draws_for_itself(adapter):
+    """In an order that all suites share, the clips that an earlier one has taken are missing at the front, and so are all of their kind."""
+    import suites
+
+    def build(name, **how):
+        return set(suites.build(adapter, name, "open_loop", adapter.list_clips(), draw=20, **how)["clips"])
+
+    expect(build("mine") == build("mine") != build("another"), "the name decides which clips come first")
+    clips = [f"clip-{n}" for n in range(3_000)]
+    gold = clips[::5]
+    early = set(suites._at_random(adapter, gold, "early")[:300])
+    left = [clip for clip in clips if clip not in early]
+    late = suites._at_random(adapter, left, "late")[:500]
+    expect(30 < len(set(late) & set(gold)) < 80, f"300 of the 2,700 clips that are left are in Gold, and {len(set(late) & set(gold))} of the 500 drawn")
+
+
 def test_clips_are_drawn_the_same_way_every_time_and_drive_by_drive(adapter, monkeypatch, tmp_path):
     import suites
 

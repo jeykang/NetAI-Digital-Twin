@@ -2,8 +2,8 @@
 
 2026-12-26. Updated on 2026-12-29: the first of three [milestones](#milestones) is built. Gold now works with any
 dataset, dataset and policy must pass an input check before any score is made, a policy gets the images of the
-cameras that it was trained with, one command tests whether Gold is harder than random clips, and no clip serves
-both training and judging.
+cameras that it was trained with, one command tests whether Gold is harder than random clips, the clips in which a
+policy fails come back in the next Gold release, and no clip serves both training and judging.
 
 The long-term goal is one system that evaluates driving policies (each in its turn the system
 under test, SUT) on Gold-tier data, open loop and closed loop, and feeds what they get wrong back
@@ -30,10 +30,10 @@ closed loop, keeps what it takes to repeat the runs, and ends in a verdict. CI d
 change, on x86 and on ARM, without a dataset or a GPU. Gold can be built from any dataset with an
 adapter, and kept as a release that suites and results cite.
 
-**Still missing are the next dataset, a renderer and the way back.** No learned policy has run in its own
-server yet, and the Spark has no renderer. One program lists clips to train on, but policy failures do not yet
-flow back into curation. Two contracts sit at the centre of the plan: one for datasets and one for driving
-policies.
+**Still missing are the next dataset and a renderer.** No learned policy has run in its own server yet, and the
+Spark has no renderer. Even so, the loop is closed: a policy's failures get places in the next Gold release, and
+one program lists the clips for training. So far this loop has been tried only on synthetic scenes. Two
+contracts sit at the centre of the plan, one for datasets and one for driving policies.
 
 Five findings set the order of work:
 
@@ -58,16 +58,17 @@ Five findings set the order of work:
    So closed loop decides, and "Gold is harder" is a registered test with a random control. The program for
    it is ready ✓; the test itself needs a dataset (E2).
 5. **Older results cannot be compared with new ones.** The published scores come from version 1 of the
-   evaluator (`README.md:99`), which is now at version 3, and the older rollouts do not say which
+   evaluator (`README.md:100`), which is now at version 3, and the older rollouts do not say which
    version or seed produced them. Runs made with `run_suite.py` do.
 
 The order that follows: close the old dataset (0), make results comparable (A), accept any dataset
 (B) and any policy (C), run a suite with one command that ends in a verdict (D), drive in closed loop
 (E), send failures back (F). A and D are done, B up to the new dataset itself, and the part of C and E that
 the first milestone needs, with the input check (C3), the policies' cameras (C5) and the program that compares
-two suites (for E2). Of F, the training manifest is done (F4). **What can be built next without a dataset or a
-GPU:** F1, with the failures of a policy in synthetic scenes. C4 and C6 need the Spark. The rest waits for the
-first of three [open questions](#open-questions): which dataset comes next.
+two suites (for E2). Of F, the failures (F1) and the training manifests (F4) are done. **What can be built next
+without a dataset or a GPU:** the search for similar clips (F2). Whether it beats random picking, only real clips
+can tell. C4 and C6 need the Spark. The rest waits for the first of three [open questions](#open-questions):
+which dataset comes next.
 
 ## What "done" means
 
@@ -96,10 +97,11 @@ flowchart LR
   R --> E
   E --> V["Verdict"]
   E --> C["Scorecard"]
-  E --> F["Failures for the<br/>next release and<br/>for training"]
+  E --> F["Failures"]
+  F -- "next release" --> L
   L --> M["Training<br/>manifests"]
   classDef todo stroke-dasharray:6 4
-  class B,R,F todo
+  class B,R todo
 ```
 
 Dashed: still to be built. Only failures from discovery suites go back.
@@ -170,7 +172,7 @@ is then found in 4 of 5 tries.
 | our own twins | NCore v4 (NVIDIA's sensor format) to NuRec, checked on nine clips (`nurec/README.md:215`) | the method | a converter for the new dataset |
 | rollout triage | a screen and a budget dial (`skip.py`) | the method | rollouts to fit the screen on |
 | runs and verdicts ✓ | one runner that resumes, a gate for policies and a comparison of suites, both with a rule fixed beforehand, a scorecard by class of clips, twelve `eval.*` tables landed run by run, a dashboard over them | yes | |
-| the way back | lists of clips to train on, with none of a drive that is in a suite ✓ (`manifests.py`) | yes | a failure signal, a search for similar clips |
+| the way back | the failures of a policy as a signal of Gold, with places of their own in the next release ✓ (`failures.py`); lists of clips to train on, with none of a drive that is in a suite for verdicts ✓ (`manifests.py`) | yes | a search for similar clips |
 
 ## What stands in the way
 
@@ -282,9 +284,9 @@ second adapter from the start: it keeps the contract honest and runs in CI.
 `release_gold.py` gives Gold a name. An Iceberg tag on `clip_scores` keeps the scores readable after the table
 has been replaced and old snapshots have expired. `release` holds snapshot, axis, top share, threshold,
 population and hashes of the signal files and of the scoring code; `release_clip` holds the axis values of
-each clip, what brought it in and the moment with the heaviest traffic. Both lie in the Gold layer of their
-dataset, because a threshold holds for one dataset only: Gold is a top share of its own population. A release
-is never edited.
+each clip, what brought it in, the moment with the heaviest traffic and the policies that failed in it. Both lie
+in the Gold layer of their dataset, because a threshold holds for one dataset only: Gold is a top share of its own
+population, and on top of that the clips in which [policies failed](#the-way-back). A release is never edited.
 
 A suite is a frozen list of cases, each a clip and a moment, with a hash of the list and of every clip.
 The runner refuses a list or a clip that does not match. `suites.py` makes these from a release
@@ -295,12 +297,12 @@ The runner refuses a list or a clip that does not match. `suites.py` makes these
 | `gold-closed` | ≈230 Gold scenes | the verdict |
 | `control-closed` | as many random scenes from outside Gold | is Gold harder? |
 | `gold-open` | ≈230 Gold clips outside the policies' training data | the open-loop screen |
-| `discovery` | ≈500 more Gold clips, chosen by triage | finding failures, never a verdict |
+| `discovery` | ≈500 random clips of the release, in Gold or not | finding failures, never a verdict |
 
 - Two policies are compared only on cases neither was trained on ✓. This requires lists of their training clips,
   named in the policy sheets. NVIDIA publishes such a list for its Alpamayo models, marking 28,317 of 306,150 clips
   for testing ([dataset card][pai]).
-- No suite takes more of Gold than it needs, because any drive it uses is lost for training
+- No suite for verdicts takes more of Gold than it needs, because any drive it uses is lost for training
   ([the way back](#the-way-back)).
 - The policy takes over three seconds before the traffic is heaviest, or earlier if the drive would not fit into
   the clip. A clip in which that comes too early is left out, one without traffic begins after four seconds.
@@ -374,7 +376,7 @@ served from an x86 machine (`run_suite.py --policy-at host:port`), which AlpaSim
 ### Records ✓
 
 `run_suite.py`, `gate.py` and `compare_suites.py` write files only, because the evaluation deliberately does not depend on
-Spark (`README.md:923`). `nvidia_ingestion/land_runs.py` lands them, and landing a run again replaces its
+Spark (`README.md:969`). `nvidia_ingestion/land_runs.py` lands them, and landing a run again replaces its
 own rows and no others.
 
 | table | a row per | holds |
@@ -382,7 +384,7 @@ own rows and no others.
 | `eval.run` | run | suite and policy with their hashes, what was adapted, commit, machine, versions of evaluator, simulator and renderer; how many cases were scored, withdrawn or failed by the policy |
 | `eval.decision` | open-loop decision | the plan itself, so that a new scorer can score old runs; status and reason |
 | `eval.rollout` | closed-loop rollout | run, seed, scene, takeover time, path, outcome, status and reason |
-| `eval.suite`, `eval.suite_case`, `eval.policy` | suite, case in it, policy sheet | what the runs refer to, the Gold release of a suite included; situation, light and ranks of each clip |
+| `eval.suite`, `eval.suite_case`, `eval.policy` | suite, case in it, policy sheet | what the runs refer to, with the Gold release of a suite and what it is for; situation, light and ranks of each clip |
 | `eval.run_class` | run and class of clips | share of failed cases and score, with intervals |
 | `eval.gate` | version of a candidate that was judged | terms as registered before the run; estimate, interval and verdict |
 | `eval.gate_class`, `eval.gate_scene` | verdict and class of clips, verdict and case | the comparison in each class; who failed in the case, and when |
@@ -464,22 +466,33 @@ most 2.5% of all tries, and one that is harder by the margin is called not harde
 
 ### The way back
 
-- **Only discovery suites feed it.** A gate suite whose failures are mined stops being a test.
-- **A failure is a signal of its own**, written per policy and clip like the other signals. It enters a
-  release through its own quota, not through the difficulty score: the score says that a clip is hard,
-  the signal says that this policy failed.
+- **Only discovery suites feed it ✓.** Mining failures from a gate suite ruins it as a test. A suite's purpose
+  is therefore fixed when it is built: no drive belongs to both kinds of suite, and gates and comparisons reject
+  discovery suites.
+- **A failure is a signal of its own ✓**, written per policy and clip like the other signals (`failures.py`,
+  [how](README.md#finding-failures)). It enters a release through its own quota rather than the difficulty
+  score; the score marks a clip as hard, whereas this signal marks where a specific policy failed. Because the
+  clip was picked for one policy's failure, a verdict does not count it as Gold.
 - **Similar clips** are searched by scenario class and axis values first, and by embeddings only if that
   does not beat random picking.
-- **What comes out** is the next discovery suite, a list of windows to augment, and a training manifest
-  without any clip that is in a suite ✓. Retraining is left to whoever owns the policy. That is an
-  assumption of this plan, since the system serves many policies.
+- **What comes out** is the next discovery suite, a list of windows to augment, and a training manifest free of
+  any clip from a suite for verdicts ✓. Retraining is left to whoever owns the policy. That is an assumption of
+  this plan, since the system serves many policies.
 
-**Training manifests ✓.** `manifests.py` lists the clips of a release that a policy may be trained on
-([how](README.md#training-manifests)). Drives in any suite stay out of manifests, and new suites leave out every
-drive in a manifest. Consequently, suites compete with training for clips: with the sizes above, ≈1,800 of 3,174
-Gold clips remain for training. Moreover, a policy retrained with every release would eventually see everything, so
-every manifest leaves out the same fifth of all drives, which is kept back for later suites. Once a suite has done
-its work, it can be given up so that its clips can be used for training.
+**Failures ✓.** The first version of this plan drew discovery suites from Gold, where a found failure adds
+nothing because the clip is in Gold already. Now discovery suites draw random clips from the whole release. The
+quota for failures is a cap, set to 10% of Gold for now; this is a first guess until a search on real clips
+shows how often policies fail. A policy that rarely fails needs a large suite: at a failure rate of two clips in
+a hundred, 500 random clips yield ≈10 failures. Triage (`skip.py`) or similar clips (F2) could make the search
+more productive.
+
+**Training manifests ✓.** `manifests.py` lists the clips of a release available for training
+([how](README.md#training-manifests)). Drives in suites for verdicts stay out of manifests, and new suites leave
+out every drive already in a manifest. Suites and training therefore compete for clips: with the sizes above,
+≈2,200 of 3,174 Gold clips remain for training, plus the clips added for failures. Because a policy retrained on
+every release would otherwise see all drives over time, every manifest also leaves out the same fifth of all
+drives, kept back for later suites. Once a suite has done its work, it can be given up to free its clips for
+training.
 
 ## Implementation plan
 
@@ -541,10 +554,10 @@ by tests in CI.
 
 | | work | done when | needs |
 |---|---|---|---|
-| F1 | Failure signal and quota in the next release | the release names the clips that came in this way | –; a discovery run on real clips to choose the quota |
+| F1 ✓ | Failure signal (`failures.py`) and quota in the next release (`nvidia_ingestion/edge_case_scorer.py`, `release_gold.py`). Suites are either for discovery or for verdicts | the release names the clips that came in this way | –; a discovery run on real clips to choose the quota |
 | F2 | Search for similar clips | registered test: does a policy fail more often on the found clips than on random ones (`compare_suites.py`)? `planning/cosmos3_reason/downstream_utility.py` is the template | F1 |
 | F3 | Cosmos variants of a failure's window, scored open loop next to the original; later, actors moved or removed in the scene | every variation is paired with its original | the Spark |
-| F4 ✓ | Training manifests (`manifests.py`). Suites leave out their drives, and gates and comparisons refuse a suite that a policy was trained on | a test refuses any overlap with a suite | – |
+| F4 ✓ | Training manifests (`manifests.py`). Suites leave out their drives, and gates and comparisons refuse a suite that a policy was trained on | a test refuses any overlap with a suite for verdicts | – |
 
 ### Milestones
 
@@ -561,7 +574,7 @@ by tests in CI.
 
 | step | measured | on |
 |---|---|---|
-| open loop, reference policy | ≈0.5 s per clip (`README.md:216`) | CPU, 8 workers |
+| open loop, reference policy | ≈0.5 s per clip (`README.md:217`) | CPU, 8 workers |
 | open loop, VaVAM | 11.6 s per clip (`nvidia_ingestion/STORAGE_SIZING.md:79`) | A10 |
 | closed loop on tracks, 12 s per drive | ≈10 core-seconds with a few other road users, ≈14 with 80; loading the clip comes on top | x86 CPU |
 | the whole gate `synthetic`: 180 drives, 360 open-loop decisions | 7 to 8 min, on x86 as on ARM | GitHub's machines in CI |
@@ -593,7 +606,7 @@ policy, closed-loop run or reconstruction has been timed on the Spark.
 | the next dataset has no tracks or no calibration | the table [above](#what-the-next-dataset-has-to-offer), before it is chosen | choose another, or label tracks automatically and measure the error first |
 | no renderer works well enough on the Spark | E3 | an x86 GPU for rendering and reconstruction only; level 3 keeps that need small |
 | too few scenes that no policy has seen | B6 counts them | keep one drive in five out of all training ✓; a wider margin or fewer policies per gate, stated in the gate |
-| Gold scenes are no harder than random ones | E2, E5 | keep the suite for coverage, change the quotas, give observed failures more room |
+| Gold scenes are no harder than random ones | E2, E5 | keep the suite for coverage, change the quotas, give observed failures more room in training |
 | the gate suite is tuned against | number of verdicts per suite in `eval.gate` | a new suite with each release |
 
 ## Open questions
@@ -618,7 +631,8 @@ code is not in the repository:
 - the test suite with exactly the packages CI installed at `f62094f`;
 - Gold on Polaris 1.5.0, the version in `docker-compose.yml`: a release still returned its clips after another
   scoring run and expired snapshots, two suites of it were driven in AlpaSim, and the landed results led back to
-  it;
+  it. Later, failures found in AlpaSim came into the next Gold there. Trino 479 read it, and the release from before
+  was still the same file;
 - lidar on a second service next to AlpaSim's protocol;
 - a first trial of AlpaSim without NVIDIA's renderer: 24 scenes with a car ahead, on straight and curved
   road, 18 of them braking. AlpaSim's collision verdict and this repository's own (`metrics.py`) agreed in

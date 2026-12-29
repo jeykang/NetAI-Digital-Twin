@@ -37,7 +37,9 @@ import time
 from dataclasses import replace
 from typing import Any, Dict
 
-from .config import DEFAULT_FUSE_ROOT, NVIDIA, NvidiaPipelineConfig, add_dataset_options, dataset_config
+from .config import (
+    DEFAULT_FUSE_ROOT, FAILURES_PCT, NVIDIA, NvidiaPipelineConfig, add_dataset_options, dataset_config,
+)
 
 
 def _nvidia_bronze(config: NvidiaPipelineConfig, bronze_mode: str, fuse_root: str) -> Dict[str, int]:
@@ -70,6 +72,7 @@ def run_pipeline(
     backend_name: str = "metadata",
     gpu_id: int = 0,
     top_pct: float = 10.0,
+    failures_pct: float = FAILURES_PCT,
     score_limit: int = 0,
     bronze_mode: str = "nfs",
     fuse_root: str = DEFAULT_FUSE_ROOT,
@@ -83,6 +86,7 @@ def run_pipeline(
         backend_name: AV model backend for Gold scoring
         gpu_id: GPU device ID
         top_pct: % of hardest clips for Gold
+        failures_pct: % of Gold, at most, for clips that only the failure of a policy brings in
         score_limit: max clips to score (0 = all)
         fuse_root: FUSE mount root (Bronze registration)
         backend_kwargs: extra kwargs for model backend
@@ -154,6 +158,7 @@ def run_pipeline(
             backend_name=backend_name,
             gpu_id=gpu_id,
             top_pct=top_pct,
+            failures_pct=failures_pct,
             limit=score_limit,
             backend_kwargs=backend_kwargs or {},
         )
@@ -164,6 +169,7 @@ def run_pipeline(
             "backend": backend_name,
             "gpu_id": gpu_id,
             "top_pct": top_pct,
+            "failures_pct": failures_pct,
             "tables": {k: v for k, v in gold_results.items()},
         }
         print(f"\nGold complete: {elapsed:.1f}s, "
@@ -205,6 +211,9 @@ def main():
     parser.add_argument("--gpu", type=int, default=0, help="GPU device ID")
     parser.add_argument("--top-pct", type=float, default=10.0,
                         help="Top %% hardest clips for Gold")
+    parser.add_argument("--failures-pct", type=float, default=FAILURES_PCT,
+                        help="Largest share of Gold, in %%, for clips that only the failure of a driving policy brings in "
+                             "(evaluation/failures.py; default: %(default)g, 0 for none)")
     parser.add_argument("--score-limit", type=int, default=0,
                         help="Max clips to score (0 = all)")
 
@@ -248,6 +257,7 @@ def main():
         backend_name=args.backend,
         gpu_id=args.gpu,
         top_pct=args.top_pct,
+        failures_pct=args.failures_pct,
         score_limit=args.score_limit,
         bronze_mode=args.bronze_mode,
         fuse_root=args.fuse_root,

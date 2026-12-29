@@ -167,8 +167,8 @@ You can verify the installed software versions using the following commands:
     - Views built before this keep their Spark text, and stay unreadable from Trino,
       until the stages run again (`python -m nvidia_ingestion.pipeline --silver --gold`).
       The Gold stage scores the clips again and replaces `clip_scores`, so give it
-      the options of the run that built the views (`--backend`, `--top-pct`). To keep
-      the Gold of a run, release it before the next one
+      the options of the run that built the views (`--backend`, `--top-pct`,
+      `--failures-pct`). To keep the Gold of a run, release it before the next one
       ([Suites of Gold](evaluation/README.md#suites-of-gold)).
     - The text for Trino names the catalog as Trino knows it: the file name of its
       properties file under `trino/etc/catalog/`, `iceberg` here. Set

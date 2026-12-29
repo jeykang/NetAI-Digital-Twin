@@ -48,6 +48,10 @@ SNAP_FULL = (
 # The two names that evaluation/adapters.py has for NVIDIA's dataset
 NVIDIA = ("nvidia", "nvidia_physicalai_av")
 
+# The largest share of Gold, in percent, for clips outside the hardest ones in which a driving policy failed
+# (evaluation/failures.py). This is a first guess until a search on real clips shows how many such clips there are.
+FAILURES_PCT = 10.0
+
 
 @dataclass
 class NvidiaConfig:

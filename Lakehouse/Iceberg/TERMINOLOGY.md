@@ -38,6 +38,8 @@ in a paper, expand it once in a terminology box, not a footnote.
 | what a verdict or a run says about each class of clips, with the scenes behind it (`evaluation/classes.py`, `evaluation/scorecard.py`) | **scorecard** (in Korean, 스코어카드); its lines are **classes** of clips: by light, which is what differs between the scenario classes of one suite, by situation, and by the two curation axes | leaderboard, report | a leaderboard ranks many policies by one number, a scorecard takes one comparison apart |
 | the suite against which another one is tested for difficulty (`evaluation/compare_suites.py`) | **control** (in Korean, 대조군) | baseline (the policy that a gate measures the candidate against), reference | as in a controlled experiment, the two suites match in everything except their clips |
 | the clips that a policy may be trained on, as a fixed list (`evaluation/manifests.py`) | **training manifest** (in Korean, 학습용 클립 목록); the drives that every such list leaves out for later suites are **kept back** | training split, training set; manifest (alone) | a split divides a dataset once and for all, and this is one list of several; "manifest" alone is also Iceberg's word, and that of the Cosmos batches |
+| a clip in which a driving policy has failed, as a signal of Gold (`evaluation/failures.py`) | **failure** (in Korean, 실패 사례); a Gold release has **places** for them | hard clip, edge case | the scores of Gold say that a clip is hard, whoever drives; a failure belongs to one policy |
+| a suite that failures are looked for in (`suites.py build --discovery`) | **discovery suite** (in Korean, 실패 사례 탐색용 클립 목록); the others are **suites for verdicts**, or suites that judge policies | test set, validation suite | what is found in it is there to be trained on, so no verdict may come from it |
 | the reconstructed scene | **twin** — "neural twin (NuRec)", "OpenUSD twin" | — | |
 | storage tiers | **accumulation** (축적) vs **serving** (진열) | — | professor, 2026-09-16 |
 | evaluation regimes | **open-loop** / **closed-loop**, expanded on first use | — | standard |
@@ -71,4 +73,5 @@ Renamed on 2026-10-06: `harness.py` → `evaluator.py` (`harness.py` stays as a 
 medallion tiers · 호환 모드 serving mode · 에피소드 episode · 시나리오 scenario class ·
 주행 정책 driving policy · 교통 참여자 traffic participants / actors · Gold 릴리스 Gold release ·
 입력 적합성 검사 input check · 재투영 re-projection · 카메라 구성 camera set · 시야 커버리지 covered share ·
-스코어카드 scorecard · 대조군 control (suite) · 학습용 클립 목록 training manifest.
+스코어카드 scorecard · 대조군 control (suite) · 학습용 클립 목록 training manifest ·
+실패 사례 failure (of a driving policy) · 실패 사례 탐색용 클립 목록 discovery suite.

@@ -4,6 +4,8 @@
     python suites.py build my-suite --dataset synthetic --level open_loop --clips all
     python suites.py build gold-closed --release ../user_data/releases/nvidia/2027-01.json \\
         --level closed_loop_tracks --clips gold --draw 230
+    python suites.py build discovery --release ../user_data/releases/nvidia/2027-01.json \\
+        --level closed_loop_tracks --clips all --draw 500 --discovery
     python suites.py check                  # are the suites, and the clips behind them, what they were?
     python suites.py export synthetic-closed --out /tmp
 
@@ -27,10 +29,17 @@ so the cases are chosen once, for all policies, and kept in suites/<name>.json:
     earlier if the drive would not fit into the rest of the clip. If the clip has no room for that,
     because the moment comes too early, it is left out. Without such a moment it is `takeover_s`, as in
     every other suite.
-  * `--draw` takes clips at random, yet the same ones every time: in the order of a hash of their ids.
-    A second clip of a drive comes after the first ones of all drives.
+  * `--draw` picks clips in a repeatable random order, sorted by a hash of the suite name and clip id.
+    A drive's second clip comes after the first clip of every drive.
   * What has been handed out for training (manifests.py) stays out of every new suite, with all clips of
     its drives.
+  * `--discovery` marks a suite for finding failures (failures.py) and never for a verdict. What a policy
+    gets wrong there enters the next Gold release and then training, so no drive appears in both kinds of
+    suite. A suite that judges policies leaves out every discovery suite; a discovery suite leaves out all
+    other suites and the drives kept back for later ones (RESERVE).
+  * Clips chosen because one policy failed in them are especially hard for that policy, so comparing
+    policies on them would be unfair to it. In a suite that judges policies, a clip that is in Gold only
+    because of a failure is treated as outside Gold.
 
 A suite is never edited. Another list is another suite, with another name.
 """
@@ -62,6 +71,9 @@ REASONS = {**evaluator.REASONS, "recorded_failure": "the recorded drive itself f
 HORIZON_S, HISTORY_S = 6.4, 3.5
 LEAD_S = 3.0        # from the takeover to the heaviest traffic, at least: time to notice it and to react
 OF_RELEASE = {"gold": "clips in Gold", "control": "clips outside Gold", "all": "clips of the release"}
+FAILURE = "failure"         # why a clip is in a Gold release, if nothing but the failure of a policy has brought it in
+DISCOVERY = "discovery"     # the `purpose` of a suite that judges nobody
+RESERVE = 0.2               # share of all drives that is kept back from training and from discovery suites
 NO_DRIVES = ("the dataset does not say which clips are from one drive, so each counts as a drive of its own. "
              "If some of them share a drive, a verdict is less certain than it says")
 
@@ -127,6 +139,12 @@ def taken(adapter, other: str) -> Tuple[Set[str], str, str]:
     return drives_of(adapter, frozen), frozen["name"], ""
 
 
+def kept_back(drive: str, share: float) -> bool:
+    """Whether a drive is among those that stay unseen until a suite needs them to judge policies. With a smaller share it is some of the same
+    drives."""
+    return int(text_hash(["reserve", drive])[:12], 16) < share * 16 ** 12
+
+
 def _listed(path: str) -> List[str]:
     """The clip ids of a file with one in each line, or in the first column of each line."""
     try:
@@ -136,11 +154,13 @@ def _listed(path: str) -> List[str]:
         raise SuiteError(f"{path} is no text file with a clip id in each line") from error
 
 
-def _at_random(adapter, clips: Sequence[str]) -> List[str]:
-    """The clips in an order that has nothing to do with them and is the same every time. The gate counts drives, so a
-    second clip of a drive comes after the first ones of all drives."""
+def _at_random(adapter, clips: Sequence[str], name: str = "") -> List[str]:
+    """The clips in a random but repeatable order that has nothing to do with what is in them. Because the gate counts
+    drives, a drive's second clip comes after the first clip of every drive. Each suite gets its own order from its `name`:
+    if suites shared one, the clips that an earlier suite took would be missing from its front, and a later draw would get
+    hardly any of their kind."""
     seen, order = collections.Counter(), []
-    for clip_id in sorted(clips, key=text_hash):
+    for clip_id in sorted(clips, key=lambda clip_id: text_hash([name, clip_id])):
         drive = _drive(adapter, clip_id)
         order.append((seen[drive], len(order), clip_id))
         seen[drive] += 1
@@ -208,15 +228,19 @@ def asked(adapter, clips: str, release: Optional[dict] = None):
     return list(adapter.list_clips()) if clips == "all" else clips.split(",")
 
 
-def chosen_from(clips, release: Optional[dict] = None) -> Tuple[List[str], str, Dict[str, dict]]:
+def chosen_from(clips, release: Optional[dict] = None, judges: bool = False) -> Tuple[List[str], str, Dict[str, dict]]:
     """(ids, what they are in words, {id: what the release says about the clip}) of a list of clips or, with a Gold release, of
-    one of OF_RELEASE."""
+    one of OF_RELEASE. If they are for a suite that `judges` policies, the release is taken as if no failure had brought anything in."""
     about, what = {clip["clip_id"]: clip for clip in release["clips"]} if release else {}, "listed clips"
+    failures = [clip_id for clip_id, clip in about.items() if clip.get("why") == FAILURE] if judges else []
+    about.update({clip_id: {**about[clip_id], "gold": False, "why": None} for clip_id in failures})
     if isinstance(clips, str):
         if not release or clips not in OF_RELEASE:
             raise SuiteError(f"{clips!r} is no list of clips, " + (
                 f"nor one of {sorted(OF_RELEASE)}" if release else "and there is no release to take them from"))
-        what, clips = OF_RELEASE[clips], [k for k, clip in about.items() if clips == "all" or clip["gold"] == (clips == "gold")]
+        what = OF_RELEASE[clips] + (f" ({'without' if clips == 'gold' else 'with'} the {len(failures):,} that only a failure brought in)"
+                                    if failures and clips != "all" else "")
+        clips = [k for k, clip in about.items() if clips == "all" or clip["gold"] == (clips == "gold")]
     if len(set(clips)) != len(clips):
         raise SuiteError("a clip is listed twice")
     unknown = [clip_id for clip_id in clips if release and clip_id not in about]
@@ -235,32 +259,36 @@ def lights(adapter, clips: Sequence[str]) -> Dict[str, str]:
 def build(adapter, name: str, level: str, clips, *, title: str = "", horizon_s: float = HORIZON_S,
           drive_s: float = closed_loop.DRIVE_S, history_s: float = HISTORY_S,
           takeover_s: float = closed_loop.TAKEOVER_S, lead_s: float = LEAD_S, release: Optional[dict] = None,
-          without: Sequence[str] = (), draw: Optional[int] = None) -> dict:
+          without: Sequence[str] = (), draw: Optional[int] = None, discovery: bool = False) -> dict:
     """Choose the cases of a suite. Deterministic: the same clips give the same suite.
 
     `clips` is a list of ids or, with a Gold `release` (load_release), "gold", "control" or "all" (OF_RELEASE). Of these,
     `without` leaves out all clips from the drives in other suites, in training manifests, or in files with clip ids, and
-    `draw` takes so many at random. Of a clip without a known drive only itself can be left out."""
+    `draw` takes so many at random. Of a clip without a known drive only itself can be left out. A `discovery` suite has nothing
+    from the drives that are kept back for later suites."""
     if level not in LEVELS:
         raise SuiteError(f"{level!r} is none of {sorted(LEVELS)}")
     if draw is not None and draw < 1:
         raise SuiteError(f"{draw} clips cannot be drawn")
-    clips, chosen, about = chosen_from(clips, release)
+    clips, chosen, about = chosen_from(clips, release, judges=not discovery)
     chosen = (f"{draw:,} drawn from " if draw else "all ") + chosen
     if without:
         others = [taken(adapter, other) for other in without]
         clips = [clip_id for clip_id in clips if all(drives.isdisjoint(goes_by(adapter, clip_id)) for drives, *_ in others)]
         chosen += f", {len(clips):,} of them from other drives than {', '.join(called + more for _, called, more in others)}"
-        if not clips:
-            raise SuiteError(f"no clip is left for {name}: {chosen}")
-    suite = {"name": name, "title": title, "level": level, "dataset": adapter.name,
+    if discovery:
+        clips = [clip_id for clip_id in clips if not kept_back(_drive(adapter, clip_id), RESERVE)]
+        chosen += f", {len(clips):,} of these not kept back for later suites"
+    if not clips and (without or discovery):
+        raise SuiteError(f"no clip is left for {name}: {chosen}")
+    suite = {"name": name, "title": title, "level": level, "dataset": adapter.name, **({"purpose": DISCOVERY} if discovery else {}),
              **({"release": release["release"], "release_sha256": release["sha256"]} if release else {}),
-             **({"chosen": chosen} if release or without or draw else {}),
+             **({"chosen": chosen} if release or without or draw or discovery else {}),
              **({"horizon_s": horizon_s} if level == "open_loop" else {"takeover_s": takeover_s, "drive_s": drive_s}),
              **({"lead_s": lead_s} if release and level != "open_loop" else {}),
              "history_s": history_s, "clips": {}, "cases": [], "left_out": []}
     light = lights(adapter, clips)
-    for clip_id in _at_random(adapter, clips) if draw else clips:
+    for clip_id in _at_random(adapter, clips, name) if draw else clips:
         if draw and len(suite["clips"]) == draw:
             break
         clip = about.get(clip_id, {})
@@ -319,6 +347,17 @@ def handed_out(dataset: str) -> List[str]:
     """The training manifests of a dataset, except those that only record what a policy of somebody else was trained on."""
     found = [load(name, MANIFEST) for name in names(MANIFEST)]
     return [manifest["name"] for manifest in found if manifest["dataset"] == dataset and not manifest["recorded"]]
+
+
+def for_discovery(suite: dict) -> bool:
+    return suite.get("purpose") == DISCOVERY
+
+
+def set_apart(dataset: str, name: str, discovery: bool = False) -> List[str]:
+    """What the new suite `name` leaves out without being told: the training manifests of its dataset, and the discovery suites or, if it is
+    one itself, all suites."""
+    there = [suite for suite in map(load, names()) if suite["dataset"] == dataset and suite["name"] != name]
+    return [*handed_out(dataset), *(suite["name"] for suite in there if discovery or for_discovery(suite))]
 
 
 def save(frozen: dict, folder: Optional[str] = None) -> str:
@@ -382,6 +421,7 @@ def _count(suite: dict) -> str:
         f"{suite['name']}: {len(suite['cases'])} cases of {len(suite['clips'])} clips from {len(drives)} drives, "
         f"{LEVELS[suite['level']]}, {suite['dataset']}, sha256 {suite['sha256'][:12]}" + (
             f"; left out: {left_out(suite)}" if suite["left_out"] else ""),
+        for_discovery(suite) and "for finding failures (failures.py), not for judging policies",
         suite.get("release") and f"from the Gold release {suite['release']} (sha256 {suite['release_sha256'][:12]})",
         suite.get("chosen"),
         suite.get("note"),
@@ -403,7 +443,9 @@ def main(arguments: Optional[Sequence[str]] = None):
                    "With a release also 'gold', or 'control' for its clips that are not in Gold")
     b.add_argument("--draw", type=int, help="take this many of them, at random")
     b.add_argument("--without", default="", help="leave out the drives of these suites and training manifests, or of the clips listed "
-                   "in these files (with commas between them). What was handed out for training stays out in any case")
+                   "in these files (with commas between them). Training manifests and discovery suites stay out in any case")
+    b.add_argument("--discovery", action="store_true", help="it is for finding failures (failures.py), and no policy is judged by it. "
+                   "Leaves out all other suites as well, and the drives that are kept back for later ones")
     b.add_argument("--title", default="", help="what it is for, in a few words")
     b.add_argument("--horizon-s", type=float, default=HORIZON_S, help="open loop: longest plan (%(default)s)")
     b.add_argument("--drive-s", type=float, default=closed_loop.DRIVE_S, help="closed loop: length of a drive (%(default)s)")
@@ -423,10 +465,10 @@ def main(arguments: Optional[Sequence[str]] = None):
         if a.what == "build":
             release = load_release(a.release) if a.release else None
             adapter = get_adapter(release["dataset"] if release else a.dataset)
-            without = list(dict.fromkeys([*filter(None, a.without.split(",")), *handed_out(adapter.name)]))
+            without = list(dict.fromkeys([*filter(None, a.without.split(",")), *set_apart(adapter.name, a.name, a.discovery)]))
             suite = build(adapter, a.name, a.level, asked(adapter, a.clips, release), title=a.title, horizon_s=a.horizon_s,
                           drive_s=a.drive_s, history_s=a.history_s, takeover_s=a.takeover_s, lead_s=a.lead_s, release=release,
-                          without=without, draw=a.draw)
+                          without=without, draw=a.draw, discovery=a.discovery)
             print(f"{_count(suite)}\nwrote {save(suite, a.folder)}")
         elif a.what == "check":
             for name in a.names or names():

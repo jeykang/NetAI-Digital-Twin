@@ -9,7 +9,8 @@
 How a policy drives in a training clip does not show how it drives elsewhere. No drive may serve both training and judging, and both
 sides enforce this:
 
-  * A manifest leaves out every clip whose drive belongs to a suite of the dataset.
+  * A manifest leaves out every clip whose drive belongs to a suite of the dataset. Discovery suites do not count: nobody is judged by
+    them, and the clips in which they find failures are for training (failures.py).
   * A new suite leaves out every clip whose drive belongs to a manifest (suites.py).
   * A policy's sheet names its training manifests (`manifests`). A run reports how many clips of its suite the policy knows from those
     manifests, and gates and comparisons reject any suite with known clips (registered.fair).
@@ -24,8 +25,8 @@ A manifest also leaves out:
   * What `--without` names: suites stored elsewhere, or files with clip ids, such as a partner's test clips.
   * Clips missing from the dataset here, such as withdrawn ones.
 
-When a suite has finished its work (for example, a suite built only to find failures), `--give-up` releases it for training. The
-manifest records this, and any policy trained with that manifest can no longer be judged by that suite.
+When a suite has finished its work, `--give-up` releases it for training. The manifest records this, and any policy trained with that
+manifest can no longer be judged by that suite.
 
 Clips are tracked by id. Augmented clips keep the id of their source (cosmos_augmentation/) and count as the same clip. Nothing here
 detects another drive passing through the same place, nor the same drive appearing in another dataset.
@@ -41,21 +42,15 @@ import sys
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import suites
-from provenance import text_hash
-from suites import MANIFEST, SuiteError
+from suites import MANIFEST, RESERVE, SuiteError, kept_back
 
-RESERVE = 0.2
 REASONS = {"absent": "not in the dataset here", "suite": "from drives in suites", "without": "from drives named by --without",
            "publisher": "not for training, says the publisher", "reserve": "kept back for later suites"}       # not to take a clip
 NO_DRIVES = ("the dataset does not say which clips are from one drive. The clips of the suites themselves are left out, but others from "
              "the same drives may be in here")
-OF_RELEASE = {"gold": "bool", "why": "string", "difficulty": "float64", "traffic": "float64", "perception": "float64", "peak_us": "int64"}
+OF_RELEASE = {"gold": "bool", "why": "string", "difficulty": "float64", "traffic": "float64", "perception": "float64", "peak_us": "int64",
+              "failed_by": "map"}       # policy -> when it failed there
 COLUMNS = {**{name: "string" for name in ("manifest", "manifest_sha256", "dataset", "clip_id", "drive_id", "condition")}, **OF_RELEASE}
-
-
-def kept_back(drive: str, share: float) -> bool:
-    """Whether a drive stays out of every manifest. With a smaller share it is some of the same drives."""
-    return int(text_hash(["reserve", drive])[:12], 16) < share * 16 ** 12
 
 
 def _frozen(adapter, name: str, title: str, clips: Dict[str, dict], **more) -> dict:
@@ -78,7 +73,8 @@ def build(adapter, name: str, clips, *, title: str = "", release: Optional[dict]
     there = {suite["name"]: suite for suite in map(suites.load, suites.names()) if suite["dataset"] == adapter.name}
     if set(give_up) - set(there):
         raise SuiteError(f"{sorted(set(give_up) - set(there))} cannot be given up: the suites of {adapter.name} are {sorted(there)}")
-    judged = [(suites.drives_of(adapter, suite), called) for called, suite in there.items() if called not in give_up]
+    judged = [(suites.drives_of(adapter, suite), called) for called, suite in there.items()
+              if called not in give_up and not suites.for_discovery(suite)]
     named = [suites.taken(adapter, other)[:2] for other in without]
     here = set(adapter.list_clips())
 
@@ -132,9 +128,9 @@ def shared(adapter, suite: dict, manifest: dict) -> List[str]:
 
 
 def meets(adapter, manifest: dict) -> Dict[str, List[str]]:
-    """{suite: its clips whose drives are in this manifest}, without the suites that were given up for it."""
-    there = [suite for suite in map(suites.load, suites.names())
-             if suite["dataset"] == manifest["dataset"] and manifest["given_up"].get(suite["name"]) != suite["sha256"]]
+    """{suite: its clips whose drives are in this manifest}, without discovery suites and those that were given up for it."""
+    there = [suite for suite in map(suites.load, suites.names()) if suite["dataset"] == manifest["dataset"]
+             and not suites.for_discovery(suite) and manifest["given_up"].get(suite["name"]) != suite["sha256"]]
     return {suite["name"]: clips for suite in there for clips in (shared(adapter, suite, manifest),) if clips}
 
 
@@ -144,7 +140,8 @@ def _where(met: Dict[str, List[str]]) -> str:
 
 
 def apart(adapter, manifest: dict):
-    """SuiteError if a suite has a clip from a drive in this manifest. A record of what was trained on elsewhere may have some."""
+    """SuiteError if a suite that judges policies has a clip from a drive in this manifest. A record of what was trained on elsewhere may
+    have some."""
     met = {} if manifest["recorded"] else meets(adapter, manifest)
     if met:
         raise SuiteError(f"{manifest['name']} is for training and shares drives with {_where(met)}. No policy that is trained with it can be "
@@ -215,8 +212,8 @@ def export(adapter, manifest: dict, folder: str) -> List[str]:
     if not clips:
         raise SuiteError(f"none of the {len(manifest['clips']):,} clips of {manifest['name']} is in the dataset here")
     rows = [{**about, "manifest": manifest["name"], "manifest_sha256": manifest["sha256"], "dataset": manifest["dataset"], "clip_id": clip_id,
-             "drive_id": about["drive"]} for clip_id, about in clips.items()]
-    schema = pa.schema([(name, pa.type_for_alias(kind)) for name, kind in COLUMNS.items()])
+             "drive_id": about["drive"], "failed_by": list(about.get("failed_by", {}).items()) or None} for clip_id, about in clips.items()]
+    schema = pa.schema([(name, pa.map_(pa.string(), pa.int64()) if kind == "map" else pa.type_for_alias(kind)) for name, kind in COLUMNS.items()])
     os.makedirs(folder, exist_ok=True)
     pq.write_table(pa.Table.from_pylist(rows, schema=schema), os.path.join(folder, f"{manifest['name']}.parquet"))
     with open(os.path.join(folder, f"{manifest['name']}.txt"), "w", encoding="utf-8") as fh:
@@ -277,7 +274,7 @@ def main(arguments: Optional[Sequence[str]] = None):
                 print(_count(manifest) + _absent(adapter, manifest))
                 met = meets(adapter, manifest)
                 print(f"  shares drives with {_where(met)}" if met else
-                      "  shares no drive with a suite" + (" that was not given up for it" if manifest["given_up"] else ""))
+                      "  shares no drive with a suite that judges policies" + (" and was not given up for it" if manifest["given_up"] else ""))
                 try:
                     apart(adapter, manifest)
                 except SuiteError as error:

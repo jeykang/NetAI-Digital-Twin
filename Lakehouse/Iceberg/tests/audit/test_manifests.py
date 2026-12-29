@@ -342,12 +342,12 @@ def test_the_training_code_gets_what_is_still_there(adapter, folders):  # noqa: 
     expect(why(manifest) == {"lead-02": ("absent",), "standing-01": ("absent",)} and "2 x not in the dataset here" in manifests._count(manifest), f"{why(manifest)}")
     expect(manifests.export(data, manifest, str(folders / "out")) == [], "all of them are there")
     table = pq.read_table(folders / "out" / "train.parquet")
-    expect({name: str(kind) for name, kind in zip(table.schema.names, table.schema.types)} == {
+    expect({name: str(kind).split(" ('")[0] for name, kind in zip(table.schema.names, table.schema.types)} == {
         **dict.fromkeys(("manifest", "manifest_sha256", "dataset", "clip_id", "drive_id", "condition", "why"), "string"), "gold": "bool",
-        **dict.fromkeys(("difficulty", "traffic", "perception"), "double"), "peak_us": "int64"}, f"a column without a value has a type, too: {table.schema}")
+        **dict.fromkeys(("difficulty", "traffic", "perception"), "double"), "peak_us": "int64", "failed_by": "map<string, int64"}, f"a column without a value has a type, too: {table.schema}")
     expect(table.to_pylist()[1] == {"manifest": "train", "manifest_sha256": manifest["sha256"], "dataset": "synthetic", "clip_id": "lead-03",
                                     "drive_id": "lead, drive 0", "condition": None, "gold": True, "why": "traffic", "difficulty": 0.9, "traffic": 0.9,
-                                    "perception": 0.1, "peak_us": None}, f"{table.to_pylist()[1]}")
+                                    "perception": 0.1, "peak_us": None, "failed_by": None}, f"{table.to_pylist()[1]}")
     # materialize.py copies the files of these clips. It reads both
     text, parquet = str(folders / "out" / "train.txt"), str(folders / "out" / "train.parquet")
     for files in ((text, None), (None, parquet)):
@@ -400,9 +400,9 @@ def test_the_commands_say_what_they_did(folders, capsys, monkeypatch):
     expect(sorted(suites.handed_out("synthetic")) == ["few", "train"], f"{suites.handed_out('synthetic')}")
     out = said(manifests, "check")
     expect("theirs: 3 clips" in out and "1 of its 3 clips is not in the dataset here\n  shares drives with the suite gate (lead-01)" in out, out)
-    expect("train: 9 clips" in out and "shares no drive with a suite that was not given up for it" in out, out)
+    expect("train: 9 clips" in out and "shares no drive with a suite that judges policies and was not given up for it\n" in out, out)
     out = said(manifests, "check", "few")
-    expect("few: 4 clips" in out and "shares no drive with a suite" in out and "train" not in out.replace("for training", ""), out)
+    expect("few: 4 clips" in out and "shares no drive with a suite that judges policies\n" in out and "train" not in out.replace("for training", ""), out)
     # but a suite can be built without it
     out = said(suites, "build", "fresh", "--release", path, "--level", "closed_loop_tracks", "--clips", "lead-01,lead-02,lead-11", "--without", "theirs,train")
     expect("all 3 listed clips, 1 of them from other drives than theirs, train, few" in out, out)

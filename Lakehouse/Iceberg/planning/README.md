@@ -28,6 +28,10 @@ python3 planning/write_camera_gated.py          # .camera_perception/camera_gate
 One more belongs to them, `python -m nvidia_ingestion.sky_brightness_runner`: it writes `.sky/`, how dark it is in
 the pictures. Without it, Gold takes the darkness from the clip's date, hour and country.
 
+`evaluation/failures.py` writes a signal of another kind to `.failures/`: the clips in which driving policies
+fail. These failures do not enter any score. Instead, failed clips get places of their own in Gold
+([Finding failures](../evaluation/README.md#finding-failures)), though Gold can be built without them.
+
 For another dataset, name it. The folder is the one its signal files go to, and Gold reads them from there
 (`evaluation/README.md`, "Gold of another dataset", has the steps that follow):
 

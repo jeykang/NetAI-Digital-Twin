@@ -2,9 +2,10 @@
 """export_scores.py — snapshot the Gold difficulty scores for the wall display.
 
 Runs INSIDE the spark-iceberg container (demo_wall/ is not bind-mounted there, so
-copy it in first). Reads iceberg.nvidia_gold.clip_scores, applies the same Gold cut
-as edge_case_scorer.build_gold_subset (top 10% of the sensor-covered clips on
-`difficulty_camera`, percentile_approx), and writes:
+copy it in first). Reads iceberg.nvidia_gold.clip_scores, applies the same cut by
+difficulty as edge_case_scorer.build_gold_subset (top 10% of the sensor-covered clips on
+`difficulty_camera`, percentile_approx; the wall shows how hard clips are, so those that
+only the failure of a policy has brought into Gold are not marked), and writes:
 
   /user_data/wall_scores.parquet   clip_id, difficulty_camera, sensor_covered, gold,
                                    conflict (behavioral axis), camera (perceptual

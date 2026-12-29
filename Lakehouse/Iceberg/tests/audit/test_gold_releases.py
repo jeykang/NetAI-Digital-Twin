@@ -29,15 +29,15 @@ def gold(view_catalog, tmp_path, monkeypatch):
     spark.createDataFrame([(clip,) for clip in AXES], "clip_id string").writeTo(
         f"{config.spark_catalog_name}.{config.nvidia.namespace_silver}.Clip").using("iceberg").create()
 
-    def score(axes=AXES, top_pct=30.0, uncovered=(), when="2027-01-02T03:04:05", axis="camera"):
+    def score(axes=AXES, top_pct=30.0, uncovered=(), when="2027-01-02T03:04:05", axis="camera", failures=(), **how):
         rows = []           # with the lidar, the clips that are hard to see are the easy ones, and the other way round
         for clip, (traffic, perception, peak) in axes.items():
             camera, lidar = (1 - (1 - traffic) * (1 - seen) for seen in (perception, 1 - perception))
             rows.append((clip, camera, camera, lidar, camera, None, "metadata", "{}", when, clip not in uncovered,
                          traffic, perception, 1 - perception, peak))
         scorer = EdgeCaseScorer(spark, config, MetadataBackend())
-        scorer.signals = {".conflict/a.parquet": "0" * 64}
-        return scorer.build_gold_subset(spark.createDataFrame(rows, SCORE_SCHEMA), top_pct=top_pct, gold_axis=axis)
+        scorer.signals, scorer.failures = {".conflict/a.parquet": "0" * 64}, dict(failures)
+        return scorer.build_gold_subset(spark.createDataFrame(rows, SCORE_SCHEMA), top_pct=top_pct, gold_axis=axis, **how)
 
     def rows(table, **only):
         found = [row.asDict() for row in spark.table(f"{where}.{table}").collect()]
@@ -120,6 +120,119 @@ def test_a_release_says_where_its_clips_come_from(gold):
     expect(release["axis"] == "lidar" and {clip: about["perception"] for clip, about in clips.items()}
            == {clip: 1 - perception for clip, (_, perception, _) in AXES.items()}, f"{clips}")
     expect({clip for clip, about in clips.items() if about["gold"]} == gold.clips() != HARDEST, f"{gold.clips()}")
+
+
+def test_failures_never_get_more_than_their_share_of_gold():
+    from fractions import Fraction
+
+    from nvidia_ingestion.edge_case_scorer import places_for_failures
+
+    for hardest in (1, 8, 9, 10, 90, 99, 997, 3_174, 35_773):
+        for pct in (0, 0.3, 0.5, 5, 10, 30, 50, 90, 98.6, 99.9):
+            places = places_for_failures(hardest, pct)
+            for more, fits in ((0, True), (1, False)):
+                share = Fraction(100 * (places + more), hardest + places + more)
+                expect((share <= Fraction(str(pct))) == fits, f"{places} + {more} places beside {hardest} are {float(share):.3f}%, not {pct}%")
+    expect([places_for_failures(*x) for x in ((3_174, 10), (90, 10), (89, 10), (0, 10))] == [352, 10, 9, 0], "of 3,174, 90, 89 and none")
+    for pct in (100, -1, float("nan"), 250):
+        with pytest.raises(ValueError, match="of Gold: it takes a number from 0 to below 100"):
+            places_for_failures(10, pct)
+
+
+def test_a_share_for_failures_that_is_none_is_refused_before_anything_is_scored(monkeypatch):
+    """Nobody should wait for the scores to learn it."""
+    from nvidia_ingestion import edge_case_scorer
+
+    monkeypatch.setattr(edge_case_scorer, "build_spark_session", lambda *_a, **_k: pytest.fail("Spark has been started"))
+    for wrong in (100, -1, float("nan")):
+        with pytest.raises(ValueError, match="of Gold: it takes a number from 0 to below 100"):
+            edge_case_scorer.run_gold_scoring(failures_pct=wrong)
+
+
+def test_policies_take_turns():
+    """So that one that fails everywhere does not take all places."""
+    from nvidia_ingestion.edge_case_scorer import failures_in_turn
+
+    failures = {"often": dict.fromkeys(["gold", "a", "b", "c", "d"]), "seldom": {"e": 1, "b": 2, "f": None}, "never": {}}
+    expect(failures_in_turn(failures, set("abcdef")) == ["a", "e", "b", "c", "f", "d"], f"{failures_in_turn(failures, set('abcdef'))}")
+    expect(failures_in_turn(failures, {"d", "f"}) == ["d", "f"] and failures_in_turn({}, {"a"}) == [], "those that are left")
+
+
+FOUND = {"fast": {"easy-1": 7_000_000, "easy-0": 8_000_000, "easy-5": 9_000_000},           # in the order in which they get places
+         "slow": {"easy-3": 5_000_000, "busy": 6_000_000, "easy-1": None, "easy-2": 4_000_000, "somewhere-else": 1}}
+
+
+def test_clips_in_which_policies_fail_get_places_of_their_own_in_gold(gold, capsys):
+    """easy-5 has no signal and busy is among the hardest. So the turns go to easy-1, easy-3, easy-0 and easy-2, and two of them get places."""
+    gold.score(uncovered=["easy-5"], top_pct=40.0)
+    before = {row["clip_id"]: row for row in gold.rows("clip_scores")}
+    expect(gold.clips() == HARDEST and all((row.pop("failed_by"), row.pop("gold_for_failure")) == (None, False) for row in before.values()), f"{before}")
+    plain = gold.make("plain")
+    expect((plain["failures"], plain["failures_pct"]) == (0, 10.0) and all(clip["failed_by"] is None for clip in plain["clips"]), f"{plain}")
+
+    capsys.readouterr()
+    results = gold.score(uncovered=["easy-5"], top_pct=40.0, failures=FOUND, failures_pct=40.0)
+    said = capsys.readouterr().out
+    expect(gold.clips() == HARDEST | {"easy-1", "easy-3"} and results["Clip"] == 6, f"{gold.clips()}")
+    expect("Clips in which policies failed: 7 (fast 3, slow 5). Already in Gold: 1. Given one of the 2 places for failures (at most 40% of Gold): 2. "
+           "Left without one: 2. Not among the covered clips: 2\n" in said and "Gold clips (camera): 6 (of 9 sensor-covered), 2 of them only because a policy failed there" in said, said)
+    now = {row["clip_id"]: row for row in gold.rows("clip_scores")}
+    of_failures = {clip: (row.pop("failed_by"), row.pop("gold_for_failure")) for clip, row in now.items()}
+    expect(now == before, "a score has changed because of a failure")
+    by = {"easy-0": {"fast": 8_000_000}, "easy-1": {"fast": 7_000_000, "slow": None}, "easy-2": {"slow": 4_000_000}, "easy-3": {"slow": 5_000_000},
+          "easy-5": {"fast": 9_000_000}, "busy": {"slow": 6_000_000}}
+    expect(of_failures == {clip: (by.get(clip), clip in ("easy-1", "easy-3")) for clip in AXES}, f"{of_failures}")
+
+    release = gold.make("with-failures")
+    clips = {clip["clip_id"]: clip for clip in release["clips"]}
+    expect((release["gold"], release["failures"], release["failures_pct"], release["threshold"]) == (6, 2, 40.0, plain["threshold"]), f"{release}")
+    expect({clip: about["why"] for clip, about in clips.items() if about["gold"]} == {
+        "busy": "traffic", "dark": "perception", "busy-and-dark": "either", "a-bit-of-both": "both", "easy-1": "failure", "easy-3": "failure"}, f"{clips}")
+    expect({clip: about["failed_by"] for clip, about in clips.items()} == {clip: by.get(clip) for clip in clips} and "easy-5" not in clips, f"{clips}")
+    expect(gold.read("with-failures") == release and gold.read("plain") == plain, "a release does not come back as it was")
+    gold.command("export", "with-failures")
+    said = capsys.readouterr().out
+    expect("6 of 9 clips of town are in Gold (top 40%" in said and "failure 2" in said and "Policies failed in some of them: slow in 3, fast in 1. " in said, said)
+
+    # with four places, nobody is left out: neither busy, which is in Gold anyway, nor easy-5, which cannot be, takes one of them
+    for pct, names in ((0.0, set()), (20.0, {"easy-1"}), (50.0, {"easy-0", "easy-1", "easy-2", "easy-3"}), (90.0, {"easy-0", "easy-1", "easy-2", "easy-3"})):
+        gold.score(uncovered=["easy-5"], top_pct=40.0, failures=FOUND, failures_pct=pct)
+        expect(gold.clips() == HARDEST | names, f"{pct}%: {gold.clips()}")
+    expect({row["clip_id"]: row["failed_by"] for row in gold.rows("clip_scores") if row["failed_by"]} == by, "which ones failed is known in any case")
+    # the lidar finds other clips hard: easy-5 is among them, and dark is not
+    gold.score(axis="lidar", failures={"slow": {"easy-5": 1_000_000, "dark": 2_000_000}}, failures_pct=30.0)
+    because = {clip["clip_id"]: clip["why"] for clip in gold.make("lidar")["clips"] if clip["gold"]}
+    expect(gold.clips() == set(because) == {"busy", "busy-and-dark", "easy-4", "easy-5", "dark"} and because["dark"] == "failure" != because["easy-5"], f"{because}")
+
+
+def test_a_release_of_the_time_before_failures_stays_what_it_was(gold):
+    """Both what is in the tables already and what is made from scores of that time."""
+    from nvidia_ingestion import release_gold
+    from nvidia_ingestion.edge_case_scorer import ABOUT
+    from nvidia_ingestion.table_updates import frame, land
+
+    gold.score()
+    new = gold.make("new")
+    unknown = {"failures_pct", "failures", "failed_by"}
+    old = {**{k: v for k, v in new.items() if k not in unknown}, "release": "2026-12",
+           "clips": [{k: v for k, v in clip.items() if k not in unknown} for clip in new["clips"]]}
+    old["sha256"] = release_gold.digest(old)
+    for table in ("release", "release_clip"):
+        gold.spark.sql(f"DROP TABLE {gold.where}.{table}")
+    clips = [{**clip, "release": "2026-12"} for clip in old["clips"]]
+    for table, rows, columns in (("release_clip", clips, release_gold.CLIP), ("release", [old], release_gold.RELEASE)):
+        land(gold.spark, f"{gold.where}.{table}", frame(gold.spark, rows, {k: kind for k, kind in columns.items() if k not in unknown}), "release")
+    expect(gold.read("2026-12") == old, "as that version of the program wrote it")
+
+    scores = gold.spark.table(gold.scores).drop("failed_by", "gold_for_failure")
+    about = json.loads(gold.spark.table(f"{gold.scores}.snapshots").orderBy("committed_at").collect()[-1].summary[ABOUT])
+    gold.spark.createDataFrame(scores.collect(), scores.schema).writeTo(gold.scores).using("iceberg").option(
+        f"snapshot-property.{ABOUT}", json.dumps({k: v for k, v in about.items() if k not in unknown})).createOrReplace()
+    later = gold.make("later")
+    expect(unknown.isdisjoint(later) and all(unknown.isdisjoint(clip) for clip in later["clips"]) and later["gold"] == 4, f"{later}")
+    gold.score(failures=FOUND, failures_pct=40.0)
+    expect(gold.make("2027-01")["failures"] == 2, "test setup")
+    expect(gold.read("2026-12") == old and gold.read("later") == later, "now that the tables have columns for failures")
 
 
 def test_the_code_of_a_release_can_be_found_in_git():
@@ -286,6 +399,74 @@ def test_a_signal_that_is_replaced_while_it_is_read_stops_scoring(spark_tables, 
     monkeypatch.setattr(edge_case_scorer, "_load_sky_values", replaced)
     with pytest.raises(ScoreInputError, match="replaced while it was read"):
         scorer.score_all_clips()
+
+
+def test_whoever_scores_gold_can_say_how_much_of_it_is_for_failures(monkeypatch, tmp_path):
+    import runpy
+    import sys
+
+    from nvidia_ingestion import edge_case_scorer, pipeline
+    from nvidia_ingestion.config import FAILURES_PCT
+
+    asked, data = [], ("--dataset", "synthetic", "--root", str(tmp_path))
+    monkeypatch.setattr(edge_case_scorer, "run_gold_scoring", lambda **how: asked.append(how["failures_pct"]) or (None, {}))
+    monkeypatch.setattr(pipeline, "open", lambda *_a: open(tmp_path / "report.json", "w", encoding="utf-8"), raising=False)
+    for options in ((), ("--failures-pct", "0"), ("--failures-pct", "25")):
+        monkeypatch.setattr(sys, "argv", ["run_gold_score.py", *data, *options])
+        with pytest.raises(SystemExit) as end:
+            runpy.run_module("nvidia_ingestion.run_gold_score", run_name="__main__")
+        expect(end.value.code == 0, f"{end.value}")
+        monkeypatch.setattr(sys, "argv", ["pipeline.py", "--gold", *data, *options])
+        pipeline.main()
+    expect(asked == [FAILURES_PCT, FAILURES_PCT, 0, 0, 25, 25], f"{asked}")
+    expect(json.loads((tmp_path / "report.json").read_text())["stages"]["gold"]["failures_pct"] == 25, "the report does not say it")
+
+
+def test_failures_are_read_from_the_folder_of_the_dataset(spark_tables, monkeypatch):
+    """By both kinds of scorer, in the order in which the clips get places."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from nvidia_ingestion import edge_case_scorer
+    from nvidia_ingestion.edge_case_scorer import DummyBackend, EdgeCaseScorer, MetadataBackend, ScoreInputError
+
+    from .test_medallion import _scoring_inputs, table_name
+
+    spark, config = spark_tables
+    _scoring_inputs(spark, config, [(f"clip-{i}", 12, 6, "Germany") for i in range(4)])
+    spark.sql(f"CREATE TABLE {table_name(config, 'silver', 'Camera')} USING parquet AS SELECT 'clip-0' clip_id, 'front' camera_name")
+    folder = Path(config.nvidia.source_path, ".failures")
+    folder.mkdir()
+
+    def found(name, policy, *rows):
+        pq.write_table(pa.table({"policy": [policy] * len(rows), **{column: [row[k] for row in rows] for k, column in enumerate(
+            ("clip_id", "failed", "position", "failed_us"))}}), folder / f"{name}.parquet")
+
+    found("first--slow", "slow", ("clip-2", True, 1, 5), ("clip-1", False, None, None), ("clip-0", True, 0, None))
+    found("second--slow", "slow", ("clip-3", True, 0, 7))
+    found("first--fast", "fast", ("clip-2", True, 0, 9))
+    for backend in (MetadataBackend, DummyBackend):
+        scorer = EdgeCaseScorer(spark, config, backend())
+        scorer.score_all_clips()
+        expect({policy: list(clips.items()) for policy, clips in scorer.failures.items()} == {
+            "fast": [("clip-2", 9)], "slow": [("clip-0", None), ("clip-3", 7), ("clip-2", 5)]}, f"{scorer.failures}")
+        expect({name for name in scorer.signals if name.startswith(".failures/")} == {
+            f".failures/{name}.parquet" for name in ("first--slow", "second--slow", "first--fast")}, f"{scorer.signals}")
+    for spoil in (lambda path: path.write_bytes(b"PAR1"), lambda path: pq.write_table(pa.table({"clip_id": ["clip-0"]}), path)):
+        spoil(folder / "spoiled.parquet")
+        for backend in (MetadataBackend, DummyBackend):
+            with pytest.raises(ScoreInputError, match="failures of driving policies: cannot read .*spoiled.parquet .*Repair or remove the file"):
+                EdgeCaseScorer(spark, config, backend()).score_all_clips()
+    (folder / "spoiled.parquet").unlink()
+
+    def one_more_comes_in(*args, read=edge_case_scorer._load_failures):
+        found(f"found-{len(list(folder.iterdir()))}", "slow", ("clip-1", True, 0, 7))
+        return read(*args)
+
+    monkeypatch.setattr(edge_case_scorer, "_load_failures", one_more_comes_in)
+    for backend in (MetadataBackend, DummyBackend):
+        with pytest.raises(ScoreInputError, match="replaced while it was read"):
+            EdgeCaseScorer(spark, config, backend()).score_all_clips()
 
 
 def test_from_the_clips_of_a_dataset_to_a_suite_of_its_gold(dataset, pipeline, tmp_path, evaluation, monkeypatch, capsys):  # noqa: F811

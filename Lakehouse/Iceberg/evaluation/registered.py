@@ -1,4 +1,5 @@
-"""What a gate (gate.py) and a comparison of two suites (compare_suites.py) share.
+"""What a gate (gate.py) and a comparison of two suites (compare_suites.py) share. The search for failures (failures.py) runs policies in the
+same way, but it asks no question of this kind and has no terms.
 
 Each is a file with a question and its terms: everything that the answer depends on. The terms are registered before anything runs
 and cannot be changed afterwards (register); other terms are another question. The recorded driver goes first (unfit), then whatever
@@ -12,6 +13,7 @@ from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple
 import provenance
 import registry
 import run_suite
+import suites
 
 RECORDED, RECORDED_MAY_FAIL = "replay_human", 0.05
 MEASURES = {"failed": "share of failed cases", "score": "score"}
@@ -75,7 +77,11 @@ def register(terms: dict, folder: str, what: str) -> dict:
 
 
 def fair(suite: dict, policy: str, path: str):
-    """No question is about a policy that cannot run on this suite (RunError), or that was trained on some of it (TermsError)."""
+    """No question is about a suite that only finds failures (TermsError), a policy that cannot run on the suite (RunError), or one that
+    was trained on some of it (TermsError)."""
+    if suites.for_discovery(suite):
+        raise TermsError(f"{path}: {suite['name']} is for finding failures, and what is found there is trained on. No verdict can rest on it: "
+                         "suites.py can build one that judges policies")
     known = run_suite.suited(suite, registry.policy(policy))["known"]
     if known:
         raise TermsError(f"{path}: {policy} was {known}. So nobody could say whether it drives well or remembers. suites.py can build a "

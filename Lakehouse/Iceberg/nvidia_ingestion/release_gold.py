@@ -8,13 +8,15 @@ own clips, and is kept in the Gold layer of that dataset:
                     expire_snapshots deletes what they replaced, but never a state with a tag:
                     SELECT * FROM <gold>.clip_scores VERSION AS OF '<release>'
     release_clip    a row for each clip that could have been chosen: whether it is in Gold, its
-                    difficulty, the two axes behind it, what brought it in (`why`), and when the
-                    traffic ahead of it is heaviest
+                    difficulty, the two axes behind it, what brought it in (`why`), when the
+                    traffic ahead of it is heaviest, and which driving policies failed in it and
+                    when (`failed_by`)
     release         a row for each release: from which scores, by which axis, top share and threshold,
                     out of how many clips, with hashes of the signal files and of the whole release
 
-`why` is `traffic` or `perception` if that axis alone would have been enough, `either` if each of them
-would, and `both` if it took the two together.
+`why` is `traffic` or `perception` if that axis alone was enough, `either` if each axis alone was enough,
+`both` if the two were needed together, and `failure` if the clip was not among the hardest and got one of
+the places for clips in which a policy failed (evaluation/failures.py).
 
 The row in `release` comes last, so a release that has one is complete. If a run was stopped, the same
 command finishes it, with the scores that the tag holds. A release is never edited, and its name is not
@@ -43,10 +45,13 @@ from .table_updates import frame, land
 
 RELEASE = {"release": "string", "dataset": "string", "snapshot_id": "bigint", "backend": "string", "axis": "string",
            "top_pct": "double", "threshold": "double", "scored": "bigint", "covered": "bigint", "gold": "bigint",
+           "failures_pct": "double", "failures": "bigint",
            "scored_at": "string", "released_at": "string", "signals": "map<string,string>", "code": "map<string,string>",
            "sha256": "string"}
 CLIP = {"release": "string", "clip_id": "string", "gold": "boolean", "difficulty": "double", "traffic": "double",
-        "perception": "double", "why": "string", "peak_us": "bigint"}
+        "perception": "double", "why": "string", "peak_us": "bigint", "failed_by": "map<string,bigint>"}
+FAILURE = "failure"
+OF_FAILURES = frozenset({"failures_pct", "failures", "failed_by"})      # Gold did not know of failures before 2026-12-29
 FOLDER = "/user_data/releases"
 
 
@@ -69,6 +74,14 @@ def why(traffic, perception, threshold):
     return "either" if len(alone) == 2 else alone[0] if alone else "both"
 
 
+def _as_made(release: dict) -> dict:
+    """The release without the columns about failures, if it is from scores of the time before them. Its hash does not know them."""
+    if release.get("failures_pct") is not None:
+        return release
+    known = {key: value for key, value in release.items() if key not in OF_FAILURES}
+    return {**known, "clips": [{key: value for key, value in clip.items() if key not in OF_FAILURES} for clip in release["clips"]]}
+
+
 def _gold(config: NvidiaPipelineConfig) -> str:
     return f"{config.spark_catalog_name}.{config.nvidia.namespace_gold}"
 
@@ -88,14 +101,15 @@ def _clips(spark, scores, snapshot, about):
 
     rows = table.select(
         "clip_id", "scored_at", column(about["column"], "difficulty"), column("behavioral_axis", "traffic"),
-        column(f"perceptual_{about['axis']}_axis", "perception"), column("peak_us", "peak_us")).collect()
+        column(f"perceptual_{about['axis']}_axis", "perception"),
+        *(column(name, name) for name in ("peak_us", "failed_by", "gold_for_failure"))).collect()
     clips = []
     for row in sorted(rows, key=lambda r: r.clip_id):
         # as the Gold views have it
-        gold = None not in (row.difficulty, about["threshold"]) and row.difficulty >= max(about["threshold"], 0)
-        clips.append({"clip_id": row.clip_id, "gold": gold, "difficulty": row.difficulty, "traffic": row.traffic,
-                      "perception": row.perception, "peak_us": row.peak_us,
-                      "why": why(row.traffic, row.perception, about["threshold"]) if gold else None})
+        hard = None not in (row.difficulty, about["threshold"]) and row.difficulty >= max(about["threshold"], 0)
+        clips.append({"clip_id": row.clip_id, "gold": hard or bool(row.gold_for_failure), "difficulty": row.difficulty,
+                      "traffic": row.traffic, "perception": row.perception, "peak_us": row.peak_us, "failed_by": row.failed_by,
+                      "why": why(row.traffic, row.perception, about["threshold"]) if hard else FAILURE if row.gold_for_failure else None})
     return clips, max((row.scored_at for row in rows), default=None)
 
 
@@ -135,8 +149,8 @@ def make(spark, config: NvidiaPipelineConfig, name: str) -> dict:
         print(f"[release] {name} was begun and not finished. It is finished with the scores under its tag, of {scored_at}")
     else:
         spark.sql(f"ALTER TABLE {scores} CREATE TAG `{name}` AS OF VERSION {snapshot}")
-    release = {**{key: about.get(key) for key in RELEASE}, "release": name, "snapshot_id": snapshot, "scored_at": scored_at,
-               "released_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "clips": clips}
+    release = _as_made({**{key: about.get(key) for key in RELEASE}, "release": name, "snapshot_id": snapshot, "scored_at": scored_at,
+                        "released_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "clips": clips})
     release["sha256"] = digest(release)
     land(spark, f"{_gold(config)}.release_clip", frame(spark, [{**clip, "release": name} for clip in clips], CLIP), "release")
     land(spark, f"{_gold(config)}.release", frame(spark, [release], RELEASE), "release")
@@ -149,7 +163,7 @@ def read(spark, config: NvidiaPipelineConfig, name: str) -> dict:
     if row is None:
         raise ReleaseError(f"{_gold(config)}.release has no {name}")
     clips = spark.table(f"{_gold(config)}.release_clip").where(F.col("release") == name).drop("release").collect()
-    release = {**row.asDict(), "clips": sorted((clip.asDict() for clip in clips), key=lambda clip: clip["clip_id"])}
+    release = _as_made({**row.asDict(), "clips": sorted((clip.asDict() for clip in clips), key=lambda clip: clip["clip_id"])})
     if digest(release) != release["sha256"]:
         raise ReleaseError(f"{name} is not what it was when it was made: its rows in {_gold(config)}.release and release_clip "
                            "do not match its hash")
@@ -176,11 +190,13 @@ def write(release: dict, folder: str) -> str:
 def described(release: dict) -> str:
     gold = [clip for clip in release["clips"] if clip["gold"]]
     causes = collections.Counter(clip["why"] for clip in gold if clip["why"])
+    failed = collections.Counter(policy for clip in gold for policy in clip.get("failed_by") or ())
     return (f"[release] {release['release']}: {release['gold']:,} of {release['covered']:,} clips of {release['dataset']} are in "
             f"Gold (top {release['top_pct']:g}%, {release['axis']}, threshold {release['threshold']:.4f})"
             + ("; because of " + ", ".join(f"{cause} {n:,}" for cause, n in causes.most_common()) if causes else "")
             + f". {sum(clip['peak_us'] is not None for clip in gold):,} of them have a moment with the heaviest traffic. "
-              f"sha256 {release['sha256'][:12]}")
+            + (f"Policies failed in some of them: {', '.join(f'{policy} in {n:,}' for policy, n in failed.most_common())}. " if failed else "")
+            + f"sha256 {release['sha256'][:12]}")
 
 
 def main(argv=None):

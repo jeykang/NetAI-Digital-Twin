@@ -48,6 +48,9 @@ Usage:
     # Pipeline testing
     python -m nvidia_ingestion.edge_case_scorer --backend dummy --top-pct 10
 
+Clips in which a driving policy failed (evaluation/failures.py) get places of their own in Gold regardless of difficulty.
+They come on top of the hardest clips and take at most --failures-pct of all places. They do not change any score.
+
 Every run replaces Gold. release_gold.py keeps the Gold of one run under a name.
 """
 
@@ -60,7 +63,8 @@ import math
 import os
 import re
 import time
-from typing import Dict, List, Optional, Tuple
+from fractions import Fraction
+from typing import Container, Dict, List, Optional, Tuple
 
 from pyspark.errors import AnalysisException
 from pyspark.sql import DataFrame, Row, SparkSession
@@ -69,6 +73,7 @@ from pyspark.sql.types import (
     BooleanType,
     DoubleType,
     LongType,
+    MapType,
     StringType,
     StructField,
     StructType,
@@ -76,7 +81,7 @@ from pyspark.sql.types import (
 
 from .catalog_errors import is_absent
 from .config import (
-    NVIDIA, NvidiaPipelineConfig, add_dataset_options, build_spark_session, create_namespaces, dataset_config,
+    FAILURES_PCT, NVIDIA, NvidiaPipelineConfig, add_dataset_options, build_spark_session, create_namespaces, dataset_config,
 )
 from .daylight import REFERENCE_POINTS, clip_darkness, season_of
 from .trino_views import CatalogViews, ViewWriter, error_line
@@ -113,12 +118,20 @@ SCORE_SCHEMA = StructType([
     StructField("peak_us", LongType(), True),
 ])
 
+# build_gold_subset adds two columns, about the clips in which driving policies failed
+FAILURE_SCHEMA = StructType([
+    StructField("clip_id", StringType(), False),
+    StructField("failed_by", MapType(StringType(), LongType()), True),      # policy -> when it failed, on the clock of the clip
+    StructField("gold_for_failure", BooleanType(), True),   # only this has brought the clip into Gold
+])
+
 # What a scoring run tells about itself in the summary of the snapshot with its scores, as
 # JSON. release_gold.py finds it there, also when later runs have replaced the table.
 ABOUT = "gold-selection"
 
 # The signals are read from these folders and files, below the dataset's folder
-SIGNALS = (".conflict", ".perception", ".camera_perception/camera_gated.parquet", ".planning", ".sky")
+FAILURES = ".failures"
+SIGNALS = (".conflict", ".perception", ".camera_perception/camera_gated.parquet", ".planning", ".sky", FAILURES)
 
 
 # ---------------------------------------------------------------------------
@@ -622,8 +635,8 @@ class GoldViewError(RuntimeError):
 
 # The text of every Gold view this builder has written, whichever axis and release
 # built it: a mirror `s` of one source object (s.* once, the columns by name now), cut
-# down to the clips that clip_scores holds above a literal lower bound. Groups: the
-# source, the scores table, the bound.
+# down to the clips that clip_scores holds above a literal lower bound, and since 2026-12-29
+# to those that the failure of a policy brings in. Groups: the source, the scores table, the bound.
 _GOLD_MIRROR = re.compile(
     r"SELECT\s+s\.(?:\*|`.+?`)\s+FROM\s+(\S+)\s+s\s+WHERE\s+s\.clip_id\s+IN\s*\(\s*"
     r"SELECT\s+clip_id\s+FROM\s+(\S+)\s+WHERE\s+(\S+\s*>=\s*[-+.\w]+)",
@@ -854,6 +867,40 @@ def _load_sky_values(spark, source_path: str) -> Dict[str, float]:
         "sky_value", "sky brightness")
 
 
+def _load_failures(spark, source_path: str) -> Dict[str, Dict[str, Optional[int]]]:
+    """{policy: {clip in which it failed: when, on the clock of the clip}}, with the clips in the order in which they get places in Gold.
+    From `<source>/.failures/*.parquet`, one file per discovery suite and policy (evaluation/failures.py). Empty without files."""
+    found: Dict[str, list] = {}
+    for path in _shard_paths(os.path.join(source_path, FAILURES)):
+        try:
+            rows = spark.read.parquet(path).where("failed").select("policy", "position", "clip_id", "failed_us").collect()
+        except Exception as e:
+            raise ScoreInputError(
+                f"failures of driving policies: cannot read {path} ({error_line(e)}). "
+                f"Repair or remove the file and score again."
+            ) from e
+        for r in rows:
+            found.setdefault(r.policy, []).append((r.position, path, r.clip_id, r.failed_us))
+    return {policy: {clip_id: failed_us for _, _, clip_id, failed_us in sorted(rows, key=lambda row: row[:3])}
+            for policy, rows in sorted(found.items())}
+
+
+def places_for_failures(n_gold: int, failures_pct: float) -> int:
+    """How many clips may join the `n_gold` hardest ones because of a failure, so that they are at most `failures_pct` percent of all."""
+    if not 0 <= failures_pct < 100:
+        raise ValueError(f"failures cannot be {failures_pct:g}% of Gold: it takes a number from 0 to below 100")
+    share = Fraction(str(failures_pct))         # floating-point numbers would lose a place now and then
+    return math.floor(n_gold * share / (100 - share))
+
+
+def failures_in_turn(failures: Dict[str, Dict[str, Optional[int]]], outside: Container[str]) -> List[str]:
+    """The clips `outside` Gold in which a policy failed (_load_failures), in the order in which they get places. Policies take turns, so
+    one that fails often still leaves room for the rest. A clip in which several policies fail appears only once."""
+    turns = sorted((n, policy, clip_id) for policy, clips in failures.items()
+                   for n, clip_id in enumerate(clip_id for clip_id in clips if clip_id in outside))
+    return list(dict.fromkeys(clip_id for _, _, clip_id in turns))
+
+
 _UUID_IN_PATH = r"/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\."
 _UUID_PREFIX = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
@@ -884,6 +931,7 @@ class EdgeCaseScorer:
         self.backend = backend
         self.nvidia = config.nvidia.dataset in NVIDIA
         self.signals: Dict[str, str] = {}       # the files that the scores were made from (signal_files)
+        self.failures: Dict[str, Dict[str, Optional[int]]] = {}     # in which clips policies failed (_load_failures)
         self.cat = config.spark_catalog_name
         self.ns_b = config.nvidia.namespace_bronze
         self.ns_s = config.nvidia.namespace_silver
@@ -1119,6 +1167,7 @@ class EdgeCaseScorer:
         else:
             print("  No conflict scores found; scoring will skip that dimension")
         peaks = _load_peaks(self.spark, source)
+        self.failures = _load_failures(self.spark, source)
 
         low_conf_scores = _load_low_conf_scores(self.spark, source)
         if low_conf_scores:
@@ -1286,9 +1335,10 @@ class EdgeCaseScorer:
 
         # One pass each instead of a table scan or a recursive glob per clip.
         ego_scores = self._bulk_ego_scores()
-        self.signals = signal_files(source, (".sky",))
+        self.signals = signal_files(source, (".sky", FAILURES))
         sky_values = _load_sky_values(self.spark, source)
-        self._check_signals(".sky")
+        self.failures = _load_failures(self.spark, source)
+        self._check_signals(".sky", FAILURES)
         lidar_files = _index_clip_files(
             os.path.join(source, "lidar", "lidar_top_360fov"), "parquet")
         ego_files = _index_clip_files(
@@ -1391,9 +1441,33 @@ class EdgeCaseScorer:
               "there, they are about other clips, or a limit left out the clips they are about."
         )
 
+    def _with_failures(self, scores_df: DataFrame, hardest, failures_pct: float) -> Tuple[DataFrame, int]:
+        """(the scores with the columns of FAILURE_SCHEMA, how many clips a failure alone brings into Gold). `hardest` is the condition
+        by which a covered clip is in Gold for its difficulty."""
+        in_gold = {r.clip_id: bool(r.hardest) for r in
+                   scores_df.where("sensor_covered").select("clip_id", hardest.alias("hardest")).collect()} if self.failures else {}
+        places = places_for_failures(sum(in_gold.values()), failures_pct)
+        waiting = failures_in_turn(self.failures, {clip_id for clip_id, there in in_gold.items() if not there})
+        chosen = set(waiting[:places])
+        failed_by: Dict[str, Dict[str, Optional[int]]] = {}
+        for policy, clips in self.failures.items():
+            for clip_id, failed_us in clips.items():
+                failed_by.setdefault(clip_id, {})[policy] = failed_us
+        if failed_by:
+            elsewhere = sum(clip_id not in in_gold for clip_id in failed_by)
+            print(f"  Clips in which policies failed: {len(failed_by):,} ("
+                  + ", ".join(f"{policy} {len(clips):,}" for policy, clips in self.failures.items()) + "). "
+                  f"Already in Gold: {sum(in_gold.get(clip_id, False) for clip_id in failed_by):,}. "
+                  f"Given one of the {places:,} places for failures (at most {failures_pct:g}% of Gold): {len(chosen):,}. "
+                  f"Left without one: {len(waiting) - len(chosen):,}"
+                  + (f". Not among the covered clips: {elsewhere:,}" if elsewhere else ""))
+        marks = self.spark.createDataFrame([(clip_id, by, clip_id in chosen) for clip_id, by in failed_by.items()], FAILURE_SCHEMA)
+        return (scores_df.join(marks, "clip_id", "left")
+                .withColumn("gold_for_failure", F.coalesce("gold_for_failure", F.lit(False)))), len(chosen)
+
     def build_gold_subset(self, scores_df: DataFrame, top_pct: float = 10.0,
-                          gold_axis: str = "camera") -> Dict[str, int]:
-        """Select the hardest clips as the Gold subset.
+                          gold_axis: str = "camera", failures_pct: float = FAILURES_PCT) -> Dict[str, int]:
+        """Select the hardest clips as the Gold subset, and with them clips in which driving policies failed.
 
         clip_scores stores BOTH `difficulty_camera` (camera-only, this consumer)
         and `difficulty_lidar` (lidar-fused, general purpose). `gold_axis` picks
@@ -1412,6 +1486,8 @@ class EdgeCaseScorer:
             scores_df: DataFrame with difficulty scores
             top_pct: percentage of hardest clips to include (default 10%)
             gold_axis: "camera" or "lidar" — which difficulty drives the Gold views
+            failures_pct: the largest share of Gold, in percent, for clips that are not among the
+                hardest and in which a policy failed. They come on top, so the others stay the same
 
         Returns:
             Dict of Gold table name -> row count
@@ -1455,13 +1531,11 @@ class EdgeCaseScorer:
         threshold = threshold_row[0].threshold
 
         # Gold clip_ids (sensor-covered + above threshold on the chosen axis)
-        n_gold = (
-            covered
-            .filter(F.col(diff_col) >= threshold)
-            .filter(F.col(diff_col) >= 0)
-            .count()
-        )
-        print(f"  Gold clips ({gold_axis}): {n_gold:,} (of {n_covered:,} sensor-covered)")
+        hardest = (F.col(diff_col) >= threshold) & (F.col(diff_col) >= 0)
+        scores_df, n_failures = self._with_failures(scores_df, hardest, failures_pct)
+        n_gold = covered.filter(hardest).count() + n_failures
+        print(f"  Gold clips ({gold_axis}): {n_gold:,} (of {n_covered:,} sensor-covered)"
+              + (f", {n_failures:,} of them only because a policy failed there" if n_failures else ""))
 
         # Create Gold views for each Silver table+view.
         # Silver sensor objects are Iceberg VIEWs, so SHOW TABLES misses them;
@@ -1516,7 +1590,8 @@ class EdgeCaseScorer:
         scores_table = self._gold("clip_scores")
         about = {"dataset": self.config.nvidia.dataset, "backend": self.backend.name(), "axis": gold_axis,
                  "column": diff_col, "top_pct": float(top_pct), "threshold": threshold, "scored": total_scored,
-                 "covered": n_covered, "gold": n_gold, "signals": self.signals, "code": scoring_code()}
+                 "covered": n_covered, "gold": n_gold, "failures_pct": float(failures_pct), "failures": n_failures,
+                 "signals": self.signals, "code": scoring_code()}
         scores_df.writeTo(scores_table).using("iceberg").tableProperty(
             "format-version", "2"
         ).option(f"snapshot-property.{ABOUT}", json.dumps(about)).createOrReplace()
@@ -1541,6 +1616,7 @@ class EdgeCaseScorer:
                             f"  WHERE {diff_col} >= {d.double(threshold)} "
                             f"  AND {diff_col} >= 0 "
                             f"  AND sensor_covered"
+                            f"  OR gold_for_failure"
                             f")"
                         )
                 else:
@@ -1618,6 +1694,7 @@ def run_gold_scoring(
     limit: int = 0,
     backend_kwargs: Optional[dict] = None,
     gold_axis: str = "camera",
+    failures_pct: float = FAILURES_PCT,
 ) -> Tuple[DataFrame, Dict[str, int]]:
     """Run edge-case scoring and build Gold subset.
 
@@ -1628,10 +1705,12 @@ def run_gold_scoring(
         top_pct: percentage of hardest clips for Gold
         limit: max clips to score (0 = all)
         backend_kwargs: extra kwargs for backend constructor
+        failures_pct: largest share of Gold for clips that only the failure of a policy brings in
 
     Returns:
         (scores_df, gold_view_counts)
     """
+    places_for_failures(0, failures_pct)        # nobody should wait for the scores to learn that this is no share
     if config is None:
         config = NvidiaPipelineConfig()
     dataset = config.nvidia.dataset
@@ -1650,7 +1729,7 @@ def run_gold_scoring(
 
         scorer = EdgeCaseScorer(spark, config, backend)
         scores_df = scorer.score_all_clips(limit=limit)
-        gold_results = scorer.build_gold_subset(scores_df, top_pct=top_pct, gold_axis=gold_axis)
+        gold_results = scorer.build_gold_subset(scores_df, top_pct=top_pct, gold_axis=gold_axis, failures_pct=failures_pct)
 
         # Score distribution summary (over the sensor-covered difficulty tier)
         stats = (
@@ -1698,6 +1777,9 @@ if __name__ == "__main__":
                         help="GPU device ID (default: 0)")
     parser.add_argument("--top-pct", type=float, default=10.0,
                         help="Percentage of hardest clips for Gold (default: 10)")
+    parser.add_argument("--failures-pct", type=float, default=FAILURES_PCT,
+                        help="Largest share of Gold, in percent, for clips that only the failure of a driving policy brings in "
+                             "(default: %(default)g; 0 for none)")
     parser.add_argument("--limit", type=int, default=0,
                         help="Max clips to score (0 = all)")
     parser.add_argument("--bevfusion-config", default=None)
@@ -1717,6 +1799,7 @@ if __name__ == "__main__":
         backend_name=args.backend,
         gpu_id=args.gpu,
         top_pct=args.top_pct,
+        failures_pct=args.failures_pct,
         limit=args.limit,
         backend_kwargs=backend_kwargs,
     )

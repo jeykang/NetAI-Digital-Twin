@@ -12,6 +12,7 @@ Terms follow [TERMINOLOGY.md](../TERMINOLOGY.md) (evaluator, driving policy, act
 | decide whether a new version may replace the old one | `gate.py`: [Runs and verdicts](#runs-and-verdicts) |
 | find out whether one suite is harder than another, for example Gold than random clips | `compare_suites.py`: [Comparing two suites](#comparing-two-suites) |
 | see how a verdict breaks down by class of clips, and watch the scenes | the page beside the verdict: [Scorecard](#scorecard) |
+| find the clips in which a policy fails, for the next Gold and for training | `failures.py`: [Finding failures](#finding-failures) |
 | train a policy on Gold and still have clips left that it has never seen | `manifests.py`: [Training manifests](#training-manifests) |
 
 A clip needs ego poses and actor tracks for all of this, but no map, no images and no GPU. A policy may need more.
@@ -547,7 +548,7 @@ R=../user_data/releases/nvidia/2027-01.json
 python suites.py build gold-closed --release $R --level closed_loop_tracks --clips gold --draw 230          # for verdicts
 python suites.py build control-closed --release $R --level closed_loop_tracks --clips control --draw 230    # outside Gold, to compare it with
 python suites.py build gold-open --release $R --level open_loop --clips gold --draw 230 --without trained_on.txt
-python suites.py build discovery --release $R --level closed_loop_tracks --clips gold --draw 500 --without gold-closed,gold-open
+python suites.py build discovery --release $R --level closed_loop_tracks --clips all --draw 500 --discovery    # to search for failures
 python manifests.py build train-2027-01 --release $R --clips gold       # of what is left, the clips to train a policy on
 ```
 
@@ -566,20 +567,64 @@ print(*(c['clip_id'] for c in clips if c['split'] == 'train'), sep='\n')" > trai
   clip is left out. A clip without one begins after four seconds, as in any other suite.
 - **The moments come from `planning/conflict_runner.py`.** If its file is from before 2026-12-27 it has none: run it again,
   and Gold scoring after it. `make` says how many Gold clips have one.
-- **`--draw` takes clips at random**, but the same ones every time, and a second clip of a drive only when each drive has had
-  one. If a clip has no case, the next one takes its place.
+- **`--draw` takes clips at random**, always picking the same clips for a given suite name. It takes a second clip from a drive only
+  after every drive has given one. If a clip has no case, the next clip takes its place.
 - **`--without` leaves out whole drives**: those in other suites or in training manifests, or the drives of the clips in a file. A
   policy must not be judged on what it was trained on. When a dataset does not say which clips come from the same drive, as
   NVIDIA's does not, `--without` leaves out only the listed clips themselves, and the suite notes this.
-- **Take no more clips than a suite needs** ([how many](#runs-and-verdicts)), because no policy can be trained on their drives
-  afterwards ([Training manifests](#training-manifests)).
+- **For verdicts, take no more clips than needed** ([how many](#runs-and-verdicts)), because their drives cannot be used for
+  training afterwards ([Training manifests](#training-manifests)).
 - **A suite keeps what is known about its clips**: the kind of situation, the light, how much traffic there is and how hard it
   is to see. Results are broken down by these ([Scorecard](#scorecard)). If the dataset names no situation, it is what brought
-  the clip into Gold: `traffic`, `perception`, `either` (each would have been enough) or `both` (it took the two together).
+  the clip into Gold: `traffic`, `perception`, `either` (each would have been enough) or `both` (it took the two together). In a
+  discovery suite, it can also be `failure` ([Finding failures](#finding-failures)).
 - **A release is never changed, and its name is not used again.** It is stored in `<dataset>_gold.release` and
   `<dataset>_gold.release_clip`. The scores it was made from can still be read in Spark, however often Gold is scored again:
   `SELECT * FROM iceberg.nvidia_gold.clip_scores VERSION AS OF '2027-01'`. A suite holds the name and the hash of its release,
   so every result leads back to it.
+
+## Finding failures
+
+Gold holds the clips with the heaviest traffic and the worst view, whoever drives. A driving policy may also fail in other clips.
+`failures.py` finds these, and the next Gold release takes them in for training.
+
+```bash
+# on the host: a suite to search in, and what policies get wrong there
+python suites.py build discovery --release $R --level closed_loop_tracks --clips all --draw 500 --discovery
+python failures.py discovery --policy route_idm,constant_velocity
+# in the Spark container: Gold once more, with the options that it was built with before, and the next release
+docker compose exec -w /opt/spark spark-iceberg python -m nvidia_ingestion.pipeline --gold
+docker compose exec -w /opt/spark spark-iceberg python -m nvidia_ingestion.release_gold make 2027-02
+# on the host: the clips to train on
+python manifests.py build train-2027-02 --release ../user_data/releases/nvidia/2027-02.json --clips gold
+```
+
+- **A suite is for searching or for judging, never for both.** Found failures are meant for training, and no policy may be judged on
+  clips it was trained on. Therefore, no drive appears in both kinds of suite. `failures.py` accepts only discovery suites
+  (`--discovery`), which gates and comparisons reject. A discovery suite leaves out the drives of all other suites, the drives of
+  all training manifests, and the one drive in five [kept back](#training-manifests) for later suites.
+- **Search in all clips of a release, not only in Gold.** Finding a failure in a clip that is already in Gold adds nothing to Gold.
+- **A clip counts as failed** if the policy fails in one of its cases in at least half of the seeds. Cases that say nothing about
+  the policy do not count: those where the recorded driver also fails, those that the simulator cannot finish, and those where the
+  policy's own program ends with an error or without a usable plan.
+- **Closed loop finds more reliable failures.** In open loop nobody drives, and where a plan collides says little about where the
+  policy fails when it does drive ([ALPASIM.md](ALPASIM.md)). Running 500 clips takes 500 simulated drives for the recorded driver,
+  who goes first, plus 500 for each policy. On four x86 cores, 1,000 simulated drives take 40 to 60 minutes
+  ([Closed loop](#closed-loop)), plus the time the policy takes to plan.
+- **Each suite and policy has a file** in the dataset folder: `.failures/<suite>--<policy>.parquet`. This file records which clips
+  failed, when, how, and with whom. Re-running the policy on the same suite replaces the file; deleting it keeps those failures out
+  of the next Gold.
+- **Failures get places of their own in Gold.** No score changes, and the hardest clips stay the same. Failures are added on top, up
+  to 10% of Gold (`--failures-pct`, 0 for none), which means up to 352 places alongside 3,174 other clips. If there are more
+  failures than places, the policies take turns, each drawing from its failed clips in random order. Gold scoring prints how many
+  were left without a place. The 10% limit is a first guess; a search on real clips must show how many places are needed.
+- **The release names them.** When a clip enters Gold only because of a failure, `why` is set to `failure`. For every clip with a
+  failure, whether it gets a place or not, `failed_by` lists the policies that failed in it, each with the moment of failure in
+  microseconds on the clip's clock. Training code can read both fields from the [exported table](#training-manifests).
+- **For a verdict, these clips are not in Gold.** Because each was picked for the failure of a specific policy, comparing policies
+  on them would be unfair to that one. A suite for verdicts counts them among the clips outside Gold.
+- **Search somewhere else after training.** On clips that it was trained on, a policy shows what it remembers. `failures.py` reports
+  how many clips in the suite the policy has already seen in training.
 
 ## Training manifests
 
@@ -595,8 +640,8 @@ python manifests.py export train-2027-01 --out ../user_data/lists       # for th
 
 `build` reports what it leaves out and why:
 
-- **Every drive in any suite of the dataset**, whatever the suite is for. Likewise, `suites.py build` automatically leaves out every
-  drive in a manifest.
+- **Every drive in a suite that judges policies.** Likewise, `suites.py build` automatically leaves out every drive in a manifest.
+  Discovery suites do not count here, because [what is found in them](#finding-failures) is meant for training.
 - **One drive in five** (`--reserve`), for later suites. Otherwise, a policy trained again and again would soon have seen everything.
   A hash of the drive's name decides, so all manifests leave out the same drives.
 - **What the publisher keeps for tests**, if the adapter marks it (`ClipInfo.split`). NVIDIA's adapter does not. Instead, write the
@@ -605,10 +650,10 @@ python manifests.py export train-2027-01 --out ../user_data/lists       # for th
   manifest was built.
 
 `export` writes two files: a `.txt` file with one clip id per line (which `materialize.py --clips-file` also accepts), and a `.parquet`
-file with one row per clip: its drive, the light, and what the release knows about it.
+file with one row per clip: its drive, the light, and what the release knows about it, including the policies that failed in it.
 
-**A suite that has done its work can be given up** with `--give-up discovery`, for example if it was only used to find failures. The
-manifest records this, and no policy trained with that manifest can be judged by that suite again.
+**A suite that has done its work can be given up** with `--give-up gold-closed`, for example once the next release has its own
+suite. The manifest records this choice, and no policy trained with that manifest can be judged by the given-up suite again.
 
 **A policy's sheet names the manifests it was trained with** ([registry/](registry/README.md)). A run then reports how many clips of
 its suite the policy knows, and gates and comparisons reject such a suite. The same check works for a policy from elsewhere if its
@@ -703,7 +748,7 @@ docker exec -w /opt/spark spark-iceberg /opt/spark/bin/spark-submit nvidia_inges
 | `eval.run` | complete run: suite, policy, versions, machine, result, and `run.json` in full (`record`) |
 | `eval.decision` | open-loop case and seed, with the plan, and the share of the view that converted images cover |
 | `eval.rollout` | closed-loop case and seed, with the path, beside the rollouts of `rollouts.py` ([EPISODES.md](EPISODES.md)) |
-| `eval.suite`, `eval.suite_case`, `eval.policy` | suite with its Gold release, case in it with what is known about the clip, policy sheet |
+| `eval.suite`, `eval.suite_case`, `eval.policy` | suite with its Gold release (`purpose` marks discovery suites), case in it with what is known about the clip, policy sheet |
 | `eval.run_class` | run and class of clips: share of failed cases and score, with their intervals |
 | `eval.gate` | version of a candidate that a gate has judged, with the terms and the verdict |
 | `eval.gate_class`, `eval.gate_scene` | verdict and class of clips, verdict and case that was compared: what the scorecard shows |
@@ -890,13 +935,14 @@ because its clips are not in the on-disk subset.
 | `registry.py`, `registry/` | a sheet for every policy and dataset, the cameras they mean, and the table of what runs where |
 | `cameras.py` | lenses, and the images of one camera made out of those of others |
 | `suites.py`, `suites/` | fixed lists of cases, also from a Gold release, so that all policies are measured at the same moments |
-| `manifests.py`, `manifests/` | fixed lists of clips to train policies on, with none of a drive that is in a suite, and records of what policies were trained on |
+| `failures.py` | finds the clips in which policies fail, as a signal for the next Gold |
+| `manifests.py`, `manifests/` | fixed lists of clips to train policies on, with none of a drive that is in a suite for verdicts, and records of what policies were trained on |
 | `check_inputs.py`, `check_dataset.py`, `check_images.py`, `check_policy.py` | the input check: the program, and what it asks of an adapter, its cameras and a policy |
 | `findings.py`, `drive.py` | how an answer is found, and a clip as arrays for it |
 | `run_suite.py` | runs policies on a suite, continues what was stopped, keeps the full record |
 | `gate.py`, `gates/` | compares a candidate with a baseline on terms that were registered before, and gives the verdict |
 | `compare_suites.py`, `comparisons/` | compares two suites for one policy in the same way: is Gold harder? |
-| `registered.py` | what gates and comparisons share: the terms fixed before any run, the runs themselves, and their verdicts |
+| `registered.py` | what gates and comparisons share: the terms fixed before any run, the runs themselves (these also for `failures.py`), and their verdicts |
 | `intervals.py` | intervals from the drives that were seen: for one group, for the difference between two, and for many groups at once |
 | `classes.py` | the classes of clips that results are broken down by |
 | `scorecard.py`, `scorecard.html` | the page of a verdict: classes, scenes, drawings |

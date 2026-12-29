@@ -26,7 +26,7 @@ labels (OOD AUC 0.450) and re-architected. Full detail: [`progress/2026-06.md`](
 |---|---|
 | `nvidia_bronze` | raw sensor data registered via `add_files()` |
 | `nvidia_silver` | quality-filtered views (exclude FAIL clips from `quality_report`) |
-| `nvidia_gold` | edge-case views (top-N% hardest) + `clip_scores`; `release` + `release_clip`: Gold kept under a name |
+| `nvidia_gold` | edge-case views (top-N% hardest, and clips in which driving policies failed) + `clip_scores`; `release` + `release_clip`: Gold kept under a name |
 
 ## Monthly progress log
 - **[2026-04 — Foundational build](progress/2026-04.md)** — Bronze/Silver/Gold
@@ -50,6 +50,8 @@ labels (OOD AUC 0.450) and re-architected. Full detail: [`progress/2026-06.md`](
   writes `.behavioral/`, and `camera_perception_runner.py` + `write_camera_gated.py` write
   `.camera_perception/`. Emits dual `difficulty_camera`/`difficulty_lidar`
   (`run_gold_score.py --gold-axis camera|lidar`).
+- **Failures of driving policies**: `evaluation/failures.py` writes `.failures/`, and the next Gold scoring gives these
+  clips places of their own, at most `--failures-pct` of Gold ([`../evaluation/README.md`](../evaluation/README.md)).
 - **Gold release**: every scoring run replaces Gold; `python -m nvidia_ingestion.release_gold make NAME`
   keeps it under a name that suites and results cite ([`../evaluation/README.md`](../evaluation/README.md)).
 - **Validation**: `validity_battery.py` / `union_validate.py`.

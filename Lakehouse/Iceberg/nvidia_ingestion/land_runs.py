@@ -53,7 +53,7 @@ RUN = {"run_id": "string", "suite": "string", "suite_sha256": "string", "dataset
        "simulator_version": "string", "renderer_version": "string", "machine": "string", "cases": "bigint",
        "scored": "bigint", "withdrawn": "bigint", "policy_faults": "bigint", "failed": "double", "score": "double",
        "plan_s": "double", "started_at": "string", "finished_at": "string", "record": "string"}
-SUITE = {"suite": "string", "suite_sha256": "string", "title": "string", "dataset": "string", "level": "string",
+SUITE = {"suite": "string", "suite_sha256": "string", "title": "string", "dataset": "string", "purpose": "string", "level": "string",
          "release": "string", "release_sha256": "string", "chosen": "string", "horizon_s": "double", "takeover_s": "double",
          "drive_s": "double", "lead_s": "double", "history_s": "double", "clips": "bigint", "cases": "bigint",
          "left_out": "string", "note": "string"}

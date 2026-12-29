@@ -98,6 +98,7 @@ def test_nothing_that_a_suite_says_is_left_behind(lakehouse, evaluation, pretend
     pretend()
     release = _release({clip: None if clip == "bend-05" else 11_000_000 for clip in CLIPS}, {"lead-02": None})
     built = {level: suites.build(NoDrives(), level, level, "gold", release=release, draw=5) for level in ("open_loop", "closed_loop_tracks")}
+    built["found"] = suites.build(NoDrives(), "found", "open_loop", "gold", release=release, draw=2, discovery=True)
     for suite in built.values():
         run_suite.run(suite, "replay_human", runs=lakehouse.runs)
         of_clips = {k for about in suite["clips"].values() for k in about}

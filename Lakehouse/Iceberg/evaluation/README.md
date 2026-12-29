@@ -592,7 +592,7 @@ Gold holds the clips with the heaviest traffic and the worst view, whoever drive
 # on the host: a suite to search in, and what policies get wrong there
 python suites.py build discovery --release $R --level closed_loop_tracks --clips all --draw 500 --discovery
 python failures.py discovery --policy route_idm,constant_velocity
-# in the Spark container: Gold once more, with the options that it was built with before, and the next release
+# in the Spark container: Gold again, with the same options as before, then the next release
 docker compose exec -w /opt/spark spark-iceberg python -m nvidia_ingestion.pipeline --gold
 docker compose exec -w /opt/spark spark-iceberg python -m nvidia_ingestion.release_gold make 2027-02
 # on the host: the clips to train on
